@@ -73,27 +73,34 @@ impl Palette {
         }
     }
 
+    /// Warm-bright: cream / apricot surfaces with dark brown text (readable light theme).
     pub fn warm() -> Self {
         Self {
-            bg: Color32::from_rgb(36, 28, 24),
-            bg_panel: Color32::from_rgb(28, 22, 18),
-            bg_raised: Color32::from_rgb(48, 38, 32),
-            bg_selected: Color32::from_rgb(110, 72, 42),
-            bg_hover: Color32::from_rgb(58, 46, 38),
-            border: Color32::from_rgb(78, 62, 50),
-            text: Color32::from_rgb(245, 232, 214),
-            text_dim: Color32::from_rgb(220, 200, 178),
-            text_bright: Color32::from_rgb(255, 248, 236),
-            accent: Color32::from_rgb(220, 140, 70),
-            accent_soft: Color32::from_rgb(190, 110, 55),
-            meter: Color32::from_rgb(230, 160, 80),
-            wave: Color32::from_rgb(180, 120, 70),
-            wave_played: Color32::from_rgb(240, 170, 90),
+            bg: Color32::from_rgb(250, 240, 228),
+            bg_panel: Color32::from_rgb(245, 230, 210),
+            bg_raised: Color32::from_rgb(255, 248, 238),
+            bg_selected: Color32::from_rgb(232, 186, 140),
+            bg_hover: Color32::from_rgb(240, 214, 186),
+            border: Color32::from_rgb(210, 176, 140),
+            text: Color32::from_rgb(72, 48, 32),
+            text_dim: Color32::from_rgb(110, 82, 58),
+            text_bright: Color32::from_rgb(42, 28, 18),
+            accent: Color32::from_rgb(196, 108, 42),
+            accent_soft: Color32::from_rgb(210, 140, 78),
+            meter: Color32::from_rgb(210, 120, 50),
+            wave: Color32::from_rgb(180, 120, 80),
+            wave_played: Color32::from_rgb(200, 100, 40),
             body_pt: 14.5,
             small_pt: 12.5,
             title_pt: 17.5,
             heading_pt: 15.5,
         }
+    }
+
+    pub fn is_light(self) -> bool {
+        // Warm theme is the light one; luminance heuristic for future themes.
+        let [r, g, b, _] = self.bg.to_array();
+        (u16::from(r) + u16::from(g) + u16::from(b)) > 500
     }
 
     pub fn blue() -> Self {
@@ -207,31 +214,53 @@ pub fn apply(ctx: &egui::Context, id: ThemeId) {
     let p = Palette::from_id(id);
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = p;
 
-    let mut v = Visuals::dark();
-    v.dark_mode = true;
+    let mut v = if p.is_light() {
+        Visuals::light()
+    } else {
+        Visuals::dark()
+    };
+    v.dark_mode = !p.is_light();
     v.override_text_color = Some(p.text_bright);
+    // Buttons: raised fill + bright text so EQ presets stay readable.
     v.widgets.noninteractive = widget(p.bg_panel, p.bg_panel, p.border, p.text_bright);
-    v.widgets.inactive = widget(p.bg_raised, p.bg_raised, p.border, p.text_bright);
-    v.widgets.hovered = widget(p.bg_hover, p.bg_hover, p.accent_soft, p.text_bright);
-    v.widgets.active = widget(p.bg_selected, p.bg_selected, p.accent, p.text_bright);
+    v.widgets.inactive = widget(p.accent_soft, p.accent_soft, p.border, p.text_bright);
+    v.widgets.hovered = widget(p.accent, p.accent, p.accent, Color32::from_rgb(255, 255, 255));
+    v.widgets.active = widget(p.bg_selected, p.bg_selected, p.accent, Color32::from_rgb(255, 255, 255));
     v.widgets.open = widget(p.bg_raised, p.bg_raised, p.border, p.text_bright);
+    // On light warm theme, inactive button text must be dark-on-accent, not white-on-white.
+    if p.is_light() {
+        v.widgets.inactive = widget(p.accent, p.accent, p.border, Color32::from_rgb(255, 252, 248));
+        v.widgets.hovered = widget(p.accent_soft, p.accent_soft, p.accent, Color32::from_rgb(255, 255, 255));
+        v.override_text_color = Some(p.text_bright);
+    } else {
+        // Dark themes: accent-tinted buttons with near-white labels.
+        v.widgets.inactive = widget(p.accent_soft, p.accent_soft, p.border, Color32::from_rgb(255, 255, 255));
+    }
     v.selection.bg_fill = p.bg_selected;
     v.selection.stroke = stroke(p.text_bright);
     v.panel_fill = p.bg_panel;
     v.window_fill = p.bg;
     let [br, bgc, bb, _] = p.bg.to_array();
-    v.extreme_bg_color = Color32::from_rgb(
-        br.saturating_sub(8),
-        bgc.saturating_sub(8),
-        bb.saturating_sub(8),
-    );
+    v.extreme_bg_color = if p.is_light() {
+        Color32::from_rgb(
+            br.saturating_add(5).min(255),
+            bgc.saturating_add(5).min(255),
+            bb.saturating_add(5).min(255),
+        )
+    } else {
+        Color32::from_rgb(
+            br.saturating_sub(8),
+            bgc.saturating_sub(8),
+            bb.saturating_sub(8),
+        )
+    };
     v.faint_bg_color = p.bg_raised;
     v.window_stroke = stroke(p.border);
     v.window_rounding = Rounding::ZERO;
     v.menu_rounding = Rounding::same(2.0);
     v.hyperlink_color = p.accent;
-    v.warn_fg_color = Color32::from_rgb(230, 190, 100);
-    v.error_fg_color = Color32::from_rgb(220, 100, 100);
+    v.warn_fg_color = Color32::from_rgb(180, 110, 30);
+    v.error_fg_color = Color32::from_rgb(190, 60, 50);
     ctx.set_visuals(v);
 
     let mut style = (*ctx.style()).clone();

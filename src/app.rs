@@ -337,8 +337,9 @@ impl HiFiApp {
         depth: u32,
     ) {
         for node in nodes {
-            let label = egui::RichText::new(format!("▪ {} ({})", node.name, node.track_count))
-                .color(theme::TEXT_BRIGHT());
+            // Keep label on one line; horizontal ScrollArea handles overflow.
+            let raw = format!("▪ {} ({})", node.name, node.track_count);
+            let label = egui::RichText::new(raw).color(theme::TEXT_BRIGHT());
             let is_sel = selected
                 .as_ref()
                 .map(|p| paths_eq(p, &node.path))
@@ -399,19 +400,27 @@ impl HiFiApp {
                 changed |= ui
                     .checkbox(&mut self.dsp.eq_on, bright(&tr.t("eq")))
                     .changed();
-                if ui.button(bright(&tr.t("flat"))).clicked() {
+                // Accent fill + white label — never white-on-white.
+                let eq_btn = |label: &str| {
+                    egui::Button::new(
+                        egui::RichText::new(label).color(egui::Color32::from_rgb(255, 255, 255)),
+                    )
+                    .fill(theme::palette().accent)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::palette().accent_soft))
+                };
+                if ui.add(eq_btn(&tr.t("flat"))).clicked() {
                     self.dsp.eq_gains_db = DspSettings::eq_preset_flat();
                     changed = true;
                 }
-                if ui.button(bright(&tr.t("bass"))).clicked() {
+                if ui.add(eq_btn(&tr.t("bass"))).clicked() {
                     self.dsp.eq_gains_db = DspSettings::eq_preset_bass();
                     changed = true;
                 }
-                if ui.button(bright(&tr.t("rock"))).clicked() {
+                if ui.add(eq_btn(&tr.t("rock"))).clicked() {
                     self.dsp.eq_gains_db = DspSettings::eq_preset_rock();
                     changed = true;
                 }
-                if ui.button(bright(&tr.t("vocal"))).clicked() {
+                if ui.add(eq_btn(&tr.t("vocal"))).clicked() {
                     self.dsp.eq_gains_db = DspSettings::eq_preset_vocal();
                     changed = true;
                 }
@@ -782,12 +791,12 @@ impl eframe::App for HiFiApp {
                 });
             });
 
-        // —— Equal default thirds: library | cover | playlist ——
-        let third = (ctx.screen_rect().width() / 3.0).clamp(220.0, 520.0);
+        // —— Fixed equal thirds: library | cover | playlist ——
+        // exact_width keeps long folder names from stretching the panel; scroll instead.
+        let third = ctx.screen_rect().width() / 3.0;
         egui::SidePanel::left("lib")
-            .default_width(third)
-            .width_range(180.0..=640.0)
-            .resizable(true)
+            .exact_width(third)
+            .resizable(false)
             .frame(
                 egui::Frame::none()
                     .fill(theme::BG_PANEL())
@@ -795,6 +804,7 @@ impl eframe::App for HiFiApp {
                     .inner_margin(egui::Margin::same(8.0)),
             )
             .show(ctx, |ui| {
+                ui.set_max_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(tr.t("folders"))
@@ -822,9 +832,14 @@ impl eframe::App for HiFiApp {
                 }
                 ui.separator();
                 let tree = self.library.folder_tree().clone();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    Self::show_folder_tree(ui, &tree, &mut self.folder_filter, 0);
-                });
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .hscroll(true)
+                    .vscroll(true)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        Self::show_folder_tree(ui, &tree, &mut self.folder_filter, 0);
+                    });
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.label(egui::RichText::new(&self.status_line).color(theme::TEXT()).small());
                 });
@@ -832,9 +847,8 @@ impl eframe::App for HiFiApp {
 
         // —— Right playlist / DSP ——
         egui::SidePanel::right("right")
-            .default_width(third)
-            .width_range(180.0..=640.0)
-            .resizable(true)
+            .exact_width(third)
+            .resizable(false)
             .frame(
                 egui::Frame::none()
                     .fill(theme::BG_PANEL())
@@ -999,57 +1013,18 @@ impl eframe::App for HiFiApp {
                                 );
                             });
 
-                            // Waveform = seek scrubber (progress overlaid; no separate slider)
+                            // Waveform seek strip: live scope while playing, overview when idle.
                             let (wave_rect, wave_resp) = ui.allocate_exact_size(
-                                egui::vec2(bar_w - 8.0, 30.0),
+                                egui::vec2(bar_w - 8.0, 36.0),
                                 egui::Sense::click_and_drag(),
                             );
-                            ui.painter()
-                                .rect_filled(wave_rect, 0.0, theme::BG_PANEL());
-                            ui.painter().rect_stroke(
+                            draw_waveform_strip(
+                                ui,
                                 wave_rect,
-                                0.0,
-                                egui::Stroke::new(1.0_f32, theme::BORDER()),
-                            );
-                            let pal = theme::palette();
-                            let mid_y = wave_rect.center().y;
-                            // Center line
-                            ui.painter().hline(
-                                wave_rect.x_range(),
-                                mid_y,
-                                egui::Stroke::new(1.0_f32, pal.border),
-                            );
-                            let bins = &snap.waveform;
-                            if bins.is_empty() {
-                                ui.painter().text(
-                                    wave_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "—",
-                                    egui::FontId::proportional(12.0),
-                                    pal.text_dim,
-                                );
-                            } else {
-                                let n = bins.len();
-                                let dx = wave_rect.width() / n as f32;
-                                let half_h = wave_rect.height() * 0.5 - 1.0;
-                                for (i, bin) in bins.iter().enumerate() {
-                                    let x = wave_rect.left() + i as f32 * dx + dx * 0.5;
-                                    let y0 = mid_y - bin.max.clamp(-1.0, 1.0) * half_h;
-                                    let y1 = mid_y - bin.min.clamp(-1.0, 1.0) * half_h;
-                                    let played = (i as f32 + 0.5) / n as f32 <= progress;
-                                    let col = if played { pal.wave_played } else { pal.wave };
-                                    ui.painter().line_segment(
-                                        [egui::pos2(x, y0), egui::pos2(x, y1)],
-                                        egui::Stroke::new((dx * 0.85).clamp(1.0, 3.0), col),
-                                    );
-                                }
-                            }
-                            // Progress caret
-                            let px = wave_rect.left() + wave_rect.width() * progress;
-                            ui.painter().vline(
-                                px,
-                                wave_rect.y_range(),
-                                egui::Stroke::new(2.0_f32, theme::TEXT_BRIGHT()),
+                                &snap.waveform,
+                                &snap.live_wave,
+                                snap.playing,
+                                progress,
                             );
                             if wave_resp.clicked() || wave_resp.dragged() {
                                 if let Some(pos) = wave_resp.interact_pointer_pos() {
@@ -1105,6 +1080,83 @@ fn format_time(secs: f64) -> String {
 }
 
 /// Stereo VU: energy grows from the center outward (L ← · → R).
+fn draw_waveform_strip(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    overview: &[crate::engine::player::WaveBin],
+    live: &[f32],
+    playing: bool,
+    progress: f32,
+) {
+    let pal = theme::palette();
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, theme::BG_PANEL());
+    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
+    let mid_y = rect.center().y;
+    let half_h = rect.height() * 0.5 - 2.0;
+
+    if playing && live.len() >= 2 {
+        // Animated oscilloscope around the playhead.
+        let n = live.len();
+        let mut top: Vec<egui::Pos2> = Vec::with_capacity(n);
+        let stem = egui::Stroke::new(1.0_f32, pal.wave_played.gamma_multiply(0.45));
+        for (i, &s) in live.iter().enumerate() {
+            let x = rect.left() + rect.width() * (i as f32) / (n - 1) as f32;
+            let y = mid_y - s.clamp(-1.0, 1.0) * half_h;
+            let p = egui::pos2(x, y);
+            top.push(p);
+            painter.line_segment([egui::pos2(x, mid_y), p], stem);
+        }
+        painter.add(egui::Shape::line(
+            top,
+            egui::Stroke::new(2.0_f32, pal.wave_played),
+        ));
+    } else if !overview.is_empty() {
+        // Idle overview: dense envelope columns (reads as a wave body, not a rope).
+        let n = overview.len();
+        let col_w = (rect.width() / n as f32).max(1.0);
+        for (i, bin) in overview.iter().enumerate() {
+            let x = rect.left() + i as f32 * col_w;
+            let y0 = mid_y - bin.max.clamp(-1.0, 1.0) * half_h;
+            let y1 = mid_y - bin.min.clamp(-1.0, 1.0) * half_h;
+            let played = (i as f32 + 0.5) / n as f32 <= progress;
+            let col = if played {
+                pal.wave_played.gamma_multiply(0.85)
+            } else {
+                pal.wave.gamma_multiply(0.7)
+            };
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x, y0.min(y1)),
+                    egui::pos2(x + col_w * 0.9, y0.max(y1)),
+                ),
+                0.0,
+                col,
+            );
+        }
+    } else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "—",
+            egui::FontId::proportional(12.0),
+            pal.text_dim,
+        );
+    }
+
+    painter.hline(
+        rect.x_range(),
+        mid_y,
+        egui::Stroke::new(1.0_f32, pal.border.gamma_multiply(0.7)),
+    );
+    let px = rect.left() + rect.width() * progress.clamp(0.0, 1.0);
+    painter.vline(
+        px,
+        rect.y_range(),
+        egui::Stroke::new(2.0_f32, theme::TEXT_BRIGHT()),
+    );
+}
+
 fn draw_vu_center_out(ui: &mut egui::Ui, rect: egui::Rect, peak_l: f32, peak_r: f32) {
     let painter = ui.painter();
     painter.rect_filled(rect, 1.0, theme::BG_PANEL());

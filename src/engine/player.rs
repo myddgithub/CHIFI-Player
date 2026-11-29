@@ -56,6 +56,8 @@ pub struct PlayerSnapshot {
     pub error: Option<String>,
     /// Full-track waveform overview for the UI (not a live meter).
     pub waveform: Vec<WaveBin>,
+    /// Live mono samples around the playhead for an animated scope (≈256 points).
+    pub live_wave: Vec<f32>,
 }
 
 impl Default for PlaybackMode {
@@ -193,6 +195,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
         {
             let b = buffer.lock();
+            let live = if b.playing && !b.samples.is_empty() {
+                extract_live_wave(&b.samples, b.cursor, 256)
+            } else {
+                Vec::new()
+            };
             let mut s = snap.lock();
             s.playing = b.playing;
             s.finished = b.finished;
@@ -204,6 +211,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             s.rms_l = b.dsp.rms_l;
             s.rms_r = b.dsp.rms_r;
             s.mode = mode;
+            s.live_wave = live;
             if b.finished {
                 s.status = "finished".into();
             }
@@ -211,6 +219,38 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
         thread::sleep(Duration::from_millis(16));
     }
+}
+
+/// Mono window around the play cursor for a live oscilloscope strip.
+fn extract_live_wave(samples: &[f32], cursor: usize, points: usize) -> Vec<f32> {
+    let frames = samples.len() / 2;
+    if frames == 0 || points == 0 {
+        return Vec::new();
+    }
+    let cur_frame = (cursor / 2).min(frames.saturating_sub(1));
+    let window = (frames.min(2400)).max(points);
+    let half = window / 2;
+    let start = cur_frame.saturating_sub(half);
+    let end = (start + window).min(frames);
+    let start = end.saturating_sub(window);
+    let span = (end - start).max(1);
+    let mut out = Vec::with_capacity(points);
+    for i in 0..points {
+        let f0 = start + i * span / points;
+        let f1 = (start + (i + 1) * span / points).max(f0 + 1).min(frames);
+        let mut acc = 0.0f32;
+        let mut n = 0u32;
+        for f in f0..f1 {
+            acc += 0.5 * (samples[f * 2] + samples[f * 2 + 1]);
+            n += 1;
+        }
+        out.push(if n > 0 {
+            (acc / n as f32 * 1.5).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        });
+    }
+    out
 }
 
 /// Downsample interleaved stereo f32 into `bins` min/max columns (classic WAV overview).

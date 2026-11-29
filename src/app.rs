@@ -1629,68 +1629,46 @@ impl eframe::App for HiFiApp {
                 let avail = ui.available_size();
                 let full_w = avail.x.max(1.0);
                 let lyrics_on = self.show_lyrics;
-                let time_row_h = 18.0_f32;
-                // Lyrics off: taller meter stack (wave + spectrogram + VU).
-                let meter_h = if lyrics_on {
-                    82.0_f32
-                } else {
-                    (avail.y - 160.0).clamp(220.0, avail.y * 0.68)
-                };
-                let cover_side = if lyrics_on {
-                    full_w
-                        .min((avail.y - meter_h - 140.0).max(140.0))
-                        .clamp(140.0, 380.0)
-                } else {
-                    full_w
-                        .min((avail.y - meter_h - 12.0).max(120.0))
-                        .clamp(120.0, 360.0)
-                };
-                let lyrics_h = if lyrics_on {
-                    (avail.y - cover_side - meter_h - 12.0).max(120.0)
-                } else {
-                    0.0
-                };
+                let gap = 4.0_f32;
 
-                // Lyrics off: wave 2/5 + spectrogram 2/5 + VU 1/5 (excl. time labels).
-                let body_h = (meter_h - time_row_h - 6.0).max(40.0);
-                let (wave_h, spec_h, vu_h) = if lyrics_on {
-                    (48.0_f32, 0.0_f32, 16.0_f32)
-                } else {
-                    (
-                        (body_h * 0.4).max(56.0),
-                        (body_h * 0.4).max(56.0),
-                        (body_h * 0.2).max(28.0),
-                    )
-                };
-
-                ui.vertical_centered(|ui| {
-                    let cover_size = egui::vec2(cover_side, cover_side);
-                    if let Some(tex) = cover_tex {
-                        ui.add(
-                            egui::Image::new(&tex)
-                                .fit_to_exact_size(cover_size)
-                                .rounding(egui::Rounding::same(2.0)),
-                        );
+                // Lyrics off: top 1/2 = square cover; bottom 1/2 = wave 2/5 + spec 2/5 + VU 1/5.
+                // Lyrics on: compact cover + wave/VU + lyrics panel.
+                let (cover_side, meter_h, wave_h, spec_h, vu_h, lyrics_h, time_in_wave) =
+                    if lyrics_on {
+                        let meter_h = 82.0_f32;
+                        let cover_side = full_w
+                            .min((avail.y - meter_h - 140.0).max(140.0))
+                            .clamp(140.0, 380.0);
+                        let lyrics_h = (avail.y - cover_side - meter_h - 12.0).max(120.0);
+                        (cover_side, meter_h, 48.0, 0.0, 16.0, lyrics_h, false)
                     } else {
-                        let (rect, _) =
-                            ui.allocate_exact_size(cover_size, egui::Sense::hover());
-                        ui.painter().rect_filled(rect, 2.0, theme::BG_RAISED());
-                        ui.painter().rect_stroke(
-                            rect,
-                            2.0,
-                            egui::Stroke::new(1.0_f32, theme::BORDER()),
-                        );
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            tr.t("no_cover"),
-                            egui::FontId::proportional(16.0),
-                            theme::TEXT_DIM(),
-                        );
-                    }
-                });
+                        let top_h = avail.y * 0.5;
+                        let lower_h = (avail.y - top_h - gap).max(1.0);
+                        let cover_side = full_w.min(top_h - 8.0).max(1.0);
+                        // Time is drawn inside the wave rect (not above cover / not a separate strip).
+                        let wave_h = lower_h * 0.4;
+                        let spec_h = lower_h * 0.4;
+                        let vu_h = lower_h * 0.2;
+                        (cover_side, lower_h, wave_h, spec_h, vu_h, 0.0, true)
+                    };
 
-                ui.add_space(4.0);
+                // Cover: when lyrics hidden, reserve the full upper half then center the square.
+                if lyrics_on {
+                    ui.vertical_centered(|ui| {
+                        draw_cover_square(ui, cover_side, cover_tex.as_ref(), &tr.t("no_cover"));
+                    });
+                } else {
+                    let top_h = avail.y * 0.5;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(full_w, top_h),
+                        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                        |ui| {
+                            draw_cover_square(ui, cover_side, cover_tex.as_ref(), &tr.t("no_cover"));
+                        },
+                    );
+                }
+
+                ui.add_space(gap);
                 ui.allocate_ui_with_layout(
                     egui::vec2(full_w, meter_h),
                     egui::Layout::top_down(egui::Align::Min),
@@ -1700,35 +1678,39 @@ impl eframe::App for HiFiApp {
                         let live = snap.playing && !snap.live_wave.is_empty();
                         let bar_w = ui.available_width();
 
-                        ui.horizontal(|ui| {
-                            let left_t = if live {
-                                format_time(snap.live_window_start)
-                            } else {
-                                format_time(snap.position_secs)
-                            };
-                            let right_t = if live {
-                                format_time(snap.live_window_start + snap.live_window_secs)
-                            } else {
-                                format_time(snap.duration_secs)
-                            };
-                            ui.label(
-                                egui::RichText::new(left_t)
-                                    .color(theme::TEXT_BRIGHT())
-                                    .monospace()
-                                    .small(),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(right_t)
-                                            .color(theme::TEXT_BRIGHT())
-                                            .monospace()
-                                            .small(),
-                                    );
-                                },
-                            );
-                        });
+                        let left_t = if live {
+                            format_time(snap.live_window_start)
+                        } else {
+                            format_time(snap.position_secs)
+                        };
+                        let right_t = if live {
+                            format_time(snap.live_window_start + snap.live_window_secs)
+                        } else {
+                            format_time(snap.duration_secs)
+                        };
+
+                        // Lyrics-on keeps a thin time row; lyrics-off puts times inside the wave.
+                        if !time_in_wave {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&left_t)
+                                        .color(theme::TEXT_BRIGHT())
+                                        .monospace()
+                                        .small(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&right_t)
+                                                .color(theme::TEXT_BRIGHT())
+                                                .monospace()
+                                                .small(),
+                                        );
+                                    },
+                                );
+                            });
+                        }
 
                         let (wave_rect, wave_resp) = ui.allocate_exact_size(
                             egui::vec2(bar_w, wave_h),
@@ -1747,6 +1729,24 @@ impl eframe::App for HiFiApp {
                             &snap.waveform
                         };
                         draw_waveform_stereo(ui, wave_rect, wave_bins, wave_progress);
+                        if time_in_wave {
+                            // Time overlays live in the wave area (not the cover half).
+                            let painter = ui.painter();
+                            painter.text(
+                                egui::pos2(wave_rect.left() + 18.0, wave_rect.top() + 3.0),
+                                egui::Align2::LEFT_TOP,
+                                &left_t,
+                                egui::FontId::monospace(11.0),
+                                theme::TEXT_BRIGHT(),
+                            );
+                            painter.text(
+                                egui::pos2(wave_rect.right() - 4.0, wave_rect.top() + 3.0),
+                                egui::Align2::RIGHT_TOP,
+                                &right_t,
+                                egui::FontId::monospace(11.0),
+                                theme::TEXT_BRIGHT(),
+                            );
+                        }
                         if wave_resp.clicked() || wave_resp.dragged() {
                             if let Some(pos) = wave_resp.interact_pointer_pos() {
                                 let frac = ((pos.x - wave_rect.left() - 14.0)
@@ -1817,6 +1817,34 @@ impl eframe::App for HiFiApp {
     }
 }
 
+
+fn draw_cover_square(
+    ui: &mut egui::Ui,
+    side: f32,
+    tex: Option<&egui::TextureHandle>,
+    no_cover: &str,
+) {
+    let cover_size = egui::vec2(side, side);
+    if let Some(tex) = tex {
+        ui.add(
+            egui::Image::new(tex)
+                .fit_to_exact_size(cover_size)
+                .rounding(egui::Rounding::same(2.0)),
+        );
+    } else {
+        let (rect, _) = ui.allocate_exact_size(cover_size, egui::Sense::hover());
+        ui.painter().rect_filled(rect, 2.0, theme::BG_RAISED());
+        ui.painter()
+            .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            no_cover,
+            egui::FontId::proportional(16.0),
+            theme::TEXT_DIM(),
+        );
+    }
+}
 
 fn format_time(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {
@@ -1921,10 +1949,11 @@ fn draw_spectrogram(
             }
         }
         let image = egui::ColorImage { size: [w, h], pixels };
+        // LINEAR so upscaling to the tall 2/5 panel stays smooth (avoid blocky low-res look).
         let tex = ui.ctx().load_texture(
             "spectrogram_heatmap",
             image,
-            egui::TextureOptions::NEAREST,
+            egui::TextureOptions::LINEAR,
         );
         painter.image(
             tex.id(),

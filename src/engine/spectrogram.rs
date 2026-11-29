@@ -41,7 +41,7 @@ pub fn build_from_mono(mono: &[f32], cols: usize, rows: usize) -> SpecGram {
         return SpecGram::empty();
     }
 
-    let fft_n = next_pow2((rows * 4).clamp(256, 2048));
+    let fft_n = next_pow2((rows * 4).clamp(512, 4096));
     let hop = (mono.len() / cols).max(1);
     let mut planner_re = vec![0.0f32; fft_n];
     let mut planner_im = vec![0.0f32; fft_n];

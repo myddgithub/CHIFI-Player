@@ -291,7 +291,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             target_sr = pcm_sr;
                             dsd_direct = false;
                             let wave = build_waveform(&decoded.samples, 512);
-                            let spec = spectrogram::build_from_stereo(&decoded.samples, 384, 72);
+                            // Higher bins so the 2/5-height panel doesn't look pixelated.
+                            let spec = spectrogram::build_from_stereo(&decoded.samples, 640, 128);
                             let mut b = buffer.lock();
                             b.samples = decoded.samples;
                             b.cursor = 0;
@@ -371,7 +372,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             target_sr,
                             LIVE_WINDOW_SECS,
                         );
-                        live_spec_cache = spectrogram::build_from_mono(&mono, 160, 56);
+                        live_spec_cache = spectrogram::build_from_mono(&mono, 320, 96);
                     }
                 } else {
                     live_spec_cache = SpecGram::empty();

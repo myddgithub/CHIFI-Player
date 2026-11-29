@@ -53,8 +53,11 @@ PowerShell：
   # 或：cargo build --release --features asio
 
 产物同样在 target\release\hifi_player.exe，启动时优先走 ASIO 主机；
-失败则回退默认共享输出。DSD 仍可用设置里的 DoP；ASIO 原生 1-bit
-比特流（ASIOFuture）尚未接入 cpal，属后续项。
+失败则回退默认共享输出。DSD 仍可用设置里的 DoP。
+
+ASIO 原生 1-bit（设置项「ASIO 原生 1-bit」）：cpal 不暴露 ASIOFuture，
+需在 `src/engine/asio_dsd.rs` 对接 SDK；当前选此项会提示并回退 DoP。
+本地验证顺序：先 DoP 通索尼等 DAC → 再补 FFI → 再开 `native_dsd_available`。
 
 
 三、能力说明（B 档）

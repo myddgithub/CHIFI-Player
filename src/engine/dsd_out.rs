@@ -20,6 +20,8 @@ pub enum DsdOutputMode {
     Pcm,
     /// DoP marker-encoded DSD over WASAPI Exclusive (bit-perfect to DoP DACs).
     Dop,
+    /// Native 1-bit via ASIOFuture (local SDK). Falls back to DoP until wired.
+    AsioNative,
 }
 
 impl DsdOutputMode {
@@ -27,7 +29,13 @@ impl DsdOutputMode {
         match self {
             Self::Pcm => "dsd_mode_pcm",
             Self::Dop => "dsd_mode_dop",
+            Self::AsioNative => "dsd_mode_asio",
         }
+    }
+
+    /// Modes that request a bit-perfect DSD path (DoP and/or native).
+    pub fn wants_bitperfect(self) -> bool {
+        matches!(self, Self::Dop | Self::AsioNative)
     }
 }
 
@@ -38,6 +46,7 @@ pub enum DsdModePersist {
     #[default]
     Pcm,
     Dop,
+    AsioNative,
 }
 
 impl From<DsdOutputMode> for DsdModePersist {
@@ -45,6 +54,7 @@ impl From<DsdOutputMode> for DsdModePersist {
         match m {
             DsdOutputMode::Pcm => Self::Pcm,
             DsdOutputMode::Dop => Self::Dop,
+            DsdOutputMode::AsioNative => Self::AsioNative,
         }
     }
 }
@@ -54,6 +64,7 @@ impl From<DsdModePersist> for DsdOutputMode {
         match m {
             DsdModePersist::Pcm => Self::Pcm,
             DsdModePersist::Dop => Self::Dop,
+            DsdModePersist::AsioNative => Self::AsioNative,
         }
     }
 }
@@ -258,9 +269,9 @@ fn reverse_bits(b: u8) -> u8 {
     b.reverse_bits()
 }
 
-/// Prefer loading DoP when mode is Dop and path is a plain DSF (not SACD virtual).
+/// Prefer loading DoP when mode is Dop / AsioNative (native falls back here) and path is DSF.
 pub fn try_load_dop(path: &Path, mode: DsdOutputMode) -> Result<Option<DopTrack>> {
-    if mode != DsdOutputMode::Dop {
+    if !mode.wants_bitperfect() {
         return Ok(None);
     }
     if super::dsd::parse_sacd_path(path).is_some() {

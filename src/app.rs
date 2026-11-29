@@ -995,7 +995,11 @@ impl HiFiApp {
             ui.label(bright(&tr.t("dsd_output")));
             ui.horizontal(|ui| {
                 use crate::engine::dsd_out::DsdOutputMode;
-                for m in [DsdOutputMode::Pcm, DsdOutputMode::Dop] {
+                for m in [
+                    DsdOutputMode::Pcm,
+                    DsdOutputMode::Dop,
+                    DsdOutputMode::AsioNative,
+                ] {
                     let selected = self.dsd_mode == m;
                     if ui
                         .selectable_label(selected, bright(&tr.t(m.key())))
@@ -1009,6 +1013,7 @@ impl HiFiApp {
                 }
             });
             ui.label(bright(&tr.t("dsd_dop_hint")).small());
+            ui.label(bright(&tr.t("dsd_asio_hint")).small());
             ui.add_space(4.0);
             ui.label(bright(&tr.t("asio_drivers")));
             self.ensure_asio_cache();

@@ -257,7 +257,15 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
                     snap.lock().status = format!("decoding {}…", path.display());
 
-                    // Try DoP bit-perfect path for DSF when mode is Dop.
+                    // ASIO native 1-bit (stub): always falls through until SDK FFI lands.
+                    if dsd_mode == DsdOutputMode::AsioNative {
+                        if let Err(e) = super::asio_dsd::try_start_native_dsd(&path, None) {
+                            snap.lock().status =
+                                format!("ASIO native unavailable ({e:#}); trying DoP…");
+                        }
+                    }
+
+                    // Try DoP bit-perfect path for DSF when mode is Dop / AsioNative fallback.
                     let dop_try = dsd_out::try_load_dop(&path, dsd_mode);
                     let used_dop = match dop_try {
                         Ok(Some(dop)) => {

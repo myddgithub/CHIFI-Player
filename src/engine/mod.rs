@@ -1,3 +1,4 @@
+pub mod asio_dsd;
 pub mod decoder;
 pub mod dsd;
 pub mod dsd_out;

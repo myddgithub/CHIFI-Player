@@ -124,6 +124,13 @@ impl FolderNode {
                 track_count: 0,
             })
     }
+
+    /// Children in natural numeric order (`1`…`9`…`10`, not lexicographic).
+    pub fn children_natural(&self) -> Vec<&FolderNode> {
+        let mut v: Vec<&FolderNode> = self.children.values().collect();
+        v.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+        v
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -427,6 +434,7 @@ impl Library {
         }
 
         roots_out.retain(|n| n.track_count > 0 || !n.children.is_empty());
+        roots_out.sort_by(|a, b| natural_cmp(&a.name, &b.name));
         roots_out
     }
 }

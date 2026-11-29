@@ -551,7 +551,9 @@ impl HiFiApp {
                     }
                 });
                 state.show_body_indented(&header_res.response, ui, |ui| {
-                    let children: Vec<_> = node.children.values().cloned().collect();
+                    // Natural order: 1, 2, … 9, 10 (not lexicographic 1, 10, 11, 2).
+                    let children: Vec<FolderNode> =
+                        node.children_natural().into_iter().cloned().collect();
                     Self::show_folder_tree(ui, &children, filter, depth + 1);
                 });
             }

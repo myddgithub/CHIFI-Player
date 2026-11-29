@@ -73,7 +73,7 @@ DSD：默认 DSF/DFF / SACD→PCM；设置中可选 DoP 直出（WASAPI 独占�
 ------------------------
 1. ASIO 原生 1-bit DSD（脚手架已加；完整 FFI 需本地 SDK）
 2. AutoEq：设置 → DSP「导入 AutoEq」可读 ParametricEQ.txt / GraphicEQ / CSV → 10 段
-3. UPnP：设置 →「扫描 UPnP 设备」做 SSDP 发现；ContentDirectory 浏览/拉流待接
+3. UPnP：设置 → 扫描 → 点 MediaServer 浏览目录；曲目缓存到 %APPDATA%\HiFiPlayer\upnp-cache 后播放
 4. 发行打磨（安装包、签名、Release 说明）
 
 

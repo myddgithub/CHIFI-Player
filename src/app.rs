@@ -100,6 +100,24 @@ pub struct HiFiApp {
     upnp_status: String,
     upnp_scanning: bool,
     upnp_rx: Option<mpsc::Receiver<Result<Vec<crate::network::UpnpDevice>, String>>>,
+    upnp_cd: Option<crate::network::ContentDirectory>,
+    upnp_browse_id: String,
+    upnp_browse_stack: Vec<String>,
+    upnp_entries: Vec<crate::network::DidlEntry>,
+    upnp_browse_busy: bool,
+    upnp_browse_rx: Option<mpsc::Receiver<Result<UpnpBrowseMsg, String>>>,
+}
+
+enum UpnpBrowseMsg {
+    Resolved {
+        cd: crate::network::ContentDirectory,
+        entries: Vec<crate::network::DidlEntry>,
+    },
+    Entries(Vec<crate::network::DidlEntry>),
+    CachedPlay {
+        path: PathBuf,
+        title: String,
+    },
 }
 
 impl HiFiApp {
@@ -236,6 +254,12 @@ impl HiFiApp {
             upnp_status: String::new(),
             upnp_scanning: false,
             upnp_rx: None,
+            upnp_cd: None,
+            upnp_browse_id: "0".into(),
+            upnp_browse_stack: Vec::new(),
+            upnp_entries: Vec::new(),
+            upnp_browse_busy: false,
+            upnp_browse_rx: None,
         }
     }
 
@@ -314,25 +338,139 @@ impl HiFiApp {
     }
 
     fn poll_upnp(&mut self) {
-        let Some(rx) = self.upnp_rx.take() else {
+        if let Some(rx) = self.upnp_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(devs)) => {
+                    let n = devs.len();
+                    self.upnp_devices = devs;
+                    self.upnp_scanning = false;
+                    self.upnp_status = self.tr().tf("upnp_ok", n);
+                }
+                Ok(Err(e)) => {
+                    self.upnp_scanning = false;
+                    self.upnp_status = format!("{}: {e}", self.tr().t("upnp_fail"));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.upnp_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.upnp_scanning = false;
+                }
+            }
+        }
+        self.poll_upnp_browse();
+    }
+
+    fn open_upnp_server(&mut self, location: String) {
+        if self.upnp_browse_busy {
+            return;
+        }
+        self.upnp_browse_busy = true;
+        self.upnp_status = self.tr().t("upnp_browsing");
+        let (tx, rx) = mpsc::channel();
+        self.upnp_browse_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = (|| {
+                let cd = crate::network::resolve_content_directory(&location)
+                    .map_err(|e| format!("{e:#}"))?;
+                let entries = crate::network::browse_direct_children(&cd, "0")
+                    .map_err(|e| format!("{e:#}"))?;
+                Ok(UpnpBrowseMsg::Resolved { cd, entries })
+            })();
+            let _ = tx.send(result);
+        });
+    }
+
+    fn browse_upnp(&mut self, object_id: String, push_stack: bool) {
+        let Some(cd) = self.upnp_cd.clone() else {
+            return;
+        };
+        if self.upnp_browse_busy {
+            return;
+        }
+        if push_stack {
+            self.upnp_browse_stack.push(self.upnp_browse_id.clone());
+        }
+        self.upnp_browse_id = object_id.clone();
+        self.upnp_browse_busy = true;
+        self.upnp_status = self.tr().t("upnp_browsing");
+        let (tx, rx) = mpsc::channel();
+        self.upnp_browse_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::network::browse_direct_children(&cd, &object_id)
+                .map(UpnpBrowseMsg::Entries)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(result);
+        });
+    }
+
+    fn play_upnp_item(&mut self, url: String, title: String) {
+        if self.upnp_browse_busy {
+            return;
+        }
+        self.upnp_browse_busy = true;
+        self.upnp_status = self.tr().t("upnp_caching");
+        let (tx, rx) = mpsc::channel();
+        self.upnp_browse_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::network::cache_media_url(&url, &title)
+                .map(|path| UpnpBrowseMsg::CachedPlay { path, title })
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_upnp_browse(&mut self) {
+        let Some(rx) = self.upnp_browse_rx.take() else {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok(devs)) => {
-                let n = devs.len();
-                self.upnp_devices = devs;
-                self.upnp_scanning = false;
-                self.upnp_status = self.tr().tf("upnp_ok", n);
+            Ok(Ok(msg)) => {
+                self.upnp_browse_busy = false;
+                match msg {
+                    UpnpBrowseMsg::Resolved { cd, entries } => {
+                        self.upnp_status =
+                            self.tr().tf("upnp_browse_ok", format!("{} ({})", cd.friendly_name, entries.len()));
+                        self.upnp_cd = Some(cd);
+                        self.upnp_browse_id = "0".into();
+                        self.upnp_browse_stack.clear();
+                        self.upnp_entries = entries;
+                    }
+                    UpnpBrowseMsg::Entries(entries) => {
+                        self.upnp_status =
+                            self.tr().tf("upnp_browse_ok", entries.len());
+                        self.upnp_entries = entries;
+                    }
+                    UpnpBrowseMsg::CachedPlay { path, title } => {
+                        self.upnp_status = self.tr().tf("upnp_play_ok", &title);
+                        // Ensure library has a row so selection / lyrics work.
+                        let idx = self
+                            .library
+                            .tracks
+                            .iter()
+                            .position(|t| t.path == path)
+                            .unwrap_or_else(|| {
+                                let mut t = crate::library::Track::from_path(path.clone());
+                                if !title.is_empty() {
+                                    t.title = title;
+                                }
+                                self.library.tracks.push(t);
+                                self.mark_persist();
+                                self.library.tracks.len() - 1
+                            });
+                        self.play_index(idx);
+                    }
+                }
             }
             Ok(Err(e)) => {
-                self.upnp_scanning = false;
-                self.upnp_status = format!("{}: {e}", self.tr().t("upnp_fail"));
+                self.upnp_browse_busy = false;
+                self.upnp_status = format!("{}: {e}", self.tr().t("upnp_browse_fail"));
             }
             Err(mpsc::TryRecvError::Empty) => {
-                self.upnp_rx = Some(rx);
+                self.upnp_browse_rx = Some(rx);
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.upnp_scanning = false;
+                self.upnp_browse_busy = false;
             }
         }
     }
@@ -1142,10 +1280,80 @@ impl HiFiApp {
             if self.upnp_devices.is_empty() && !self.upnp_scanning {
                 ui.label(bright(&tr.t("upnp_none")).small());
             } else {
+                let mut open_loc: Option<String> = None;
                 for d in &self.upnp_devices {
+                    let line = format!("[{}] {} — {}", d.kind, d.name, d.location);
+                    let can_browse = d.kind == "MediaServer" || d.kind == "RootDevice";
+                    if can_browse {
+                        if ui
+                            .add_enabled(
+                                !self.upnp_browse_busy,
+                                egui::Button::new(bright(&format!("· {line}"))),
+                            )
+                            .on_hover_text(tr.t("upnp_open_hint"))
+                            .clicked()
+                        {
+                            open_loc = Some(d.location.clone());
+                        }
+                    } else {
+                        ui.label(bright(&format!("· {line}")).small());
+                    }
+                }
+                if let Some(loc) = open_loc {
+                    self.open_upnp_server(loc);
+                }
+            }
+            if self.upnp_cd.is_some() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.upnp_browse_stack.is_empty() && !self.upnp_browse_busy,
+                            egui::Button::new(bright(&tr.t("upnp_back"))),
+                        )
+                        .clicked()
+                    {
+                        if let Some(pid) = self.upnp_browse_stack.pop() {
+                            self.browse_upnp(pid, false);
+                        }
+                    }
                     ui.label(
-                        bright(&format!("· [{}] {} — {}", d.kind, d.name, d.location)).small(),
+                        bright(&format!("{} / {}", tr.t("upnp_folder"), self.upnp_browse_id))
+                            .small(),
                     );
+                });
+                let mut browse_id: Option<String> = None;
+                let mut play: Option<(String, String)> = None;
+                for e in &self.upnp_entries {
+                    if e.is_container {
+                        if ui
+                            .add_enabled(
+                                !self.upnp_browse_busy,
+                                egui::Button::new(bright(&format!("[ ] {}", e.title))),
+                            )
+                            .clicked()
+                        {
+                            browse_id = Some(e.id.clone());
+                        }
+                    } else if let Some(url) = &e.res_url {
+                        if ui
+                            .add_enabled(
+                                !self.upnp_browse_busy,
+                                egui::Button::new(bright(&format!("> {}", e.title))),
+                            )
+                            .clicked()
+                        {
+                            play = Some((url.clone(), e.title.clone()));
+                        }
+                    } else {
+                        ui.label(bright(&format!("· {}", e.title)).small());
+                    }
+                }
+                if let Some(id) = browse_id {
+                    self.browse_upnp(id, true);
+                }
+                if let Some((url, title)) = play {
+                    self.play_upnp_item(url, title);
                 }
             }
 

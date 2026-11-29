@@ -1,0 +1,18 @@
+HiFi Player — 变更摘要
+======================
+
+0.1.2
+-----
+- UPnP：SSDP 发现 + ContentDirectory 浏览；曲目缓存后本地播放
+- AutoEq：导入 ParametricEQ / GraphicEQ / CSV → 10 段均衡
+- ASIO 原生 1-bit：设置项与脚手架（无 SDK 时回退 DoP）
+- 无缝：PCM 顺序 / 单曲 / 列表预加载；末曲边界与 UI 抢切防护
+- 元数据：位深探测；设置「关于」与路线图
+
+0.1.1
+-----
+- 无缝预加载基础、曲目探测增强、版本号显示
+
+0.1.0
+-----
+- B 档初版：资料库、DSP、WASAPI、DoP、歌词、频谱/VU

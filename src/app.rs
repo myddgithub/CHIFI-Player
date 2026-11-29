@@ -95,6 +95,11 @@ pub struct HiFiApp {
     lyrics_need_duration_retry: bool,
     lyrics_rx: mpsc::Receiver<LyricsMsg>,
     lyrics_tx: mpsc::Sender<LyricsMsg>,
+    /// UPnP / DLNA discovery results (settings panel).
+    upnp_devices: Vec<crate::network::UpnpDevice>,
+    upnp_status: String,
+    upnp_scanning: bool,
+    upnp_rx: Option<mpsc::Receiver<Result<Vec<crate::network::UpnpDevice>, String>>>,
 }
 
 impl HiFiApp {
@@ -227,6 +232,10 @@ impl HiFiApp {
             lyrics_need_duration_retry: false,
             lyrics_rx,
             lyrics_tx,
+            upnp_devices: Vec::new(),
+            upnp_status: String::new(),
+            upnp_scanning: false,
+            upnp_rx: None,
         }
     }
 
@@ -287,6 +296,45 @@ impl HiFiApp {
         };
         let drivers = crate::engine::dsd_out::list_asio_drivers();
         self.asio_cache = Some((cpal, drivers));
+    }
+
+    fn start_upnp_scan(&mut self) {
+        if self.upnp_scanning {
+            return;
+        }
+        self.upnp_scanning = true;
+        self.upnp_status = self.tr().t("upnp_scanning");
+        let (tx, rx) = mpsc::channel();
+        self.upnp_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crate::network::discover_upnp(std::time::Duration::from_secs(3))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_upnp(&mut self) {
+        let Some(rx) = self.upnp_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(devs)) => {
+                let n = devs.len();
+                self.upnp_devices = devs;
+                self.upnp_scanning = false;
+                self.upnp_status = self.tr().tf("upnp_ok", n);
+            }
+            Ok(Err(e)) => {
+                self.upnp_scanning = false;
+                self.upnp_status = format!("{}: {e}", self.tr().t("upnp_fail"));
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.upnp_rx = Some(rx);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.upnp_scanning = false;
+            }
+        }
     }
 
     fn poll_duration_probes(&mut self) {
@@ -1073,6 +1121,35 @@ impl HiFiApp {
             }
 
             ui.separator();
+            ui.label(bright(&tr.t("network")).strong());
+            ui.label(bright(&tr.t("network_hint")).small());
+            ui.horizontal(|ui| {
+                let label = if self.upnp_scanning {
+                    tr.t("upnp_scanning")
+                } else {
+                    tr.t("upnp_scan")
+                };
+                if ui
+                    .add_enabled(!self.upnp_scanning, egui::Button::new(bright(&label)))
+                    .clicked()
+                {
+                    self.start_upnp_scan();
+                }
+            });
+            if !self.upnp_status.is_empty() {
+                ui.label(bright(&self.upnp_status).small());
+            }
+            if self.upnp_devices.is_empty() && !self.upnp_scanning {
+                ui.label(bright(&tr.t("upnp_none")).small());
+            } else {
+                for d in &self.upnp_devices {
+                    ui.label(
+                        bright(&format!("· [{}] {} — {}", d.kind, d.name, d.location)).small(),
+                    );
+                }
+            }
+
+            ui.separator();
             ui.label(bright(&tr.t("font_section")));
             ui.label(bright(&self.font_status).small());
 
@@ -1332,6 +1409,7 @@ impl eframe::App for HiFiApp {
         }
         self.poll_cover_jobs(ctx);
         self.poll_duration_probes();
+        self.poll_upnp();
         let snap = self.engine.snapshot();
         if snap.path != self.last_snap_path {
             self.last_snap_path = snap.path.clone();

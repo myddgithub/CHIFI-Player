@@ -61,9 +61,9 @@ pub struct HiFiApp {
     asio_cache: Option<(Vec<String>, Vec<crate::engine::dsd_out::AsioDriverInfo>)>,
     /// Background library prune (drop missing files without blocking startup).
     library_prune_rx: Option<mpsc::Receiver<Library>>,
-    /// Background duration probe: track index → secs.
-    duration_probe_rx: mpsc::Receiver<(usize, f64)>,
-    duration_probe_tx: mpsc::Sender<(usize, f64)>,
+    /// Background metadata probe: track index → duration/sample-rate/channels.
+    duration_probe_rx: mpsc::Receiver<(usize, crate::engine::decoder::ProbeInfo)>,
+    duration_probe_tx: mpsc::Sender<(usize, crate::engine::decoder::ProbeInfo)>,
     duration_probe_inflight: HashSet<usize>,
     /// Library sidebar filter: all / favorites / folder.
     lib_filter: LibFilter,
@@ -287,14 +287,24 @@ impl HiFiApp {
     }
 
     fn poll_duration_probes(&mut self) {
-        while let Ok((idx, secs)) = self.duration_probe_rx.try_recv() {
+        while let Ok((idx, info)) = self.duration_probe_rx.try_recv() {
             self.duration_probe_inflight.remove(&idx);
-            if secs > 0.05 {
-                if let Some(t) = self.library.tracks.get_mut(idx) {
-                    if t.duration_secs <= 0.05 {
-                        t.duration_secs = secs;
-                        self.mark_persist();
-                    }
+            if let Some(t) = self.library.tracks.get_mut(idx) {
+                let mut changed = false;
+                if info.duration_secs > 0.05 && t.duration_secs <= 0.05 {
+                    t.duration_secs = info.duration_secs;
+                    changed = true;
+                }
+                if info.sample_rate > 0 && t.sample_rate_hz == 0 {
+                    t.sample_rate_hz = info.sample_rate;
+                    changed = true;
+                }
+                if info.channels > 0 && t.channels == 0 {
+                    t.channels = info.channels;
+                    changed = true;
+                }
+                if changed {
+                    self.mark_persist();
                 }
             }
         }
@@ -320,8 +330,8 @@ impl HiFiApp {
             self.duration_probe_inflight.insert(idx);
             let tx = self.duration_probe_tx.clone();
             std::thread::spawn(move || {
-                let secs = crate::engine::decoder::probe_duration(&path).unwrap_or(0.0);
-                let _ = tx.send((idx, secs));
+                let info = crate::engine::decoder::probe_info(&path).unwrap_or_default();
+                let _ = tx.send((idx, info));
             });
             kicked += 1;
         }
@@ -1120,14 +1130,17 @@ impl HiFiApp {
                                 snap.duration_secs
                             };
                             let meta = format!(
-                                "{}  ·  {}  ·  {}",
+                                "{}  ·  {}  ·  {}  ·  {}",
                                 t.format_label(),
                                 format_time(dur),
-                                if snap.sample_rate > 0 {
+                                if t.sample_rate_hz > 0 {
+                                    format!("{} Hz", t.sample_rate_hz)
+                                } else if snap.sample_rate > 0 {
                                     format!("{} Hz", snap.sample_rate)
                                 } else {
                                     String::new()
-                                }
+                                },
+                                t.channel_label(),
                             );
                             ui.label(
                                 egui::RichText::new(meta.trim_end_matches([' ', '·']))
@@ -1291,8 +1304,20 @@ impl eframe::App for HiFiApp {
         if let Some(idx) = self.selected {
             if snap.duration_secs > 0.5 {
                 if let Some(t) = self.library.tracks.get_mut(idx) {
+                    let mut changed = false;
                     if (t.duration_secs - snap.duration_secs).abs() > 0.5 {
                         t.duration_secs = snap.duration_secs;
+                        changed = true;
+                    }
+                    if t.sample_rate_hz == 0 && snap.sample_rate > 0 {
+                        t.sample_rate_hz = snap.sample_rate;
+                        changed = true;
+                    }
+                    if t.channels == 0 {
+                        t.channels = 2;
+                        changed = true;
+                    }
+                    if changed {
                         self.mark_persist();
                     }
                 }

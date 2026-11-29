@@ -30,6 +30,12 @@ pub struct Track {
     /// Cached duration in seconds (0 = unknown). Filled by probe or after play.
     #[serde(default)]
     pub duration_secs: f64,
+    /// Original source sample rate (0 = unknown).
+    #[serde(default)]
+    pub sample_rate_hz: u32,
+    /// Source channel count (0 = unknown).
+    #[serde(default)]
+    pub channels: u8,
 }
 
 impl Track {
@@ -57,6 +63,8 @@ impl Track {
             cover: None,
             rating: 0,
             duration_secs: 0.0,
+            sample_rate_hz: 0,
+            channels: 0,
         }
     }
 
@@ -77,6 +85,15 @@ impl Track {
             "—".into()
         } else {
             ext
+        }
+    }
+
+    pub fn channel_label(&self) -> String {
+        match self.channels {
+            0 => "— ch".into(),
+            1 => "Mono".into(),
+            2 => "Stereo".into(),
+            n => format!("{n} ch"),
         }
     }
 
@@ -271,6 +288,8 @@ impl Library {
                 cover: None,
                 rating: 0,
                 duration_secs: t.duration_secs,
+                sample_rate_hz: 0,
+                channels: 2,
             });
             new_idxs.push(self.tracks.len() - 1);
             n += 1;

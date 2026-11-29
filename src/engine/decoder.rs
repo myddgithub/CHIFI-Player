@@ -20,6 +20,13 @@ pub struct DecodedTrack {
     pub duration_secs: f64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProbeInfo {
+    pub duration_secs: f64,
+    pub sample_rate: u32,
+    pub channels: u8,
+}
+
 pub fn decode_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
     if super::dsd::parse_sacd_path(path).is_some()
         || super::dsd::is_dsd_file(path)
@@ -209,12 +216,12 @@ fn resample_stereo(
 }
 
 /// Lightweight duration probe (headers only — no full decode).
-pub fn probe_duration(path: &Path) -> Option<f64> {
+pub fn probe_info(path: &Path) -> Option<ProbeInfo> {
     if super::dsd::parse_sacd_path(path).is_some() {
         return None; // SACD virtual paths already store duration at import.
     }
     if super::dsd::is_dsd_file(path) {
-        return probe_dsd_duration(path);
+        return probe_dsd_info(path);
     }
     let file = File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -235,17 +242,27 @@ pub fn probe_duration(path: &Path) -> Option<f64> {
         .tracks()
         .iter()
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)?;
-    let sr = track.codec_params.sample_rate? as f64;
+    let sr_u32 = track.codec_params.sample_rate?;
+    let sr = sr_u32 as f64;
+    let channels = track
+        .codec_params
+        .channels
+        .map(|c| c.count() as u8)
+        .unwrap_or(2);
     if let Some(n) = track.codec_params.n_frames {
         let secs = n as f64 / sr;
         if secs.is_finite() && secs > 0.0 {
-            return Some(secs);
+            return Some(ProbeInfo {
+                duration_secs: secs,
+                sample_rate: sr_u32,
+                channels,
+            });
         }
     }
     None
 }
 
-fn probe_dsd_duration(path: &Path) -> Option<f64> {
+fn probe_dsd_info(path: &Path) -> Option<ProbeInfo> {
     // Header-only DSF: sample rate @ offset 56, sample count @ 64 (after DSD/fmt chunks).
     use std::io::{Read, Seek, SeekFrom};
     let mut f = File::open(path).ok()?;
@@ -257,14 +274,19 @@ fn probe_dsd_duration(path: &Path) -> Option<f64> {
     f.seek(SeekFrom::Start(56)).ok()?;
     let mut buf = [0u8; 16];
     f.read_exact(&mut buf).ok()?;
-    let sample_rate = u32::from_le_bytes(buf[0..4].try_into().ok()?) as f64;
+    let sample_rate_u32 = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    let sample_rate = sample_rate_u32 as f64;
     let sample_count = u64::from_le_bytes(buf[8..16].try_into().ok()?) as f64;
     if sample_rate <= 0.0 || sample_count <= 0.0 {
         return None;
     }
     let secs = sample_count / sample_rate;
     if secs.is_finite() && secs > 0.0 {
-        Some(secs)
+        Some(ProbeInfo {
+            duration_secs: secs,
+            sample_rate: sample_rate_u32,
+            channels: 2,
+        })
     } else {
         None
     }

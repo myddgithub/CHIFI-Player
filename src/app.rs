@@ -1077,13 +1077,20 @@ impl eframe::App for HiFiApp {
                         .max_rect(mid_r)
                         .layout(egui::Layout::top_down(egui::Align::Center)),
                     |ui| {
-                        // Equal-size transport buttons, centered in the mid column.
+                        // Equal-size transport + lyrics toggle, centered as one group.
                         let btn = 44.0_f32;
+                        let lyrics_label = if self.show_lyrics {
+                            tr.t("lyrics_hide")
+                        } else {
+                            tr.t("lyrics_show")
+                        };
+                        // Approx lyrics chip width for centering the whole row.
+                        let lyrics_w = (lyrics_label.chars().count() as f32 * 13.0 + 16.0)
+                            .clamp(72.0, 110.0);
+                        let transport_w = btn * 3.0 + 24.0 + 8.0 + lyrics_w;
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 12.0;
-                            // Center the three buttons as a group inside the column.
-                            let group_w = btn * 3.0 + 24.0;
-                            let pad = ((col_w - group_w) * 0.5).max(0.0);
+                            let pad = ((col_w - transport_w) * 0.5).max(0.0);
                             ui.add_space(pad);
                             if ui
                                 .add_sized(
@@ -1123,47 +1130,67 @@ impl eframe::App for HiFiApp {
                             {
                                 self.play_next(1);
                             }
+                            ui.add_space(4.0);
+                            if ui
+                                .add_sized(
+                                    [lyrics_w, btn * 0.72],
+                                    egui::Button::new(
+                                        egui::RichText::new(&lyrics_label).size(12.0),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.show_lyrics = !self.show_lyrics;
+                                self.mark_persist();
+                            }
                         });
-                        // Play modes — larger text, centered as a group.
-                        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let modes = [
-                                    (PlaybackMode::Sequential, tr.t("repeat_seq")),
-                                    (PlaybackMode::RepeatAll, tr.t("repeat_all")),
-                                    (PlaybackMode::RepeatOne, tr.t("repeat_one")),
-                                    (PlaybackMode::Shuffle, tr.t("shuffle")),
-                                ];
-                                for (m, label) in modes {
-                                    let selected = self.mode == m;
-                                    if ui
-                                        .selectable_label(
-                                            selected,
-                                            egui::RichText::new(label).size(14.0),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.set_play_mode(m);
-                                    }
-                                }
+                        // Play modes — measure then pad so the whole chip row is centered.
+                        let modes = [
+                            (PlaybackMode::Sequential, tr.t("repeat_seq")),
+                            (PlaybackMode::RepeatAll, tr.t("repeat_all")),
+                            (PlaybackMode::RepeatOne, tr.t("repeat_one")),
+                            (PlaybackMode::Shuffle, tr.t("shuffle")),
+                        ];
+                        let mode_gap = 8.0_f32;
+                        let approx_modes_w: f32 = modes
+                            .iter()
+                            .map(|(_, s)| s.chars().count() as f32 * 14.0 + 12.0)
+                            .sum::<f32>()
+                            + 40.0
+                            + mode_gap * (modes.len() as f32);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = mode_gap;
+                            let pad = ((col_w - approx_modes_w) * 0.5).max(0.0);
+                            ui.add_space(pad);
+                            for (m, label) in &modes {
+                                let selected = self.mode == *m;
                                 if ui
-                                    .button(egui::RichText::new("A-B").size(14.0))
+                                    .selectable_label(
+                                        selected,
+                                        egui::RichText::new(label).size(14.0),
+                                    )
                                     .clicked()
                                 {
-                                    if self.ab_a.is_none() {
-                                        self.ab_a = Some(snap.position_secs);
-                                        self.ab_b = None;
-                                        self.status_line = self.tr().t("ab_a");
-                                    } else if self.ab_b.is_none() {
-                                        self.ab_b = Some(snap.position_secs);
-                                        self.status_line = self.tr().t("ab_on");
-                                    } else {
-                                        self.ab_a = None;
-                                        self.ab_b = None;
-                                        self.status_line = self.tr().t("ab_off");
-                                    }
+                                    self.set_play_mode(*m);
                                 }
-                            });
+                            }
+                            if ui
+                                .button(egui::RichText::new("A-B").size(14.0))
+                                .clicked()
+                            {
+                                if self.ab_a.is_none() {
+                                    self.ab_a = Some(snap.position_secs);
+                                    self.ab_b = None;
+                                    self.status_line = self.tr().t("ab_a");
+                                } else if self.ab_b.is_none() {
+                                    self.ab_b = Some(snap.position_secs);
+                                    self.status_line = self.tr().t("ab_on");
+                                } else {
+                                    self.ab_a = None;
+                                    self.ab_b = None;
+                                    self.status_line = self.tr().t("ab_off");
+                                }
+                            }
                         });
                     },
                 );
@@ -1589,27 +1616,35 @@ impl eframe::App for HiFiApp {
             .show(ctx, |ui| {
                 let avail = ui.available_size();
                 let full_w = avail.x.max(1.0);
-                let toggle_h = 22.0_f32;
                 let lyrics_on = self.show_lyrics;
+                let time_row_h = 18.0_f32;
                 let meter_h = if lyrics_on {
                     82.0_f32
                 } else {
                     // Fill remaining space below cover when lyrics are hidden.
-                    (avail.y - 200.0 - toggle_h).clamp(120.0, avail.y * 0.55)
+                    (avail.y - 180.0).clamp(140.0, avail.y * 0.58)
                 };
                 let cover_side = if lyrics_on {
                     full_w
-                        .min((avail.y - meter_h - 160.0).max(140.0))
+                        .min((avail.y - meter_h - 140.0).max(140.0))
                         .clamp(140.0, 380.0)
                 } else {
                     full_w
-                        .min((avail.y - meter_h - toggle_h - 20.0).max(140.0))
+                        .min((avail.y - meter_h - 12.0).max(140.0))
                         .clamp(140.0, 420.0)
                 };
                 let lyrics_h = if lyrics_on {
-                    (avail.y - cover_side - meter_h - toggle_h - 18.0).max(120.0)
+                    (avail.y - cover_side - meter_h - 12.0).max(120.0)
                 } else {
                     0.0
+                };
+
+                // Wave 2/3 + VU 1/3 of the meter body (excluding the time labels).
+                let body_h = (meter_h - time_row_h - 4.0).max(40.0);
+                let (wave_h, vu_h) = if lyrics_on {
+                    (48.0_f32, 16.0_f32)
+                } else {
+                    ((body_h * (2.0 / 3.0)).max(48.0), (body_h * (1.0 / 3.0)).max(24.0))
                 };
 
                 ui.vertical_centered(|ui| {
@@ -1639,30 +1674,7 @@ impl eframe::App for HiFiApp {
                     }
                 });
 
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    let label = if self.show_lyrics {
-                        tr.t("lyrics_hide")
-                    } else {
-                        tr.t("lyrics_show")
-                    };
-                    if ui
-                        .small_button(egui::RichText::new(label).size(12.0))
-                        .clicked()
-                    {
-                        self.show_lyrics = !self.show_lyrics;
-                        self.mark_persist();
-                    }
-                });
-
-                ui.add_space(2.0);
-                // Wave + VU — taller when lyrics are off.
-                let wave_h = if lyrics_on {
-                    48.0
-                } else {
-                    (meter_h - 28.0).max(64.0)
-                };
-                let vu_h = if lyrics_on { 16.0 } else { 22.0 };
+                ui.add_space(4.0);
                 ui.allocate_ui_with_layout(
                     egui::vec2(full_w, meter_h),
                     egui::Layout::top_down(egui::Align::Min),

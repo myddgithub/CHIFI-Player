@@ -475,7 +475,7 @@ impl HiFiApp {
     ) {
         for node in nodes {
             // Keep label on one line; horizontal ScrollArea handles overflow.
-            let raw = format!("▪ {} ({})", node.name, node.track_count);
+            let raw = format!("{} ({})", node.name, node.track_count);
             let label = egui::RichText::new(raw).color(theme::TEXT_BRIGHT());
             let is_sel = selected
                 .as_ref()
@@ -1117,7 +1117,7 @@ impl eframe::App for HiFiApp {
                 if ui
                     .selectable_label(
                         self.folder_filter.is_none(),
-                        egui::RichText::new(format!("▪ {}", tr.t("all_tracks")))
+                        egui::RichText::new(tr.t("all_tracks"))
                             .color(theme::TEXT_BRIGHT()),
                     )
                     .clicked()

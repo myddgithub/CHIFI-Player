@@ -1223,6 +1223,11 @@ impl HiFiApp {
             });
             ui.label(bright(&tr.t("dsd_dop_hint")).small());
             ui.label(bright(&tr.t("dsd_asio_hint")).small());
+            if crate::engine::asio_dsd::native_dsd_available() {
+                ui.label(bright(&tr.t("dsd_asio_ready")).small());
+            } else {
+                ui.label(bright(&tr.t("dsd_asio_stub")).small());
+            }
             ui.add_space(4.0);
             ui.label(bright(&tr.t("asio_drivers")));
             self.ensure_asio_cache();

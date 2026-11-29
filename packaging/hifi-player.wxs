@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- WiX Toolset v3 source for HiFi Player.
+     Build on Windows: see packaging/build-msi.ps1
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+      Id="*"
+      Name="HiFi Player"
+      Language="1033"
+      Version="$(var.ProductVersion)"
+      Manufacturer="HiFi Player"
+      UpgradeCode="B7E2C4A1-9D3F-4E8B-A1C2-5F60718293A4">
+    <Package
+        InstallerVersion="500"
+        Compressed="yes"
+        InstallScope="perUser"
+        Description="Windows B-tier HiFi music player" />
+
+    <MajorUpgrade
+        DowngradeErrorMessage="A newer version of HiFi Player is already installed." />
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <Feature Id="ProductFeature" Title="HiFi Player" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLFOLDER" Name="HiFiPlayer" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="HiFi Player" />
+      </Directory>
+    </Directory>
+
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="ApplicationShortcut" Guid="*">
+        <Shortcut
+            Id="HiFiPlayerStartMenu"
+            Name="HiFi Player"
+            Description="HiFi Player"
+            Target="[INSTALLFOLDER]HiFiPlayer.exe"
+            WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="CleanUpShortcuts" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\HiFiPlayer"
+            Name="installed"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="*">
+        <File
+            Id="HiFiPlayerExe"
+            Source="$(var.ExeSource)"
+            Name="HiFiPlayer.exe"
+            KeyPath="yes" />
+      </Component>
+      <Component Id="Readme" Guid="*">
+        <File Id="ReadmeTxt" Source="$(var.ReadmeSource)" Name="README.txt" />
+      </Component>
+    </ComponentGroup>
+  </Product>
+</Wix>

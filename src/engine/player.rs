@@ -157,6 +157,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut primed_next: Option<(PathBuf, decoder::DecodedTrack, Vec<WaveBin>, SpecGram)> = None;
     let dop_buf = Arc::new(Mutex::new(DopShared::default()));
     let dop_running = Arc::new(AtomicBool::new(false));
+    let mut native_dsd: Option<super::asio_dsd::NativeDsdSession> = None;
     let mut live_spec_cache = SpecGram::empty();
     let mut live_spectrum_cache: Vec<f32> = Vec::new();
     let mut live_spec_tick: u32 = 0;
@@ -225,6 +226,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
                 EngineCommand::Stop => {
                     primed_next = None;
+                    native_dsd = None;
                     let mut b = buffer.lock();
                     b.playing = false;
                     b.cursor = 0;
@@ -248,8 +250,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
                 }
                 EngineCommand::LoadAndPlay(path) => {
-                    // Stop any prior DoP thread.
+                    // Stop any prior DoP / native DSD session.
                     dop_running.store(false, Ordering::SeqCst);
+                    native_dsd = None;
                     buffer.lock().playing = false;
                     dsd_direct = false;
                     target_sr = pcm_sr;
@@ -257,11 +260,45 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
                     snap.lock().status = format!("decoding {}…", path.display());
 
-                    // ASIO native 1-bit (stub): always falls through until SDK FFI lands.
+                    // ASIO native 1-bit (requires local SDK build). On success, skip DoP/PCM.
                     if dsd_mode == DsdOutputMode::AsioNative {
-                        if let Err(e) = super::asio_dsd::try_start_native_dsd(&path, None) {
-                            snap.lock().status =
-                                format!("ASIO native unavailable ({e:#}); trying DoP…");
+                        let hint = {
+                            let drivers = dsd_out::list_asio_drivers();
+                            super::asio_dsd::prefer_sony_clsid(&drivers)
+                                .map(|s| s.to_string())
+                        };
+                        match super::asio_dsd::try_start_native_dsd(
+                            &path,
+                            hint.as_deref(),
+                        ) {
+                            Ok(session) => {
+                                duration = session.duration_secs;
+                                current_path = Some(path.clone());
+                                target_sr = session.dsd_rate;
+                                dsd_direct = true;
+                                let mut s = snap.lock();
+                                s.path = Some(path.clone());
+                                s.duration_secs = duration;
+                                s.sample_rate = session.dsd_rate;
+                                s.error = None;
+                                s.dsd_direct = true;
+                                s.exclusive = true;
+                                s.finished = false;
+                                s.playing = true;
+                                s.status = format!(
+                                    "ASIO native DSD{} · 1-bit",
+                                    session.dsd_rate / 44100
+                                );
+                                s.waveform.clear();
+                                s.spectrogram = SpecGram::empty();
+                                s.live_spectrogram = SpecGram::empty();
+                                native_dsd = Some(session);
+                                continue;
+                            }
+                            Err(e) => {
+                                snap.lock().status =
+                                    format!("ASIO native unavailable ({e:#}); trying DoP…");
+                            }
                         }
                     }
 
@@ -377,7 +414,32 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
         }
 
         {
-            if dsd_direct {
+            if let Some(ref sess) = native_dsd {
+                let done = sess.finished();
+                let mut s = snap.lock();
+                s.playing = !done;
+                s.finished = done;
+                s.duration_secs = duration;
+                s.path = current_path.clone();
+                s.peak_l = 0.0;
+                s.peak_r = 0.0;
+                s.rms_l = 0.0;
+                s.rms_r = 0.0;
+                s.mode = mode;
+                s.dsd_direct = true;
+                s.gapless_armed = false;
+                s.live_wave.clear();
+                s.live_spectrogram = SpecGram::empty();
+                s.live_spectrum.clear();
+                if done {
+                    s.status = "finished".into();
+                }
+                if done {
+                    drop(s);
+                    native_dsd = None;
+                    dsd_direct = false;
+                }
+            } else if dsd_direct {
                 let d = dop_buf.lock();
                 let pos = (d.cursor as f64 / 2.0) / target_sr as f64;
                 let mut s = snap.lock();

@@ -1,6 +1,6 @@
 [package]
 name = "hifi_player"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Windows B-tier HiFi music player (Neutron-aligned DSP + WASAPI exclusive)"
 license = "MIT"
@@ -10,7 +10,11 @@ publish = false
 default = []
 # Local Windows only: needs Steinberg ASIO SDK + LLVM. See build-asio.ps1.
 # Example: $env:CPAL_ASIO_DIR = 'D:\SDKs\ASIO-SDK_2.3.4'; cargo build --release --features asio
+# Also compiles native/asio_dsd_shim.cpp for 1-bit DSD when asio.h is found.
 asio = ["cpal/asio"]
+
+[build-dependencies]
+cc = "1"
 
 [dependencies]
 anyhow = "1"

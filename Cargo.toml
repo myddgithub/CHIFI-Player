@@ -6,9 +6,15 @@ description = "Windows B-tier HiFi music player (Neutron-aligned DSP + WASAPI ex
 license = "MIT"
 publish = false
 
+[features]
+default = []
+# Local Windows only: needs Steinberg ASIO SDK + LLVM. See build-asio.ps1.
+# Example: $env:CPAL_ASIO_DIR = 'D:\SDKs\ASIO-SDK_2.3.4'; cargo build --release --features asio
+asio = ["cpal/asio"]
+
 [dependencies]
 anyhow = "1"
-cpal = "0.15"
+cpal = { version = "0.15", default-features = true }
 crossbeam-channel = "0.5"
 dsd2pcm = { version = "0.2.1", default-features = false }
 eframe = { version = "0.29", default-features = true, features = ["default_fonts", "glow"] }

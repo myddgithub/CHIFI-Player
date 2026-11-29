@@ -135,11 +135,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             "{} · {} Hz · {}",
             output.device_name,
             output.sample_rate,
-            if output.exclusive {
-                "WASAPI Exclusive"
-            } else {
-                "Shared"
-            }
+            output.backend
         );
     }
 

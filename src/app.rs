@@ -785,6 +785,18 @@ impl HiFiApp {
             ui.label(bright(&tr.t("dsd_dop_hint")).small());
             ui.add_space(4.0);
             ui.label(bright(&tr.t("asio_drivers")));
+            if crate::engine::output::asio_feature_enabled() {
+                ui.label(bright(&tr.t("asio_build_yes")).small());
+                let cpal_asio = crate::engine::output::list_asio_cpal_devices();
+                if !cpal_asio.is_empty() {
+                    ui.label(bright(&tr.t("asio_cpal_devs")).small());
+                    for n in &cpal_asio {
+                        ui.label(bright(&format!("· {n}")).small());
+                    }
+                }
+            } else {
+                ui.label(bright(&tr.t("asio_build_no")).small());
+            }
             let asio = crate::engine::dsd_out::list_asio_drivers();
             if asio.is_empty() {
                 ui.label(bright(&tr.t("asio_none")).small());

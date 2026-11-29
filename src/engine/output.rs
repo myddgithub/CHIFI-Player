@@ -35,15 +35,41 @@ pub struct OutputDevice {
     pub buffer: Arc<Mutex<SharedBuffer>>,
     pub device_name: String,
     pub exclusive: bool,
+    /// "ASIO" | "Shared" | …
+    pub backend: String,
 }
 
 impl OutputDevice {
+    /// Prefer ASIO when compiled with `--features asio`, else WASAPI/shared default host.
     pub fn start_shared(buffer: Arc<Mutex<SharedBuffer>>) -> Result<Self> {
-        let host = cpal::default_host();
+        #[cfg(all(windows, feature = "asio"))]
+        {
+            match Self::start_asio(buffer.clone()) {
+                Ok(o) => return Ok(o),
+                Err(e) => eprintln!("ASIO open failed ({e:#}); falling back to default host"),
+            }
+        }
+        Self::start_host(cpal::default_host(), buffer, "Shared", false)
+    }
+
+    #[cfg(all(windows, feature = "asio"))]
+    fn start_asio(buffer: Arc<Mutex<SharedBuffer>>) -> Result<Self> {
+        let host = cpal::host_from_id(cpal::HostId::Asio)
+            .map_err(|e| anyhow!("ASIO host: {e}"))?;
+        Self::start_host(host, buffer, "ASIO", true)
+    }
+
+    fn start_host(
+        host: cpal::Host,
+        buffer: Arc<Mutex<SharedBuffer>>,
+        backend: &str,
+        exclusive: bool,
+    ) -> Result<Self> {
         let device = host
             .default_output_device()
-            .ok_or_else(|| anyhow!("no default output device"))?;
-        let name = device.name().unwrap_or_else(|_| "Default".into());
+            .or_else(|| host.output_devices().ok().and_then(|mut d| d.next()))
+            .ok_or_else(|| anyhow!("no output device on {backend}"))?;
+        let name = device.name().unwrap_or_else(|_| backend.into());
         let config = device.default_output_config().context("output config")?;
         let sample_rate = config.sample_rate().0;
         let channels = config.channels();
@@ -66,7 +92,8 @@ impl OutputDevice {
             _stream: stream,
             buffer,
             device_name: name,
-            exclusive: false,
+            exclusive,
+            backend: backend.into(),
         })
     }
 }
@@ -152,4 +179,27 @@ pub fn list_output_devices() -> Vec<String> {
             devs.filter_map(|d| d.name().ok()).collect()
         })
         .unwrap_or_default()
+}
+
+/// Whether this binary was built with `--features asio`.
+pub fn asio_feature_enabled() -> bool {
+    cfg!(feature = "asio")
+}
+
+/// ASIO device names via cpal (only when feature `asio` is compiled in).
+pub fn list_asio_cpal_devices() -> Vec<String> {
+    #[cfg(all(windows, feature = "asio"))]
+    {
+        let Ok(host) = cpal::host_from_id(cpal::HostId::Asio) else {
+            return Vec::new();
+        };
+        return host
+            .output_devices()
+            .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
+            .unwrap_or_default();
+    }
+    #[cfg(not(all(windows, feature = "asio")))]
+    {
+        Vec::new()
+    }
 }

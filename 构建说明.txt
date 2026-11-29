@@ -35,12 +35,34 @@ EQ 预设选中为高亮色、未选中为面板底色。默认窗口 1440×900�
 产物：target\release\hifi_player.exe
 
 
+二-B、本机 ASIO 编译（可选，CI 不做）
+------------------------------------
+你的 SDK 路径（已确认可用时请指向含 common\asio.h 的根目录）：
+
+  D:\SDKs\ASIO-SDK_2.3.4
+  压缩包备份：D:\SDKs\ASIO-SDK_2.3.4_2025-10-15.zip
+
+另需安装 LLVM，并设置 LIBCLANG_PATH（例：C:\Program Files\LLVM\bin）。
+
+PowerShell：
+
+  $env:CPAL_ASIO_DIR = "D:\SDKs\ASIO-SDK_2.3.4"
+  # 可选：$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+  cd 音频播放器\hifi-player-windows
+  .\build-asio.ps1
+  # 或：cargo build --release --features asio
+
+产物同样在 target\release\hifi_player.exe，启动时优先走 ASIO 主机；
+失败则回退默认共享输出。DSD 仍可用设置里的 DoP；ASIO 原生 1-bit
+比特流（ASIOFuture）尚未接入 cpal，属后续项。
+
+
 三、能力说明（B 档）
 --------------------
 本地资料库 + float32 DSP + Windows 共享/独占输出探测。
 DSD：默认 DSF/DFF / SACD→PCM；设置中可选 DoP 直出（WASAPI 独占，适配索尼等 DSD DAC）。
-设置页会列出本机 ASIO 驱动（含索尼）。ASIO 原生 1-bit 直出需本地 ASIO SDK 编译，CI 包以 DoP 为准。
-尚未包含：完整 AutoEq、UPnP/Chromecast/SMB、ASIO 原生 DSD 比特流（需 SDK）等。
+设置页会列出本机 ASIO 驱动（含索尼）。本地 `--features asio` + SDK 可启用 ASIO PCM 输出。
+尚未包含：完整 AutoEq、UPnP/Chromecast/SMB、ASIO 原生 DSD 1-bit（ASIOFuture）等。
 
 
 四、与网页版关系

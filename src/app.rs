@@ -54,7 +54,7 @@ pub struct HiFiApp {
     cover_decode_tx: mpsc::Sender<CoverDecodeMsg>,
     /// Pending decoded images waiting to become textures.
     cover_decoded: HashMap<PathBuf, egui::ColorImage>,
-    /// Rolling peak history for the foobar-style energy strip under the cover.
+    /// Rolling peak history (mono max) for the waveform strip under the cover.
     peak_history: Vec<f32>,
     right_tab: RightTab,
 }
@@ -332,7 +332,8 @@ impl HiFiApp {
 
     fn show_folder_tree(ui: &mut egui::Ui, nodes: &[FolderNode], selected: &mut Option<PathBuf>) {
         for node in nodes {
-            let label = format!("▪ {} ({})", node.name, node.track_count);
+            let label = egui::RichText::new(format!("▪ {} ({})", node.name, node.track_count))
+                .color(theme::TEXT_BRIGHT);
             let is_sel = selected
                 .as_ref()
                 .map(|p| paths_eq(p, &node.path))
@@ -360,32 +361,47 @@ impl HiFiApp {
     fn draw_dsp_panel(&mut self, ui: &mut egui::Ui) {
         let tr = self.tr();
         let mut changed = false;
+        let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT);
         egui::ScrollArea::vertical().show(ui, |ui| {
             changed |= ui
-                .add(egui::Slider::new(&mut self.dsp.volume, 0.0..=1.0).text(tr.t("volume")))
+                .add(
+                    egui::Slider::new(&mut self.dsp.volume, 0.0..=1.0)
+                        .text(bright(&tr.t("volume")))
+                        .text_color(theme::TEXT_BRIGHT),
+                )
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(&mut self.dsp.preamp_db, -24.0..=12.0).text(tr.t("preamp")))
+                .add(
+                    egui::Slider::new(&mut self.dsp.preamp_db, -24.0..=12.0)
+                        .text(bright(&tr.t("preamp")))
+                        .text_color(theme::TEXT_BRIGHT),
+                )
                 .changed();
             changed |= ui
-                .add(egui::Slider::new(&mut self.dsp.balance, -1.0..=1.0).text(tr.t("balance")))
+                .add(
+                    egui::Slider::new(&mut self.dsp.balance, -1.0..=1.0)
+                        .text(bright(&tr.t("balance")))
+                        .text_color(theme::TEXT_BRIGHT),
+                )
                 .changed();
             ui.separator();
             ui.horizontal(|ui| {
-                changed |= ui.checkbox(&mut self.dsp.eq_on, tr.t("eq")).changed();
-                if ui.button(tr.t("flat")).clicked() {
+                changed |= ui
+                    .checkbox(&mut self.dsp.eq_on, bright(&tr.t("eq")))
+                    .changed();
+                if ui.button(bright(&tr.t("flat"))).clicked() {
                     self.dsp.eq_gains_db = DspSettings::eq_preset_flat();
                     changed = true;
                 }
-                if ui.button(tr.t("bass")).clicked() {
+                if ui.button(bright(&tr.t("bass"))).clicked() {
                     self.dsp.eq_gains_db = DspSettings::eq_preset_bass();
                     changed = true;
                 }
-                if ui.button(tr.t("rock")).clicked() {
+                if ui.button(bright(&tr.t("rock"))).clicked() {
                     self.dsp.eq_gains_db = DspSettings::eq_preset_rock();
                     changed = true;
                 }
-                if ui.button(tr.t("vocal")).clicked() {
+                if ui.button(bright(&tr.t("vocal"))).clicked() {
                     self.dsp.eq_gains_db = DspSettings::eq_preset_vocal();
                     changed = true;
                 }
@@ -397,26 +413,46 @@ impl HiFiApp {
                     format!("{:.0}", EQ_FREQS[i])
                 };
                 changed |= ui
-                    .add(egui::Slider::new(&mut self.dsp.eq_gains_db[i], -12.0..=12.0).text(label))
-                    .changed();
-            }
-            ui.separator();
-            changed |= ui.checkbox(&mut self.dsp.crossfeed, tr.t("crossfeed")).changed();
-            if self.dsp.crossfeed {
-                changed |= ui
                     .add(
-                        egui::Slider::new(&mut self.dsp.crossfeed_mix, 0.0..=0.7).text(tr.t("xf_mix")),
+                        egui::Slider::new(&mut self.dsp.eq_gains_db[i], -12.0..=12.0)
+                            .text(bright(&label))
+                            .text_color(theme::TEXT_BRIGHT),
                     )
                     .changed();
             }
-            changed |= ui.checkbox(&mut self.dsp.surround, tr.t("surround")).changed();
-            changed |= ui.checkbox(&mut self.dsp.compressor, tr.t("compressor")).changed();
-            changed |= ui.checkbox(&mut self.dsp.alc, tr.t("alc")).changed();
-            changed |= ui.checkbox(&mut self.dsp.mono, tr.t("mono")).changed();
-            changed |= ui.checkbox(&mut self.dsp.phase_invert, tr.t("phase")).changed();
-            changed |= ui.checkbox(&mut self.dsp.swap_lr, tr.t("swap_lr")).changed();
-            changed |= ui.checkbox(&mut self.dsp.subsonic, tr.t("subsonic")).changed();
-            changed |= ui.checkbox(&mut self.dsp.ultrasonic, tr.t("ultrasonic")).changed();
+            ui.separator();
+            changed |= ui
+                .checkbox(&mut self.dsp.crossfeed, bright(&tr.t("crossfeed")))
+                .changed();
+            if self.dsp.crossfeed {
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.dsp.crossfeed_mix, 0.0..=0.7)
+                            .text(bright(&tr.t("xf_mix")))
+                            .text_color(theme::TEXT_BRIGHT),
+                    )
+                    .changed();
+            }
+            changed |= ui
+                .checkbox(&mut self.dsp.surround, bright(&tr.t("surround")))
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.dsp.compressor, bright(&tr.t("compressor")))
+                .changed();
+            changed |= ui.checkbox(&mut self.dsp.alc, bright(&tr.t("alc"))).changed();
+            changed |= ui.checkbox(&mut self.dsp.mono, bright(&tr.t("mono"))).changed();
+            changed |= ui
+                .checkbox(&mut self.dsp.phase_invert, bright(&tr.t("phase")))
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.dsp.swap_lr, bright(&tr.t("swap_lr")))
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.dsp.subsonic, bright(&tr.t("subsonic")))
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.dsp.ultrasonic, bright(&tr.t("ultrasonic")))
+                .changed();
             if changed {
                 self.apply_dsp();
             }
@@ -769,7 +805,11 @@ impl eframe::App for HiFiApp {
                 });
                 ui.add_space(4.0);
                 if ui
-                    .selectable_label(self.folder_filter.is_none(), format!("▪ {}", tr.t("all_tracks")))
+                    .selectable_label(
+                        self.folder_filter.is_none(),
+                        egui::RichText::new(format!("▪ {}", tr.t("all_tracks")))
+                            .color(theme::TEXT_BRIGHT),
+                    )
                     .clicked()
                 {
                     self.folder_filter = None;
@@ -797,19 +837,28 @@ impl eframe::App for HiFiApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if ui
-                        .selectable_label(self.right_tab == RightTab::Playlist, tr.t("playlist"))
+                        .selectable_label(
+                            self.right_tab == RightTab::Playlist,
+                            egui::RichText::new(tr.t("playlist")).color(theme::TEXT_BRIGHT),
+                        )
                         .clicked()
                     {
                         self.right_tab = RightTab::Playlist;
                     }
                     if ui
-                        .selectable_label(self.right_tab == RightTab::Dsp, tr.t("dsp_tab"))
+                        .selectable_label(
+                            self.right_tab == RightTab::Dsp,
+                            egui::RichText::new(tr.t("dsp_tab")).color(theme::TEXT_BRIGHT),
+                        )
                         .clicked()
                     {
                         self.right_tab = RightTab::Dsp;
                     }
                     if ui
-                        .selectable_label(self.right_tab == RightTab::Settings, tr.t("settings"))
+                        .selectable_label(
+                            self.right_tab == RightTab::Settings,
+                            egui::RichText::new(tr.t("settings")).color(theme::TEXT_BRIGHT),
+                        )
                         .clicked()
                     {
                         self.right_tab = RightTab::Settings;
@@ -848,11 +897,7 @@ impl eframe::App for HiFiApp {
                                         self.library.tracks[idx].display_artist(&unknown_artist);
                                     let selected = self.selected == Some(idx);
                                     let line = format!("{:>3}  {}  ·  {}", row + 1, title, artist);
-                                    let color = if selected {
-                                        theme::TEXT_BRIGHT
-                                    } else {
-                                        theme::TEXT
-                                    };
+                                    let color = theme::TEXT_BRIGHT;
                                     if ui
                                         .selectable_label(
                                             selected,
@@ -905,7 +950,7 @@ impl eframe::App for HiFiApp {
             )
             .show(ctx, |ui| {
                 let avail = ui.available_size();
-                let meter_h = 56.0_f32;
+                let meter_h = 64.0_f32;
                 let title_h = 48.0_f32;
                 let side = (avail.x.min(avail.y - meter_h - title_h) - 8.0).clamp(160.0, 640.0);
                 ui.vertical_centered(|ui| {
@@ -943,41 +988,33 @@ impl eframe::App for HiFiApp {
                         egui::vec2(bar_w, meter_h),
                         egui::Layout::top_down(egui::Align::Center),
                         |ui| {
-                            // Progress scrubber under cover
-                            let mut pos = snap.position_secs as f32;
-                            let dur = snap.duration_secs.max(0.001) as f32;
+                            let dur = snap.duration_secs.max(0.001);
+                            let progress = (snap.position_secs / dur).clamp(0.0, 1.0) as f32;
+
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(format_time(snap.position_secs))
-                                        .color(theme::TEXT)
+                                        .color(theme::TEXT_BRIGHT)
                                         .monospace()
                                         .small(),
                                 );
-                                ui.scope(|ui| {
-                                    ui.set_width(bar_w - 100.0);
-                                    if ui
-                                        .add(
-                                            egui::Slider::new(&mut pos, 0.0..=dur)
-                                                .show_value(false)
-                                                .trailing_fill(true),
-                                        )
-                                        .changed()
-                                    {
-                                        self.engine.send(EngineCommand::Seek(pos as f64));
-                                    }
-                                });
-                                ui.label(
-                                    egui::RichText::new(format_time(snap.duration_secs))
-                                        .color(theme::TEXT)
-                                        .monospace()
-                                        .small(),
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format_time(snap.duration_secs))
+                                                .color(theme::TEXT_BRIGHT)
+                                                .monospace()
+                                                .small(),
+                                        );
+                                    },
                                 );
                             });
 
-                            // Energy strip (waveform / VU under cover)
-                            let (wave_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(bar_w - 8.0, 28.0),
-                                egui::Sense::hover(),
+                            // Waveform = seek scrubber (progress overlaid; no separate slider)
+                            let (wave_rect, wave_resp) = ui.allocate_exact_size(
+                                egui::vec2(bar_w - 8.0, 30.0),
+                                egui::Sense::click_and_drag(),
                             );
                             ui.painter()
                                 .rect_filled(wave_rect, 0.0, theme::BG_PANEL);
@@ -996,30 +1033,36 @@ impl eframe::App for HiFiApp {
                                     egui::pos2(x, y),
                                     egui::vec2(bar_w_px.max(1.0) - 0.5, h),
                                 );
-                                let t = i as f32 / n as f32;
-                                let col = egui::Color32::from_rgb(
-                                    (70.0 + 40.0 * t) as u8,
-                                    (140.0 + 60.0 * t) as u8,
-                                    (200.0 + 30.0 * (1.0 - t)) as u8,
-                                );
+                                let played = (i as f32 + 0.5) / n as f32 <= progress;
+                                let col = if played {
+                                    theme::ACCENT
+                                } else {
+                                    egui::Color32::from_rgb(70, 100, 140)
+                                };
                                 ui.painter().rect_filled(r, 0.0, col);
                             }
+                            // Progress caret
+                            let px = wave_rect.left() + wave_rect.width() * progress;
+                            ui.painter().vline(
+                                px,
+                                wave_rect.y_range(),
+                                egui::Stroke::new(2.0_f32, theme::TEXT_BRIGHT),
+                            );
+                            if wave_resp.clicked() || wave_resp.dragged() {
+                                if let Some(pos) = wave_resp.interact_pointer_pos() {
+                                    let t = ((pos.x - wave_rect.left()) / wave_rect.width())
+                                        .clamp(0.0, 1.0);
+                                    self.engine
+                                        .send(EngineCommand::Seek(t as f64 * dur));
+                                }
+                            }
 
-                            // Stereo peak meters
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("L")
-                                        .color(theme::TEXT_DIM)
-                                        .small(),
-                                );
-                                draw_vu(ui, snap.peak_l, bar_w * 0.38);
-                                ui.label(
-                                    egui::RichText::new("R")
-                                        .color(theme::TEXT_DIM)
-                                        .small(),
-                                );
-                                draw_vu(ui, snap.peak_r, bar_w * 0.38);
-                            });
+                            // Stereo energy: center → sides (L left, R right)
+                            let (vu_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(bar_w - 8.0, 12.0),
+                                egui::Sense::hover(),
+                            );
+                            draw_vu_center_out(ui, vu_rect, snap.peak_l, snap.peak_r);
                         },
                     );
 
@@ -1058,21 +1101,67 @@ fn format_time(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-fn draw_vu(ui: &mut egui::Ui, peak: f32, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 1.0, theme::BG_PANEL);
-    let p = peak.clamp(0.0, 1.0).sqrt();
-    let fill = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * p, rect.height()));
-    let col = if p > 0.9 {
+/// Stereo VU: energy grows from the center outward (L ← · → R).
+fn draw_vu_center_out(ui: &mut egui::Ui, rect: egui::Rect, peak_l: f32, peak_r: f32) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 1.0, theme::BG_PANEL);
+    painter.rect_stroke(rect, 1.0, egui::Stroke::new(1.0_f32, theme::BORDER));
+
+    let mid = rect.center().x;
+    let half = rect.width() * 0.5;
+    let l = peak_l.clamp(0.0, 1.0).sqrt();
+    let r = peak_r.clamp(0.0, 1.0).sqrt();
+    let col_l = vu_color(l);
+    let col_r = vu_color(r);
+
+    let left_w = half * l;
+    let right_w = half * r;
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(mid - left_w, rect.top() + 1.0),
+            egui::pos2(mid, rect.bottom() - 1.0),
+        ),
+        0.0,
+        col_l,
+    );
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(mid, rect.top() + 1.0),
+            egui::pos2(mid + right_w, rect.bottom() - 1.0),
+        ),
+        0.0,
+        col_r,
+    );
+    // Center tick
+    painter.vline(
+        mid,
+        rect.y_range(),
+        egui::Stroke::new(1.0_f32, theme::TEXT_BRIGHT),
+    );
+    painter.text(
+        egui::pos2(rect.left() + 4.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "L",
+        egui::FontId::proportional(10.0),
+        theme::TEXT_BRIGHT,
+    );
+    painter.text(
+        egui::pos2(rect.right() - 4.0, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        "R",
+        egui::FontId::proportional(10.0),
+        theme::TEXT_BRIGHT,
+    );
+}
+
+fn vu_color(p: f32) -> egui::Color32 {
+    if p > 0.9 {
         egui::Color32::from_rgb(220, 90, 70)
     } else if p > 0.7 {
         egui::Color32::from_rgb(220, 180, 70)
     } else {
         theme::ACCENT
-    };
-    ui.painter().rect_filled(fill, 1.0, col);
-    ui.painter()
-        .rect_stroke(rect, 1.0, egui::Stroke::new(1.0_f32, theme::BORDER));
+    }
 }
 
 fn shorten(s: &str, n: usize) -> String {

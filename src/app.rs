@@ -488,17 +488,28 @@ impl HiFiApp {
             } else {
                 let id = ui.make_persistent_id(("folder", node.path.to_string_lossy().to_string()));
                 let default_open = depth == 0;
-                egui::collapsing_header::CollapsingState::load_with_default_open(
+                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
                     id,
                     default_open,
-                )
-                .show_header(ui, |ui| {
+                );
+                let header_res = ui.horizontal(|ui| {
+                    // "+" collapsed, "-" expanded (instead of default triangle).
+                    state.show_toggle_button(ui, |ui, openness, response| {
+                        let glyph = if openness >= 0.5 { "−" } else { "+" };
+                        ui.painter().text(
+                            response.rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            glyph,
+                            egui::FontId::monospace(14.0),
+                            theme::TEXT_BRIGHT(),
+                        );
+                    });
                     if ui.selectable_label(is_sel, label).clicked() {
                         *selected = Some(node.path.clone());
                     }
-                })
-                .body(|ui| {
+                });
+                state.show_body_indented(&header_res.response, ui, |ui| {
                     let children: Vec<_> = node.children.values().cloned().collect();
                     Self::show_folder_tree(ui, &children, selected, depth + 1);
                 });

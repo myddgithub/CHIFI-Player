@@ -1378,6 +1378,20 @@ impl HiFiApp {
                 self.mark_persist();
                 self.flush_persist_if_dirty();
             }
+            if ui.button(bright(&tr.t("clear_upnp_cache"))).clicked() {
+                let dir = crate::persist::data_dir().join("upnp-cache");
+                let mut n = 0usize;
+                if dir.is_dir() {
+                    if let Ok(rd) = std::fs::read_dir(&dir) {
+                        for e in rd.flatten() {
+                            if e.path().is_file() && std::fs::remove_file(e.path()).is_ok() {
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+                self.status_line = self.tr().tf("clear_upnp_ok", n);
+            }
 
             ui.separator();
             ui.label(bright(&tr.t("about")).strong());
@@ -1389,8 +1403,17 @@ impl HiFiApp {
                 ))
                 .small(),
             );
+            ui.label(
+                bright(&format!(
+                    "{}: {}",
+                    tr.t("data_dir"),
+                    crate::persist::data_dir().display()
+                ))
+                .small(),
+            );
             ui.label(bright(&tr.t("about_gapless")).small());
             ui.label(bright(&tr.t("about_roadmap")).small());
+            ui.label(bright(&tr.t("about_release")).small());
             ui.add_space(4.0);
             ui.label(bright(&tr.t("b_note")).small());
             ui.label(bright(&tr.t("settings_hint")).small());

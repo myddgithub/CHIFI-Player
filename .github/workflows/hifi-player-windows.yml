@@ -43,18 +43,30 @@ jobs:
       - name: Stage package
         shell: pwsh
         run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches.Groups[1].Value
+          if (-not $ver) { $ver = "0.0.0" }
           $out = "dist/HiFiPlayer-windows-x64"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item "target/release/hifi_player.exe" "$out/HiFiPlayer.exe"
           Copy-Item "构建说明.txt" "$out/使用说明.txt"
+          if (Test-Path "CHANGELOG.txt") {
+            Copy-Item "CHANGELOG.txt" "$out/CHANGELOG.txt"
+          }
           @"
-          HiFi Player (Windows x64)
-          ========================
+          HiFi Player v$ver (Windows x64)
+          ===============================
           双击 HiFiPlayer.exe 即可运行，无需安装 Rust。
           首次运行若被 Windows SmartScreen 拦截：更多信息 → 仍要运行。
-          用法：Import files / Import folder 导入本地音乐。
+
+          资料库保存在 %APPDATA%\HiFiPlayer\
+          UPnP 缓存：%APPDATA%\HiFiPlayer\upnp-cache\
+
+          详见 使用说明.txt 与 CHANGELOG.txt。
+          打 tag（例：hifi-player-v$ver）会自动发 GitHub Release。
+          代码签名 / MSI 安装包需本机另行完成（CI 仅提供 zip）。
           "@ | Set-Content -Encoding UTF8 "$out/README.txt"
           Compress-Archive -Path $out -DestinationPath "dist/HiFiPlayer-windows-x64.zip" -Force
+          echo "PACKAGED_VERSION=$ver" >> $env:GITHUB_ENV
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -69,6 +81,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: 音频播放器/hifi-player-windows/dist/HiFiPlayer-windows-x64.zip
+          body_path: 音频播放器/hifi-player-windows/CHANGELOG.txt
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

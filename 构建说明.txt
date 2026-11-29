@@ -74,10 +74,18 @@ DSD：默认 DSF/DFF / SACD→PCM；设置中可选 DoP 直出（WASAPI 独占�
 1. ASIO 原生 1-bit DSD（脚手架已加；完整 FFI 需本地 SDK）
 2. AutoEq：设置 → DSP「导入 AutoEq」可读 ParametricEQ.txt / GraphicEQ / CSV → 10 段
 3. UPnP：设置 → 扫描 → 点 MediaServer 浏览目录；曲目缓存到 %APPDATA%\HiFiPlayer\upnp-cache 后播放
-4. 发行打磨（安装包、签名、Release 说明）
+4. 发行：CI zip + tag Release 已就绪；MSI 安装包 / 代码签名需本机
 
 
-五、与网页版关系
+五、发版（zip / GitHub Release）
+--------------------------------
+1. Actions「HiFi Player Windows Build」成功后下载 Artifacts 中的 zip
+2. 正式发版：打 tag（例 git tag hifi-player-v0.1.2 && git push origin hifi-player-v0.1.2）
+   → workflow 自动创建 Release 并挂上 zip（说明取自 CHANGELOG.txt）
+3. 代码签名与 MSI：不在 CI 内；本机用 signtool / WiX 等自行完成
+
+
+六、与网页版关系
 ----------------
 同目录上层的「高保真音频播放器.html」仍可双击用浏览器打开，零安装试用交互。
 本 exe 才是原生听感路线。

@@ -3,11 +3,12 @@ HiFi Player — 变更摘要
 
 0.1.2
 -----
-- UPnP：SSDP 发现 + ContentDirectory 浏览；曲目缓存后本地播放
+- UPnP：SSDP 发现 + ContentDirectory 浏览；曲目缓存后本地播放；可清空缓存
 - AutoEq：导入 ParametricEQ / GraphicEQ / CSV → 10 段均衡
 - ASIO 原生 1-bit：设置项与脚手架（无 SDK 时回退 DoP）
 - 无缝：PCM 顺序 / 单曲 / 列表预加载；末曲边界与 UI 抢切防护
-- 元数据：位深探测；设置「关于」与路线图
+- 元数据：位深探测；设置「关于」与数据目录
+- 发行：CI zip 含 CHANGELOG；tag hifi-player-v* 自动 Release
 
 0.1.1
 -----

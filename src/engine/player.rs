@@ -77,6 +77,8 @@ pub struct PlayerSnapshot {
     pub live_window_start: f64,
     /// Length of the live window in seconds.
     pub live_window_secs: f64,
+    /// True when a gapless next track is already decoded and ready to swap in.
+    pub gapless_armed: bool,
 }
 
 impl Default for PlaybackMode {
@@ -166,21 +168,28 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     dop_running.store(false, Ordering::SeqCst);
                     return;
                 }
-                EngineCommand::SetMode(m) => mode = m,
+                EngineCommand::SetMode(m) => {
+                    mode = m;
+                    if matches!(m, PlaybackMode::Shuffle) {
+                        primed_next = None;
+                    }
+                }
                 EngineCommand::SetDsdMode(m) => dsd_mode = m,
                 EngineCommand::SetDsp(settings) => {
                     buffer.lock().dsp.set_settings(settings);
                 }
                 EngineCommand::PrimeNext(path) => {
-                    if current_path.as_ref() == Some(&path) {
-                        primed_next = None;
-                        continue;
-                    }
+                    // Same-path prime is intentional for RepeatOne gapless loops.
                     let already = primed_next
                         .as_ref()
                         .map(|(p, _, _, _)| p == &path)
                         .unwrap_or(false);
                     if already {
+                        continue;
+                    }
+                    // DSD/DoP path cannot swap into the PCM buffer gaplessly yet.
+                    if dsd_direct {
+                        primed_next = None;
                         continue;
                     }
                     match decoder::decode_file(&path, pcm_sr) {
@@ -215,6 +224,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
                 }
                 EngineCommand::Stop => {
+                    primed_next = None;
                     let mut b = buffer.lock();
                     b.playing = false;
                     b.cursor = 0;
@@ -401,10 +411,13 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         s.error = None;
                         s.dsd_direct = false;
                         s.finished = false;
+                        s.gapless_armed = false;
                         s.status = "playing · gapless".into();
                         s.mode = mode;
                         s.waveform = wave;
                         s.spectrogram = spec;
+                        s.live_spectrogram = SpecGram::empty();
+                        s.live_spectrum.clear();
                         continue;
                     }
                 }
@@ -470,10 +483,22 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.live_spectrum = live_spectrum;
                 s.live_window_start = win_start;
                 s.live_window_secs = win_secs;
+                s.gapless_armed = primed_next.is_some();
                 if b.finished {
-                    s.status = "finished".into();
+                    // Keep UI from racing LoadAndPlay while a primed track is about to swap.
+                    if primed_next.is_some() {
+                        s.finished = false;
+                        s.status = "gapless…".into();
+                    } else {
+                        s.status = "finished".into();
+                    }
                 }
             }
+        }
+
+        // Keep gapless flag accurate on DoP path too (always false there for now).
+        if dsd_direct {
+            snap.lock().gapless_armed = false;
         }
 
         thread::sleep(Duration::from_millis(16));

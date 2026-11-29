@@ -62,10 +62,19 @@ PowerShell：
 本地资料库 + float32 DSP + Windows 共享/独占输出探测。
 DSD：默认 DSF/DFF / SACD→PCM；设置中可选 DoP 直出（WASAPI 独占，适配索尼等 DSD DAC）。
 设置页会列出本机 ASIO 驱动（含索尼）。本地 `--features asio` + SDK 可启用 ASIO PCM 输出。
-尚未包含：完整 AutoEq、UPnP/Chromecast/SMB、ASIO 原生 DSD 1-bit（ASIOFuture）等。
+无缝播放：PCM 顺序/单曲循环/列表循环预解码下一曲；随机与 DoP 仍曲间切换。
+曲目探测：时长 / 采样率 / 声道 / 位深（含 DSD 1-bit）。
 
 
-四、与网页版关系
+四、后续模块顺序（进阶）
+------------------------
+1. ASIO 原生 1-bit DSD（需本地 SDK；超出 cpal 封装）
+2. AutoEq / 进阶 DSP
+3. UPnP / 网络库
+4. 发行打磨（安装包、签名、Release 说明）
+
+
+五、与网页版关系
 ----------------
 同目录上层的「高保真音频播放器.html」仍可双击用浏览器打开，零安装试用交互。
 本 exe 才是原生听感路线。

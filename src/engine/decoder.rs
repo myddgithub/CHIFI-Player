@@ -25,6 +25,8 @@ pub struct ProbeInfo {
     pub duration_secs: f64,
     pub sample_rate: u32,
     pub channels: u8,
+    /// Bits per sample when known (1 = DSD, 16/24/32 = PCM). 0 = unknown.
+    pub bit_depth: u8,
 }
 
 pub fn decode_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
@@ -249,6 +251,12 @@ pub fn probe_info(path: &Path) -> Option<ProbeInfo> {
         .channels
         .map(|c| c.count() as u8)
         .unwrap_or(2);
+    let bit_depth = track
+        .codec_params
+        .bits_per_sample
+        .or(track.codec_params.bits_per_coded_sample)
+        .map(|b| b as u8)
+        .unwrap_or(0);
     if let Some(n) = track.codec_params.n_frames {
         let secs = n as f64 / sr;
         if secs.is_finite() && secs > 0.0 {
@@ -256,8 +264,18 @@ pub fn probe_info(path: &Path) -> Option<ProbeInfo> {
                 duration_secs: secs,
                 sample_rate: sr_u32,
                 channels,
+                bit_depth,
             });
         }
+    }
+    // Still useful when duration is unknown (VBR etc.): return rate/channels/depth.
+    if sr_u32 > 0 {
+        return Some(ProbeInfo {
+            duration_secs: 0.0,
+            sample_rate: sr_u32,
+            channels,
+            bit_depth,
+        });
     }
     None
 }
@@ -286,6 +304,7 @@ fn probe_dsd_info(path: &Path) -> Option<ProbeInfo> {
             duration_secs: secs,
             sample_rate: sample_rate_u32,
             channels: 2,
+            bit_depth: 1, // DSD 1-bit
         })
     } else {
         None

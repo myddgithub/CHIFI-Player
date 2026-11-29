@@ -36,6 +36,9 @@ pub struct Track {
     /// Source channel count (0 = unknown).
     #[serde(default)]
     pub channels: u8,
+    /// Bits per sample (1 = DSD, 16/24/32 = PCM). 0 = unknown.
+    #[serde(default)]
+    pub bit_depth: u8,
 }
 
 impl Track {
@@ -65,6 +68,7 @@ impl Track {
             duration_secs: 0.0,
             sample_rate_hz: 0,
             channels: 0,
+            bit_depth: 0,
         }
     }
 
@@ -94,6 +98,14 @@ impl Track {
             1 => "Mono".into(),
             2 => "Stereo".into(),
             n => format!("{n} ch"),
+        }
+    }
+
+    pub fn bit_depth_label(&self) -> String {
+        match self.bit_depth {
+            0 => String::new(),
+            1 => "1-bit DSD".into(),
+            n => format!("{n}-bit"),
         }
     }
 
@@ -290,6 +302,7 @@ impl Library {
                 duration_secs: t.duration_secs,
                 sample_rate_hz: 0,
                 channels: 2,
+                bit_depth: 1,
             });
             new_idxs.push(self.tracks.len() - 1);
             n += 1;

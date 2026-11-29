@@ -40,6 +40,8 @@ pub struct HiFiApp {
     query: String,
     selected: Option<usize>,
     last_snap_path: Option<PathBuf>,
+    /// Previous-frame gapless_armed — falling edge re-primes after a seamless swap.
+    prev_gapless_armed: bool,
     shuffle: bool,
     mode: PlaybackMode,
     ab_a: Option<f64>,
@@ -184,6 +186,7 @@ impl HiFiApp {
             query: String::new(),
             selected: None,
             last_snap_path: None,
+            prev_gapless_armed: false,
             shuffle: false,
             mode: PlaybackMode::Sequential,
             ab_a: None,
@@ -303,6 +306,10 @@ impl HiFiApp {
                     t.channels = info.channels;
                     changed = true;
                 }
+                if info.bit_depth > 0 && t.bit_depth == 0 {
+                    t.bit_depth = info.bit_depth;
+                    changed = true;
+                }
                 if changed {
                     self.mark_persist();
                 }
@@ -323,7 +330,8 @@ impl HiFiApp {
             let Some(t) = self.library.tracks.get(idx) else {
                 continue;
             };
-            if t.duration_secs > 0.05 {
+            // Probe when duration OR bit-depth still unknown.
+            if t.duration_secs > 0.05 && t.bit_depth > 0 {
                 continue;
             }
             let path = t.path.clone();
@@ -461,13 +469,13 @@ impl HiFiApp {
                 if self.mode == PlaybackMode::RepeatAll {
                     n - 1
                 } else {
-                    0
+                    return None; // already at first — no wrap
                 }
             } else if i as usize >= n {
                 if self.mode == PlaybackMode::RepeatAll {
                     0
                 } else {
-                    n - 1
+                    return None; // already at last — no wrap
                 }
             } else {
                 i as usize
@@ -1059,6 +1067,18 @@ impl HiFiApp {
             }
 
             ui.separator();
+            ui.label(bright(&tr.t("about")).strong());
+            ui.label(
+                bright(&format!(
+                    "HiFi Player v{} · {}",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("CARGO_PKG_DESCRIPTION")
+                ))
+                .small(),
+            );
+            ui.label(bright(&tr.t("about_gapless")).small());
+            ui.label(bright(&tr.t("about_roadmap")).small());
+            ui.add_space(4.0);
             ui.label(bright(&tr.t("b_note")).small());
             ui.label(bright(&tr.t("settings_hint")).small());
         });
@@ -1129,21 +1149,23 @@ impl HiFiApp {
                             } else {
                                 snap.duration_secs
                             };
-                            let meta = format!(
-                                "{}  ·  {}  ·  {}  ·  {}",
+                            let mut parts: Vec<String> = vec![
                                 t.format_label(),
                                 format_time(dur),
-                                if t.sample_rate_hz > 0 {
-                                    format!("{} Hz", t.sample_rate_hz)
-                                } else if snap.sample_rate > 0 {
-                                    format!("{} Hz", snap.sample_rate)
-                                } else {
-                                    String::new()
-                                },
-                                t.channel_label(),
-                            );
+                            ];
+                            if t.sample_rate_hz > 0 {
+                                parts.push(format!("{} Hz", t.sample_rate_hz));
+                            } else if snap.sample_rate > 0 {
+                                parts.push(format!("{} Hz", snap.sample_rate));
+                            }
+                            let depth = t.bit_depth_label();
+                            if !depth.is_empty() {
+                                parts.push(depth);
+                            }
+                            parts.push(t.channel_label());
+                            let meta = parts.join("  ·  ");
                             ui.label(
-                                egui::RichText::new(meta.trim_end_matches([' ', '·']))
+                                egui::RichText::new(meta)
                                     .color(theme::TEXT_DIM())
                                     .size(13.0),
                             );
@@ -1300,6 +1322,11 @@ impl eframe::App for HiFiApp {
                 }
             }
         }
+        // RepeatOne gapless keeps the same path — re-prime on falling edge of gapless_armed.
+        if self.prev_gapless_armed && !snap.gapless_armed && snap.playing {
+            self.prime_following_track();
+        }
+        self.prev_gapless_armed = snap.gapless_armed;
         // Persist duration learned from playback.
         if let Some(idx) = self.selected {
             if snap.duration_secs > 0.5 {
@@ -1332,14 +1359,19 @@ impl eframe::App for HiFiApp {
         }
 
         if snap.finished && self.advance_armed {
-            self.advance_armed = false;
-            match self.mode {
-                PlaybackMode::RepeatOne => {
-                    if let Some(i) = self.selected {
-                        self.play_index(i);
+            // Engine has a primed next buffer — let it swap; do not LoadAndPlay over it.
+            if snap.gapless_armed {
+                // wait for seamless path change
+            } else {
+                self.advance_armed = false;
+                match self.mode {
+                    PlaybackMode::RepeatOne => {
+                        if let Some(i) = self.selected {
+                            self.play_index(i);
+                        }
                     }
+                    _ => self.play_next(1),
                 }
-                _ => self.play_next(1),
             }
         } else if snap.playing {
             self.advance_armed = true;

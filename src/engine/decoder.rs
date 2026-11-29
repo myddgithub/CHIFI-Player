@@ -208,6 +208,68 @@ fn resample_stereo(
     Ok((out_l, out_r, dst_sr))
 }
 
+/// Lightweight duration probe (headers only — no full decode).
+pub fn probe_duration(path: &Path) -> Option<f64> {
+    if super::dsd::parse_sacd_path(path).is_some() {
+        return None; // SACD virtual paths already store duration at import.
+    }
+    if super::dsd::is_dsd_file(path) {
+        return probe_dsd_duration(path);
+    }
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let track = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)?;
+    let sr = track.codec_params.sample_rate? as f64;
+    if let Some(n) = track.codec_params.n_frames {
+        let secs = n as f64 / sr;
+        if secs.is_finite() && secs > 0.0 {
+            return Some(secs);
+        }
+    }
+    None
+}
+
+fn probe_dsd_duration(path: &Path) -> Option<f64> {
+    // Header-only DSF: sample rate @ offset 56, sample count @ 64 (after DSD/fmt chunks).
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path).ok()?;
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).ok()?;
+    if &magic != b"DSD " {
+        return None; // DFF etc. filled after play
+    }
+    f.seek(SeekFrom::Start(56)).ok()?;
+    let mut buf = [0u8; 16];
+    f.read_exact(&mut buf).ok()?;
+    let sample_rate = u32::from_le_bytes(buf[0..4].try_into().ok()?) as f64;
+    let sample_count = u64::from_le_bytes(buf[8..16].try_into().ok()?) as f64;
+    if sample_rate <= 0.0 || sample_count <= 0.0 {
+        return None;
+    }
+    let secs = sample_count / sample_rate;
+    if secs.is_finite() && secs > 0.0 {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -27,6 +27,9 @@ pub struct Track {
     /// Preference / rating 0–5 (0 = unrated). Stars in the playlist UI.
     #[serde(default)]
     pub rating: u8,
+    /// Cached duration in seconds (0 = unknown). Filled by probe or after play.
+    #[serde(default)]
+    pub duration_secs: f64,
 }
 
 impl Track {
@@ -53,11 +56,28 @@ impl Track {
             folder,
             cover: None,
             rating: 0,
+            duration_secs: 0.0,
         }
     }
 
     pub fn set_rating(&mut self, stars: u8) {
         self.rating = stars.min(5);
+    }
+
+    pub fn format_label(&self) -> String {
+        let ext = self
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if self.path.to_string_lossy().contains("|SACD|") {
+            "SACD".into()
+        } else if ext.is_empty() {
+            "—".into()
+        } else {
+            ext
+        }
     }
 
     /// Key used to group tracks into an "album" for bulk rating.
@@ -250,6 +270,7 @@ impl Library {
                 folder: folder.clone(),
                 cover: None,
                 rating: 0,
+                duration_secs: t.duration_secs,
             });
             new_idxs.push(self.tracks.len() - 1);
             n += 1;

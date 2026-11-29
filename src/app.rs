@@ -60,6 +60,10 @@ pub struct HiFiApp {
     asio_cache: Option<(Vec<String>, Vec<crate::engine::dsd_out::AsioDriverInfo>)>,
     /// Background library prune (drop missing files without blocking startup).
     library_prune_rx: Option<mpsc::Receiver<Library>>,
+    /// Background duration probe: track index → secs.
+    duration_probe_rx: mpsc::Receiver<(usize, f64)>,
+    duration_probe_tx: mpsc::Sender<(usize, f64)>,
+    duration_probe_inflight: HashSet<usize>,
     /// Library sidebar filter: all / favorites / folder.
     lib_filter: LibFilter,
     cover_textures: HashMap<PathBuf, egui::TextureHandle>,
@@ -157,6 +161,7 @@ impl HiFiApp {
         let (cover_resolve_tx, cover_resolve_rx) = mpsc::channel();
         let (cover_decode_tx, cover_decode_rx) = mpsc::channel();
         let (lyrics_tx, lyrics_rx) = mpsc::channel();
+        let (duration_probe_tx, duration_probe_rx) = mpsc::channel();
         // Prune missing files off the UI thread (can take a minute on slow/network roots).
         let library_prune_rx = {
             let lib = library.clone();
@@ -193,6 +198,9 @@ impl HiFiApp {
             font_load_rx,
             asio_cache: None,
             library_prune_rx,
+            duration_probe_rx,
+            duration_probe_tx,
+            duration_probe_inflight: HashSet::new(),
             lib_filter: LibFilter::All,
             cover_textures: HashMap::new(),
             cover_miss: HashSet::new(),
@@ -274,6 +282,47 @@ impl HiFiApp {
         };
         let drivers = crate::engine::dsd_out::list_asio_drivers();
         self.asio_cache = Some((cpal, drivers));
+    }
+
+    fn poll_duration_probes(&mut self) {
+        while let Ok((idx, secs)) = self.duration_probe_rx.try_recv() {
+            self.duration_probe_inflight.remove(&idx);
+            if secs > 0.05 {
+                if let Some(t) = self.library.tracks.get_mut(idx) {
+                    if t.duration_secs <= 0.05 {
+                        t.duration_secs = secs;
+                        self.mark_persist();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Probe a few visible tracks that still lack duration (non-blocking).
+    fn kick_duration_probes(&mut self, indices: &[usize]) {
+        let mut kicked = 0usize;
+        for &idx in indices {
+            if kicked >= 4 {
+                break;
+            }
+            if self.duration_probe_inflight.contains(&idx) {
+                continue;
+            }
+            let Some(t) = self.library.tracks.get(idx) else {
+                continue;
+            };
+            if t.duration_secs > 0.05 {
+                continue;
+            }
+            let path = t.path.clone();
+            self.duration_probe_inflight.insert(idx);
+            let tx = self.duration_probe_tx.clone();
+            std::thread::spawn(move || {
+                let secs = crate::engine::decoder::probe_duration(&path).unwrap_or(0.0);
+                let _ = tx.send((idx, secs));
+            });
+            kicked += 1;
+        }
     }
 
     fn play_index(&mut self, idx: usize) {
@@ -955,7 +1004,14 @@ impl HiFiApp {
         });
     }
 
-    fn draw_lyrics_panel(&self, ui: &mut egui::Ui, width: f32, height: f32, pos: f64) {
+    fn draw_lyrics_panel(
+        &self,
+        ui: &mut egui::Ui,
+        width: f32,
+        height: f32,
+        pos: f64,
+        snap: &crate::engine::player::PlayerSnapshot,
+    ) {
         let tr = self.tr();
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
@@ -982,16 +1038,92 @@ impl HiFiApp {
                 });
             });
             if self.lyrics.lines.is_empty() {
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        egui::RichText::new(if self.lyrics_status.is_empty() {
-                            tr.t("lyrics_none")
-                        } else {
-                            self.lyrics_status.clone()
-                        })
-                        .color(theme::TEXT_DIM()),
-                    );
-                });
+                // No lyrics: show current track metadata in the lyrics area.
+                ui.add_space(12.0);
+                if let Some(idx) = self.selected {
+                    if let Some(t) = self.library.tracks.get(idx) {
+                        let unknown = tr.t("unknown_artist");
+                        let unknown_album = tr.t("unknown_album");
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(&t.title)
+                                    .color(theme::TEXT_BRIGHT())
+                                    .size(22.0)
+                                    .strong(),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(t.display_artist(&unknown))
+                                    .color(theme::TEXT())
+                                    .size(15.0),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(t.display_album(&unknown_album))
+                                    .color(theme::TEXT_DIM())
+                                    .size(14.0),
+                            );
+                            ui.add_space(10.0);
+                            let dur = if t.duration_secs > 0.0 {
+                                t.duration_secs
+                            } else {
+                                snap.duration_secs
+                            };
+                            let meta = format!(
+                                "{}  ·  {}  ·  {}",
+                                t.format_label(),
+                                format_time(dur),
+                                if snap.sample_rate > 0 {
+                                    format!("{} Hz", snap.sample_rate)
+                                } else {
+                                    String::new()
+                                }
+                            );
+                            ui.label(
+                                egui::RichText::new(meta.trim_end_matches([' ', '·']))
+                                    .color(theme::TEXT_DIM())
+                                    .size(13.0),
+                            );
+                            if !t.genre.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(&t.genre)
+                                        .color(theme::TEXT_DIM())
+                                        .size(12.0),
+                                );
+                            }
+                            if !self.lyrics_status.is_empty() {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new(&self.lyrics_status)
+                                        .color(theme::TEXT_DIM())
+                                        .small(),
+                                );
+                            } else {
+                                ui.add_space(10.0);
+                                ui.label(
+                                    egui::RichText::new(tr.t("lyrics_none"))
+                                        .color(theme::TEXT_DIM())
+                                        .small(),
+                                );
+                            }
+                        });
+                    } else {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new(tr.t("lyrics_none"))
+                                    .color(theme::TEXT_DIM()),
+                            );
+                        });
+                    }
+                } else {
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new(tr.t("pick_track"))
+                                .color(theme::TEXT_DIM()),
+                        );
+                    });
+                }
                 return;
             }
             let active = lyrics::active_line_index(&self.lyrics, pos);
@@ -1086,7 +1218,19 @@ impl eframe::App for HiFiApp {
             }
         }
         self.poll_cover_jobs(ctx);
+        self.poll_duration_probes();
         let snap = self.engine.snapshot();
+        // Persist duration learned from playback.
+        if let Some(idx) = self.selected {
+            if snap.duration_secs > 0.5 {
+                if let Some(t) = self.library.tracks.get_mut(idx) {
+                    if (t.duration_secs - snap.duration_secs).abs() > 0.5 {
+                        t.duration_secs = snap.duration_secs;
+                        self.mark_persist();
+                    }
+                }
+            }
+        }
         let tr = self.tr();
 
         if let (Some(a), Some(b)) = (self.ab_a, self.ab_b) {
@@ -1110,6 +1254,7 @@ impl eframe::App for HiFiApp {
         }
 
         let indices = self.visible_indices();
+        self.kick_duration_probes(&indices);
         let cover_path = self.ensure_cover_path();
         let cover_tex = cover_path
             .as_ref()
@@ -1551,10 +1696,11 @@ impl eframe::App for HiFiApp {
                                 .color(theme::TEXT())
                                 .small(),
                         );
-                        // Fixed column widths so cells never stack/overlap.
+                        // Columns: # | title | artist | rating | duration (rightmost).
                         let num_w = 32.0_f32;
-                        let star_w = 78.0_f32;
-                        let artist_w = (ui.available_width() * 0.28).clamp(72.0, 120.0);
+                        let star_w = 92.0_f32;
+                        let dur_w = 48.0_f32;
+                        let artist_w = (ui.available_width() * 0.24).clamp(64.0, 110.0);
                         let gap = 6.0_f32;
                         let header_h = 18.0_f32;
                         let row_h = 26.0_f32;
@@ -1562,19 +1708,26 @@ impl eframe::App for HiFiApp {
                         let title_hdr = tr.t("title");
                         let artist_hdr = tr.t("artist");
                         let rating_hdr = tr.t("rating");
+                        let duration_hdr = tr.t("duration");
 
                         let paint_header = |ui: &mut egui::Ui| {
                             let (rect, _) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), header_h),
                                 egui::Sense::hover(),
                             );
-                            let title_w =
-                                (rect.width() - num_w - artist_w - star_w - gap * 3.0).max(40.0);
+                            let title_w = (rect.width()
+                                - num_w
+                                - artist_w
+                                - star_w
+                                - dur_w
+                                - gap * 4.0)
+                                .max(40.0);
                             let cells = [
                                 (num_w, "#"),
                                 (title_w, title_hdr.as_str()),
                                 (artist_w, artist_hdr.as_str()),
                                 (star_w, rating_hdr.as_str()),
+                                (dur_w, duration_hdr.as_str()),
                             ];
                             let mut x = rect.left();
                             for (i, (w, label)) in cells.iter().enumerate() {
@@ -1582,9 +1735,19 @@ impl eframe::App for HiFiApp {
                                     egui::pos2(x, rect.top()),
                                     egui::vec2(*w, rect.height()),
                                 );
+                                let align = if i == cells.len() - 1 {
+                                    egui::Align2::RIGHT_CENTER
+                                } else {
+                                    egui::Align2::LEFT_CENTER
+                                };
+                                let pos = if i == cells.len() - 1 {
+                                    egui::pos2(cell.right() - 2.0, cell.center().y)
+                                } else {
+                                    egui::pos2(cell.left() + 2.0, cell.center().y)
+                                };
                                 ui.painter().text(
-                                    egui::pos2(cell.left() + 2.0, cell.center().y),
-                                    egui::Align2::LEFT_CENTER,
+                                    pos,
+                                    align,
                                     *label,
                                     egui::FontId::proportional(12.0),
                                     theme::TEXT(),
@@ -1606,7 +1769,10 @@ impl eframe::App for HiFiApp {
                         let mut play_clicked: Option<usize> = None;
                         let mut rating_set: Option<(usize, u8)> = None;
                         let mut album_rating_set: Option<(usize, u8)> = None;
+                        let mut album_fav_toggle: Option<(usize, bool)> = None;
                         let rate_hint = tr.t("rate_album_hint");
+                        let album_fav_add = tr.t("album_fav_add");
+                        let album_fav_clear = tr.t("album_fav_clear");
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show_rows(ui, row_h, indices.len(), |ui, row_range| {
@@ -1616,10 +1782,15 @@ impl eframe::App for HiFiApp {
                                     let title = track.title.clone();
                                     let artist = track.display_artist(&unknown_artist);
                                     let rating = track.rating.min(5);
+                                    let dur_txt = if track.duration_secs > 0.05 {
+                                        format_time(track.duration_secs)
+                                    } else {
+                                        "—:—".into()
+                                    };
                                     let selected = self.selected == Some(idx);
-                                    let (row_rect, _) = ui.allocate_exact_size(
+                                    let (row_rect, row_resp) = ui.allocate_exact_size(
                                         egui::vec2(ui.available_width(), row_h),
-                                        egui::Sense::hover(),
+                                        egui::Sense::click(),
                                     );
                                     if selected {
                                         ui.painter().rect_filled(
@@ -1628,11 +1799,22 @@ impl eframe::App for HiFiApp {
                                             theme::palette().bg_selected,
                                         );
                                     }
+                                    row_resp.context_menu(|ui| {
+                                        if ui.button(&album_fav_add).clicked() {
+                                            album_fav_toggle = Some((idx, true));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(&album_fav_clear).clicked() {
+                                            album_fav_toggle = Some((idx, false));
+                                            ui.close_menu();
+                                        }
+                                    });
                                     let title_w = (row_rect.width()
                                         - num_w
                                         - artist_w
                                         - star_w
-                                        - gap * 3.0)
+                                        - dur_w
+                                        - gap * 4.0)
                                         .max(40.0);
                                     let mut x = row_rect.left();
                                     let cell = |x0: f32, w: f32| {
@@ -1642,7 +1824,6 @@ impl eframe::App for HiFiApp {
                                         )
                                     };
 
-                                    // Helper: left-aligned cell (ui.put centers widgets).
                                     let put_left =
                                         |ui: &mut egui::Ui,
                                          rect: egui::Rect,
@@ -1680,7 +1861,7 @@ impl eframe::App for HiFiApp {
                                         egui::Stroke::new(1.0_f32, theme::BORDER()),
                                     );
 
-                                    // Title (left-aligned)
+                                    // Title
                                     let title_resp = put_left(
                                         ui,
                                         cell(x, title_w),
@@ -1694,6 +1875,16 @@ impl eframe::App for HiFiApp {
                                     if title_resp.clicked() {
                                         play_clicked = Some(idx);
                                     }
+                                    title_resp.context_menu(|ui| {
+                                        if ui.button(&album_fav_add).clicked() {
+                                            album_fav_toggle = Some((idx, true));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(&album_fav_clear).clicked() {
+                                            album_fav_toggle = Some((idx, false));
+                                            ui.close_menu();
+                                        }
+                                    });
                                     x += title_w + gap;
                                     ui.painter().vline(
                                         x - gap * 0.5,
@@ -1701,7 +1892,7 @@ impl eframe::App for HiFiApp {
                                         egui::Stroke::new(1.0_f32, theme::BORDER()),
                                     );
 
-                                    // Artist (left-aligned)
+                                    // Artist
                                     put_left(
                                         ui,
                                         cell(x, artist_w),
@@ -1719,7 +1910,7 @@ impl eframe::App for HiFiApp {
                                         egui::Stroke::new(1.0_f32, theme::BORDER()),
                                     );
 
-                                    // Stars
+                                    // Stars + album-favorite button
                                     ui.allocate_new_ui(
                                         egui::UiBuilder::new()
                                             .max_rect(cell(x, star_w))
@@ -1755,7 +1946,41 @@ impl eframe::App for HiFiApp {
                                                     album_rating_set = Some((idx, s));
                                                 }
                                             }
+                                            let alb = ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new("Ⓐ")
+                                                            .color(theme::TEXT_DIM())
+                                                            .size(12.0),
+                                                    )
+                                                    .sense(egui::Sense::click()),
+                                                )
+                                                .on_hover_text(&album_fav_add);
+                                            if alb.clicked() {
+                                                album_fav_toggle = Some((idx, true));
+                                            }
+                                            if alb.secondary_clicked() {
+                                                album_fav_toggle = Some((idx, false));
+                                            }
                                         },
+                                    );
+                                    x += star_w + gap;
+                                    ui.painter().vline(
+                                        x - gap * 0.5,
+                                        row_rect.y_range(),
+                                        egui::Stroke::new(1.0_f32, theme::BORDER()),
+                                    );
+
+                                    // Duration (rightmost)
+                                    ui.painter().text(
+                                        egui::pos2(
+                                            cell(x, dur_w).right() - 2.0,
+                                            row_rect.center().y,
+                                        ),
+                                        egui::Align2::RIGHT_CENTER,
+                                        dur_txt,
+                                        egui::FontId::monospace(11.0),
+                                        theme::TEXT_DIM(),
                                     );
                                 }
                             });
@@ -1772,6 +1997,18 @@ impl eframe::App for HiFiApp {
                             let n = self.library.set_album_rating(idx, stars);
                             if n > 0 {
                                 self.status_line = self.tr().tf2("album_rated", stars, n);
+                                self.mark_persist();
+                            }
+                        }
+                        if let Some((idx, add)) = album_fav_toggle {
+                            let stars = if add { 5 } else { 0 };
+                            let n = self.library.set_album_rating(idx, stars);
+                            if n > 0 {
+                                self.status_line = if add {
+                                    self.tr().tf("album_fav_ok", n)
+                                } else {
+                                    self.tr().tf("album_fav_cleared", n)
+                                };
                                 self.mark_persist();
                             }
                         }
@@ -1972,7 +2209,7 @@ impl eframe::App for HiFiApp {
 
                 if lyrics_on && lyrics_h > 0.0 {
                     ui.add_space(4.0);
-                    self.draw_lyrics_panel(ui, full_w, lyrics_h, snap.position_secs);
+                    self.draw_lyrics_panel(ui, full_w, lyrics_h, snap.position_secs, &snap);
                 }
             });
 

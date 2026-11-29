@@ -8,6 +8,7 @@ use crate::engine::dsp::{DspSettings, EQ_BANDS, EQ_FREQS};
 use crate::engine::{EngineCommand, PlaybackEngine, PlaybackMode};
 use crate::i18n::{Lang, Tr};
 use crate::library::{FolderNode, Library};
+use crate::persist::{self, AppState};
 use crate::theme::{self, ThemeId};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,13 +56,31 @@ pub struct HiFiApp {
     /// Pending decoded images waiting to become textures.
     cover_decoded: HashMap<PathBuf, egui::ColorImage>,
     right_tab: RightTab,
-    theme_id: ThemeId,
+    pub(crate) theme_id: ThemeId,
+    /// Persist library/prefs after next meaningful mutation (debounced via flag).
+    persist_dirty: bool,
 }
 
 impl HiFiApp {
     pub fn new(engine: PlaybackEngine, font_name: Option<String>) -> Self {
-        let lang = Lang::Zh;
+        let saved = persist::load();
+        let lang = saved
+            .as_ref()
+            .map(|s| Lang::from(s.lang))
+            .unwrap_or(Lang::Zh);
+        let theme_id = saved
+            .as_ref()
+            .map(|s| ThemeId::from(s.theme))
+            .unwrap_or(ThemeId::Black);
+        let library = saved
+            .map(|s| s.library)
+            .unwrap_or_default();
         let tr = Tr::new(lang);
+        let status_line = if library.tracks.is_empty() {
+            tr.t("ready")
+        } else {
+            tr.tf("library_restored", library.tracks.len())
+        };
         let exclusive_note_raw = {
             #[cfg(windows)]
             {
@@ -83,7 +102,7 @@ impl HiFiApp {
         let (cover_decode_tx, cover_decode_rx) = mpsc::channel();
         Self {
             engine,
-            library: Library::default(),
+            library,
             dsp: DspSettings::default(),
             query: String::new(),
             selected: None,
@@ -91,7 +110,7 @@ impl HiFiApp {
             mode: PlaybackMode::Sequential,
             ab_a: None,
             ab_b: None,
-            status_line: tr.t("ready"),
+            status_line,
             prefer_exclusive: false,
             exclusive_note_raw,
             advance_armed: true,
@@ -109,7 +128,31 @@ impl HiFiApp {
             cover_decode_tx,
             cover_decoded: HashMap::new(),
             right_tab: RightTab::Playlist,
-            theme_id: ThemeId::Black,
+            theme_id,
+            persist_dirty: false,
+        }
+    }
+
+    fn mark_persist(&mut self) {
+        self.persist_dirty = true;
+    }
+
+    fn save_state_now(&mut self) {
+        let state = AppState {
+            library: self.library.clone(),
+            lang: self.lang.into(),
+            theme: self.theme_id.into(),
+        };
+        if let Err(e) = persist::save(&state) {
+            eprintln!("persist save failed: {e:#}");
+        } else {
+            self.persist_dirty = false;
+        }
+    }
+
+    fn flush_persist_if_dirty(&mut self) {
+        if self.persist_dirty {
+            self.save_state_now();
         }
     }
 
@@ -197,6 +240,10 @@ impl HiFiApp {
         {
             let n = self.library.add_files(files);
             self.status_line = self.tr().tf("imported_files", n);
+            if n > 0 {
+                self.mark_persist();
+                self.flush_persist_if_dirty();
+            }
         }
     }
 
@@ -206,6 +253,10 @@ impl HiFiApp {
             let n = self.library.add_folder(&folder);
             self.folder_filter = Some(folder);
             self.status_line = self.tr().tf("imported_folder", n);
+            if n > 0 {
+                self.mark_persist();
+                self.flush_persist_if_dirty();
+            }
         }
     }
 
@@ -215,6 +266,7 @@ impl HiFiApp {
 
     fn set_lang(&mut self, lang: Lang) {
         self.lang = lang;
+        self.mark_persist();
         let tr = self.tr();
         if self.library.tracks.is_empty() {
             self.status_line = tr.t("ready");
@@ -501,6 +553,7 @@ impl HiFiApp {
                     {
                         self.theme_id = id;
                         theme::apply(ctx, id);
+                        self.mark_persist();
                     }
                 }
             });
@@ -546,6 +599,8 @@ impl HiFiApp {
                 self.cover_resolve_inflight.clear();
                 self.cover_decode_inflight.clear();
                 self.status_line = self.tr().t("ready");
+                self.mark_persist();
+                self.flush_persist_if_dirty();
             }
 
             ui.separator();
@@ -893,45 +948,171 @@ impl eframe::App for HiFiApp {
                                 .color(theme::TEXT())
                                 .small(),
                         );
+                        let star_col_w = 78.0_f32;
+                        let artist_w = 88.0_f32;
+                        let album_w = 96.0_f32;
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("#").color(theme::TEXT()).small());
-                            ui.label(egui::RichText::new(tr.t("title")).color(theme::TEXT()).small());
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    egui::RichText::new(tr.t("artist"))
-                                        .color(theme::TEXT())
-                                        .small(),
-                                );
-                            });
+                            ui.label(
+                                egui::RichText::new("#")
+                                    .color(theme::TEXT())
+                                    .small(),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(tr.t("title"))
+                                    .color(theme::TEXT())
+                                    .small(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(star_col_w, 16.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(tr.t("rating"))
+                                                    .color(theme::TEXT())
+                                                    .small(),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(album_w, 16.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(tr.t("album"))
+                                                    .color(theme::TEXT())
+                                                    .small(),
+                                            );
+                                        },
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(artist_w, 16.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(tr.t("artist"))
+                                                    .color(theme::TEXT())
+                                                    .small(),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
                         });
                         ui.separator();
                         let unknown_artist = tr.t("unknown_artist");
-                        let row_h = 22.0_f32;
+                        let unknown_album = tr.t("unknown_album");
+                        let row_h = 24.0_f32;
                         let mut play_clicked: Option<usize> = None;
+                        let mut rating_set: Option<(usize, u8)> = None;
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show_rows(ui, row_h, indices.len(), |ui, row_range| {
                                 for row in row_range {
                                     let idx = indices[row];
-                                    let title = &self.library.tracks[idx].title;
-                                    let artist =
-                                        self.library.tracks[idx].display_artist(&unknown_artist);
+                                    let track = &self.library.tracks[idx];
+                                    let title = track.title.clone();
+                                    let artist = track.display_artist(&unknown_artist);
+                                    let album = track.display_album(&unknown_album);
+                                    let rating = track.rating.min(5);
                                     let selected = self.selected == Some(idx);
-                                    let line = format!("{:>3}  {}  ·  {}", row + 1, title, artist);
-                                    let color = theme::TEXT_BRIGHT();
-                                    if ui
-                                        .selectable_label(
-                                            selected,
-                                            egui::RichText::new(line).color(color),
-                                        )
-                                        .clicked()
-                                    {
-                                        play_clicked = Some(idx);
-                                    }
+                                    ui.horizontal(|ui| {
+                                        ui.set_min_height(row_h);
+                                        let num = format!("{:>3}", row + 1);
+                                        let play_label = format!("{num}  {title}");
+                                        let play_resp = ui
+                                            .selectable_label(
+                                                selected,
+                                                egui::RichText::new(play_label)
+                                                    .color(theme::TEXT_BRIGHT()),
+                                            );
+                                        if play_resp.clicked() {
+                                            play_clicked = Some(idx);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(star_col_w, row_h),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 1.0;
+                                                        for s in 1u8..=5 {
+                                                            let filled = rating >= s;
+                                                            let glyph = if filled {
+                                                                "★"
+                                                            } else {
+                                                                "☆"
+                                                            };
+                                                            let color = if filled {
+                                                                theme::ACCENT()
+                                                            } else {
+                                                                theme::TEXT_DIM()
+                                                            };
+                                                            let r = ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(glyph)
+                                                                        .color(color)
+                                                                        .size(14.0),
+                                                                )
+                                                                .sense(egui::Sense::click()),
+                                                            );
+                                                            if r.clicked() {
+                                                                // Same star again clears rating.
+                                                                let next = if rating == s {
+                                                                    0
+                                                                } else {
+                                                                    s
+                                                                };
+                                                                rating_set = Some((idx, next));
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(album_w, row_h),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(album)
+                                                                .color(theme::TEXT())
+                                                                .small(),
+                                                        );
+                                                    },
+                                                );
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(artist_w, row_h),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(artist)
+                                                                .color(theme::TEXT())
+                                                                .small(),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
                                 }
                             });
                         if let Some(idx) = play_clicked {
                             self.play_index(idx);
+                        }
+                        if let Some((idx, stars)) = rating_set {
+                            if let Some(t) = self.library.tracks.get_mut(idx) {
+                                t.set_rating(stars);
+                                self.mark_persist();
+                            }
                         }
                     }
                     RightTab::Dsp => {
@@ -1062,10 +1243,15 @@ impl eframe::App for HiFiApp {
                 });
             });
 
+        if self.persist_dirty {
+            self.flush_persist_if_dirty();
+        }
+
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_state_now();
         self.engine.send(EngineCommand::Shutdown);
     }
 }

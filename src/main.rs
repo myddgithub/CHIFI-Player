@@ -6,6 +6,7 @@ mod engine;
 mod fonts;
 mod i18n;
 mod library;
+mod persist;
 mod theme;
 
 use app::HiFiApp;
@@ -35,11 +36,11 @@ fn main() -> eframe::Result<()> {
         "HiFi Player",
         native_options,
         Box::new(|cc| {
-            theme::apply_darkone(&cc.egui_ctx);
             let font_name = fonts::install_cjk_fonts(&cc.egui_ctx);
-            // Re-apply theme after fonts (set_fonts can reset some style state)
-            theme::apply_darkone(&cc.egui_ctx);
-            Ok(Box::new(HiFiApp::new(engine, font_name)))
+            let app = HiFiApp::new(engine, font_name);
+            // Apply restored (or default) theme after fonts are installed.
+            theme::apply(&cc.egui_ctx, app.theme_id);
+            Ok(Box::new(app))
         }),
     )
 }

@@ -298,7 +298,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             dsd_direct = false;
                             let wave = build_waveform(&decoded.samples, 512);
                             // Higher bins so the 2/5-height panel doesn't look pixelated.
-                            let spec = spectrogram::build_from_stereo(&decoded.samples, 640, 128);
+                            // More frequency rows + milder log curve for hi-res content.
+                            let spec = spectrogram::build_from_stereo(&decoded.samples, 640, 192);
                             let mut b = buffer.lock();
                             b.samples = decoded.samples;
                             b.cursor = 0;
@@ -378,7 +379,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             target_sr,
                             LIVE_WINDOW_SECS,
                         );
-                        live_spec_cache = spectrogram::build_from_mono(&mono, 320, 96);
+                        live_spec_cache = spectrogram::build_from_mono(&mono, 320, 128);
                     }
                     // Spectrum bars every tick (~16 ms) from a short window at the cursor.
                     let (mono_now, _, _) =
@@ -396,10 +397,18 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.position_secs = pos;
                 s.duration_secs = duration;
                 s.path = current_path.clone();
-                s.peak_l = b.dsp.peak_l;
-                s.peak_r = b.dsp.peak_r;
-                s.rms_l = b.dsp.rms_l;
-                s.rms_r = b.dsp.rms_r;
+                // When idle, force meters to zero so L/R never stick at unequal leftovers.
+                if b.playing {
+                    s.peak_l = b.dsp.peak_l;
+                    s.peak_r = b.dsp.peak_r;
+                    s.rms_l = b.dsp.rms_l;
+                    s.rms_r = b.dsp.rms_r;
+                } else {
+                    s.peak_l = 0.0;
+                    s.peak_r = 0.0;
+                    s.rms_l = 0.0;
+                    s.rms_r = 0.0;
+                }
                 s.mode = mode;
                 s.dsd_direct = false;
                 s.live_wave = live;

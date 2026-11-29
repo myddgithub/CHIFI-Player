@@ -570,52 +570,102 @@ impl HiFiApp {
     }
 
     /// `depth == 0` = import roots (expanded); deeper levels stay collapsed by default.
+    /// Toggle column is fixed-width so labels at the same depth stay left-aligned.
     fn show_folder_tree(
         ui: &mut egui::Ui,
         nodes: &[FolderNode],
         filter: &mut LibFilter,
         depth: u32,
     ) {
+        const INDENT: f32 = 14.0;
+        const TOGGLE_W: f32 = 16.0;
         for node in nodes {
-            // Keep label on one line; horizontal ScrollArea handles overflow.
             let raw = format!("{} ({})", node.name, node.track_count);
             let label = egui::RichText::new(raw).color(theme::TEXT_BRIGHT());
             let is_sel = matches!(filter, LibFilter::Folder(p) if paths_eq(p, &node.path));
-            if node.children.is_empty() {
+            let has_children = !node.children.is_empty();
+            let id = ui.make_persistent_id(("folder", node.path.to_string_lossy().to_string()));
+            let default_open = depth == 0;
+            let mut open = if has_children {
+                ui.ctx().data_mut(|d| {
+                    *d.get_temp_mut_or_insert_with(id, || default_open)
+                })
+            } else {
+                false
+            };
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_space(depth as f32 * INDENT);
+                let (tog_rect, tog_resp) =
+                    ui.allocate_exact_size(egui::vec2(TOGGLE_W, TOGGLE_W), egui::Sense::click());
+                if has_children {
+                    let glyph = if open { "−" } else { "+" };
+                    ui.painter().text(
+                        tog_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        glyph,
+                        egui::FontId::monospace(13.0),
+                        theme::TEXT_BRIGHT(),
+                    );
+                    if tog_resp.clicked() {
+                        open = !open;
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(id, open);
+                        });
+                    }
+                }
+                // Leaf nodes keep the same toggle-column width (spacer above) so text aligns.
                 if ui.selectable_label(is_sel, label).clicked() {
                     *filter = LibFilter::Folder(node.path.clone());
                 }
-            } else {
-                let id = ui.make_persistent_id(("folder", node.path.to_string_lossy().to_string()));
-                let default_open = depth == 0;
-                let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
-                    ui.ctx(),
-                    id,
-                    default_open,
-                );
-                let header_res = ui.horizontal(|ui| {
-                    // "+" collapsed, "-" expanded (instead of default triangle).
-                    state.show_toggle_button(ui, |ui, openness, response| {
-                        let glyph = if openness >= 0.5 { "-" } else { "+" };
-                        ui.painter().text(
-                            response.rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            glyph,
-                            egui::FontId::monospace(14.0),
-                            theme::TEXT_BRIGHT(),
-                        );
-                    });
-                    if ui.selectable_label(is_sel, label).clicked() {
-                        *filter = LibFilter::Folder(node.path.clone());
-                    }
-                });
-                state.show_body_indented(&header_res.response, ui, |ui| {
-                    // Natural order: 1, 2, … 9, 10 (not lexicographic 1, 10, 11, 2).
-                    let children: Vec<FolderNode> =
-                        node.children_natural().into_iter().cloned().collect();
-                    Self::show_folder_tree(ui, &children, filter, depth + 1);
-                });
+            });
+
+            if has_children && open {
+                let children: Vec<FolderNode> =
+                    node.children_natural().into_iter().cloned().collect();
+                Self::show_folder_tree(ui, &children, filter, depth + 1);
             }
+        }
+    }
+
+    /// Favorite tracks/albums listed inside the library panel (not only the playlist).
+    fn show_favorites_in_library(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        let indices = self.library.filtered(&self.query, None, true);
+        if indices.is_empty() {
+            ui.label(
+                egui::RichText::new(tr.t("favorites_empty"))
+                    .color(theme::TEXT_DIM())
+                    .small(),
+            );
+            return;
+        }
+        let mut play_idx: Option<usize> = None;
+        for &idx in &indices {
+            let Some(t) = self.library.tracks.get(idx) else {
+                continue;
+            };
+            let stars = "★".repeat(t.rating as usize);
+            let line = format!(
+                "{}  {} — {}",
+                stars,
+                t.title,
+                t.display_artist(&tr.t("unknown_artist"))
+            );
+            let sel = self.selected == Some(idx);
+            if ui
+                .selectable_label(
+                    sel,
+                    egui::RichText::new(line).color(theme::TEXT_BRIGHT()).small(),
+                )
+                .clicked()
+            {
+                play_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = play_idx {
+            self.play_index(idx);
         }
     }
 
@@ -1445,14 +1495,20 @@ impl eframe::App for HiFiApp {
                     }
                 });
                 ui.separator();
-                let tree = self.library.folder_tree().clone();
                 egui::ScrollArea::both()
                     .auto_shrink([false, false])
                     .hscroll(true)
                     .vscroll(true)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        Self::show_folder_tree(ui, &tree, &mut self.lib_filter, 0);
+                        if self.lib_filter == LibFilter::Favorites {
+                            // Favorites browse in the library column; playlist only mirrors
+                            // this filter while 最爱 is selected.
+                            self.show_favorites_in_library(ui);
+                        } else {
+                            let tree = self.library.folder_tree().clone();
+                            Self::show_folder_tree(ui, &tree, &mut self.lib_filter, 0);
+                        }
                     });
             });
 
@@ -1962,7 +2018,8 @@ fn draw_cover_square(
     }
 }
 
-/// Fill the entire upper-half rect (cover crop: scale to cover, center).
+/// Fill upper-half rect with full image visible (contain): scale to fit width or
+/// height, letterbox/pillarbox the rest — never crop.
 fn draw_cover_fill(
     ui: &mut egui::Ui,
     rect: egui::Rect,
@@ -1974,14 +2031,11 @@ fn draw_cover_fill(
     if let Some(tex) = tex {
         let tex_size = tex.size_vec2();
         if tex_size.x > 0.0 && tex_size.y > 0.0 {
-            let scale = (rect.width() / tex_size.x).max(rect.height() / tex_size.y);
+            let scale = (rect.width() / tex_size.x).min(rect.height() / tex_size.y);
             let draw_w = tex_size.x * scale;
             let draw_h = tex_size.y * scale;
-            let draw_rect = egui::Rect::from_center_size(
-                rect.center(),
-                egui::vec2(draw_w, draw_h),
-            );
-            // Clip to the allocated upper-half region.
+            let draw_rect =
+                egui::Rect::from_center_size(rect.center(), egui::vec2(draw_w, draw_h));
             let mut mesh = egui::Mesh::with_texture(tex.id());
             mesh.add_rect_with_uv(
                 draw_rect,
@@ -2236,8 +2290,9 @@ fn draw_vu_stacked(ui: &mut egui::Ui, rect: egui::Rect, peak_l: f32, peak_r: f32
 
     let gap = 2.0_f32;
     let bar_h = ((rect.height() - gap) * 0.5).max(4.0);
-    let l = peak_l.clamp(0.0, 1.0).sqrt();
-    let r = peak_r.clamp(0.0, 1.0).sqrt();
+    // Linear level (not sqrt) so L/R stay proportional to true peaks.
+    let l = peak_l.clamp(0.0, 1.0);
+    let r = peak_r.clamp(0.0, 1.0);
     let label_w = 12.0_f32;
     let fill_left = rect.left() + label_w;
     let fill_w = (rect.width() - label_w - 4.0).max(1.0);

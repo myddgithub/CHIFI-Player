@@ -46,7 +46,12 @@ pub fn build_from_mono(mono: &[f32], cols: usize, rows: usize) -> SpecGram {
     let mut planner_re = vec![0.0f32; fft_n];
     let mut planner_im = vec![0.0f32; fft_n];
     let mut mags = vec![0.0f32; cols * rows];
-    let mut peak = 1e-9f32;
+
+    // Milder log curve (1.25) spreads high-frequency rows for hi-res material;
+    // absolute dB mapping (no per-frame peak stretch) keeps headroom so it is not all red.
+    const FREQ_CURVE: f32 = 1.25;
+    const DB_FLOOR: f32 = -90.0;
+    const DB_RANGE: f32 = 90.0;
 
     for c in 0..cols {
         let start = (c * hop).min(mono.len().saturating_sub(1));
@@ -63,14 +68,12 @@ pub fn build_from_mono(mono: &[f32], cols: usize, rows: usize) -> SpecGram {
         }
         fft_inplace(&mut planner_re, &mut planner_im);
 
-        // Map FFT bins (1..fft_n/2) onto `rows` with log-ish frequency weighting.
         let usable = fft_n / 2;
         for r in 0..rows {
-            // Low row = low freq. Use power-curve to emphasize mid/high a bit.
             let t0 = r as f32 / rows as f32;
             let t1 = (r + 1) as f32 / rows as f32;
-            let b0 = (t0.powf(1.6) * (usable - 1) as f32) as usize;
-            let b1 = ((t1.powf(1.6) * (usable - 1) as f32) as usize).max(b0 + 1);
+            let b0 = (t0.powf(FREQ_CURVE) * (usable - 1) as f32).max(1.0) as usize;
+            let b1 = ((t1.powf(FREQ_CURVE) * (usable - 1) as f32) as usize).max(b0 + 1);
             let mut acc = 0.0f32;
             let mut n = 0usize;
             for b in b0..b1.min(usable) {
@@ -79,21 +82,14 @@ pub fn build_from_mono(mono: &[f32], cols: usize, rows: usize) -> SpecGram {
                 acc += (re * re + im * im).sqrt();
                 n += 1;
             }
-            let v = if n > 0 { acc / n as f32 } else { 0.0 };
-            // dB-ish soft compress
-            let db = (v + 1e-8).log10() * 20.0;
-            let norm = ((db + 80.0) / 80.0).clamp(0.0, 1.0);
-            mags[c * rows + r] = norm;
-            if norm > peak {
-                peak = norm;
-            }
-        }
-    }
-
-    // Soft normalize so quiet tracks still show color.
-    if peak > 1e-6 {
-        for v in &mut mags {
-            *v = (*v / peak).clamp(0.0, 1.0);
+            // Scale by FFT length so absolute dB stays comparable across window sizes.
+            let v = if n > 0 {
+                (acc / n as f32) / (fft_n as f32).sqrt()
+            } else {
+                0.0
+            };
+            let db = (v + 1e-12).log10() * 20.0;
+            mags[c * rows + r] = ((db - DB_FLOOR) / DB_RANGE).clamp(0.0, 1.0);
         }
     }
 
@@ -177,31 +173,28 @@ pub fn spectrum_bars_from_mono(mono: &[f32], bars: usize) -> Vec<f32> {
     fft_inplace(&mut re, &mut im);
     let usable = fft_n / 2;
     let mut out = vec![0.0f32; bars];
-    let mut peak = 1e-9f32;
+    // Absolute dB scale with headroom — do NOT peak-normalize (that made every frame full-red).
+    const FREQ_CURVE: f32 = 1.35;
+    const DB_FLOOR: f32 = -75.0;
+    const DB_RANGE: f32 = 75.0;
     for b in 0..bars {
         let t0 = b as f32 / bars as f32;
         let t1 = (b + 1) as f32 / bars as f32;
-        // Skip DC; log-ish spacing across the Nyquist range.
-        let f0 = (t0.powf(1.8) * (usable - 1) as f32).max(1.0) as usize;
-        let f1 = ((t1.powf(1.8) * (usable - 1) as f32) as usize).max(f0 + 1);
+        let f0 = (t0.powf(FREQ_CURVE) * (usable - 1) as f32).max(1.0) as usize;
+        let f1 = ((t1.powf(FREQ_CURVE) * (usable - 1) as f32) as usize).max(f0 + 1);
         let mut acc = 0.0f32;
         let mut nacc = 0usize;
         for i in f0..f1.min(usable) {
             acc += (re[i] * re[i] + im[i] * im[i]).sqrt();
             nacc += 1;
         }
-        let v = if nacc > 0 { acc / nacc as f32 } else { 0.0 };
-        let db = (v + 1e-8).log10() * 20.0;
-        let norm = ((db + 70.0) / 70.0).clamp(0.0, 1.0);
-        out[b] = norm;
-        if norm > peak {
-            peak = norm;
-        }
-    }
-    if peak > 1e-6 {
-        for v in &mut out {
-            *v = (*v / peak).clamp(0.0, 1.0);
-        }
+        let v = if nacc > 0 {
+            (acc / nacc as f32) / (fft_n as f32).sqrt()
+        } else {
+            0.0
+        };
+        let db = (v + 1e-12).log10() * 20.0;
+        out[b] = ((db - DB_FLOOR) / DB_RANGE).clamp(0.0, 1.0);
     }
     out
 }

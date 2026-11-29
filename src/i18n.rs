@@ -147,6 +147,7 @@ fn zh(key: &str) -> &str {
         "font_missing" => "未找到系统中文字体，中文可能显示为 □",
         "font_too_large" => "系统中文字体过大已跳过（避免启动卡顿）；界面可能缺字",
         "exclusive_probing" => "正在检测 WASAPI 独占模式…",
+        "favorites_empty" => "暂无加星曲目；在播放列表点星号即可加入最爱",
         "exclusive_win_only" => "WASAPI 独占仅 Windows 可用；当前为共享输出（cpal）。",
         _ => key,
     }
@@ -252,6 +253,7 @@ fn en(key: &str) -> &str {
         "font_missing" => "No system CJK font found; Chinese may show as □",
         "font_too_large" => "CJK font skipped (too large; would stall startup)",
         "exclusive_probing" => "Probing WASAPI exclusive…",
+        "favorites_empty" => "No starred tracks yet; rate tracks in the playlist",
         "exclusive_win_only" => "WASAPI Exclusive is Windows-only; this build uses shared output (cpal).",
         _ => key,
     }

@@ -418,8 +418,9 @@ impl DspChain {
                 self.rms_acc_l = 0.0;
                 self.rms_acc_r = 0.0;
                 self.rms_n = 0;
-                self.peak_l *= 0.7;
-                self.peak_r *= 0.7;
+                // Same decay on both channels (avoids one side sticking higher).
+                self.peak_l *= 0.65;
+                self.peak_r *= 0.65;
             }
 
             pair[0] = l;

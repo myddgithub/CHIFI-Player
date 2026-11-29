@@ -116,6 +116,11 @@ where
                 for s in data.iter_mut() {
                     *s = T::from_f32_local(0.0);
                 }
+                // Clear meters while idle so L/R never stick unequal across launches.
+                guard.dsp.peak_l = 0.0;
+                guard.dsp.peak_r = 0.0;
+                guard.dsp.rms_l = 0.0;
+                guard.dsp.rms_r = 0.0;
                 return;
             }
             let frames = data.len() / channels;

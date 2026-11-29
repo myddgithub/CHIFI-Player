@@ -158,6 +158,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let dop_buf = Arc::new(Mutex::new(DopShared::default()));
     let dop_running = Arc::new(AtomicBool::new(false));
     let mut native_dsd: Option<super::asio_dsd::NativeDsdSession> = None;
+    let mut asio_driver_cache: Option<Vec<dsd_out::AsioDriverInfo>> = None;
+    let mut pending_overview_spec = false;
     let mut live_spec_cache = SpecGram::empty();
     let mut live_spectrum_cache: Vec<f32> = Vec::new();
     let mut live_spec_tick: u32 = 0;
@@ -195,10 +197,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
                     match decoder::decode_file(&path, pcm_sr) {
                         Ok(decoded) => {
+                            // Waveform only — full spectrogram is expensive; build on swap / idle.
                             let wave = build_waveform(&decoded.samples, 512);
-                            let spec =
-                                spectrogram::build_from_stereo(&decoded.samples, 640, 192);
-                            primed_next = Some((path, decoded, wave, spec));
+                            primed_next = Some((path, decoded, wave, SpecGram::empty()));
                         }
                         Err(_) => {
                             primed_next = None;
@@ -263,9 +264,12 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     // ASIO native 1-bit (requires local SDK build). On success, skip DoP/PCM.
                     if dsd_mode == DsdOutputMode::AsioNative {
                         let hint = {
-                            let drivers = dsd_out::list_asio_drivers();
-                            super::asio_dsd::prefer_sony_clsid(&drivers)
-                                .map(|s| s.to_string())
+                            // Cache registry enum — `reg query` every click was a major stall.
+                            if asio_driver_cache.is_none() {
+                                asio_driver_cache = Some(dsd_out::list_asio_drivers());
+                            }
+                            let drivers = asio_driver_cache.as_deref().unwrap_or(&[]);
+                            super::asio_dsd::prefer_sony_clsid(drivers).map(|s| s.to_string())
                         };
                         match super::asio_dsd::try_start_native_dsd(
                             &path,
@@ -378,26 +382,32 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             current_path = Some(path.clone());
                             target_sr = pcm_sr;
                             dsd_direct = false;
+                            // Start audio ASAP — do not wait on the full-track spectrogram.
                             let wave = build_waveform(&decoded.samples, 512);
-                            // Higher bins so the 2/5-height panel doesn't look pixelated.
-                            // More frequency rows + milder log curve for hi-res content.
-                            let spec = spectrogram::build_from_stereo(&decoded.samples, 640, 192);
-                            let mut b = buffer.lock();
-                            b.samples = decoded.samples;
-                            b.cursor = 0;
-                            b.playing = true;
-                            b.finished = false;
-                            let mut s = snap.lock();
-                            s.path = Some(path);
-                            s.duration_secs = duration;
-                            s.sample_rate = pcm_sr;
-                            s.error = None;
-                            s.dsd_direct = false;
-                            s.status = "playing".into();
-                            s.mode = mode;
-                            s.waveform = wave;
-                            s.spectrogram = spec;
-                            s.live_spectrogram = SpecGram::empty();
+                            {
+                                let mut b = buffer.lock();
+                                b.samples = decoded.samples;
+                                b.cursor = 0;
+                                b.playing = true;
+                                b.finished = false;
+                            }
+                            {
+                                let mut s = snap.lock();
+                                s.path = Some(path);
+                                s.duration_secs = duration;
+                                s.sample_rate = pcm_sr;
+                                s.error = None;
+                                s.dsd_direct = false;
+                                s.finished = false;
+                                s.playing = true;
+                                s.status = "playing".into();
+                                s.mode = mode;
+                                s.waveform = wave;
+                                s.spectrogram = SpecGram::empty();
+                                s.live_spectrogram = SpecGram::empty();
+                            }
+                            // Overview spectrogram after audible start (cheaper grid than before).
+                            pending_overview_spec = true;
                         }
                         Err(e) => {
                             let mut s = snap.lock();
@@ -488,6 +498,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         s.spectrogram = spec;
                         s.live_spectrogram = SpecGram::empty();
                         s.live_spectrum.clear();
+                        pending_overview_spec = true;
                         continue;
                     }
                 }
@@ -571,8 +582,38 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             snap.lock().gapless_armed = false;
         }
 
+        // Build overview spectrogram only after playback has already started.
+        if pending_overview_spec && !dsd_direct {
+            pending_overview_spec = false;
+            // Subsample under the lock into a small mono buffer — never clone the full PCM.
+            let mono = {
+                let b = buffer.lock();
+                subsample_mono_overview(&b.samples, 48_000)
+            };
+            if mono.len() > 32 {
+                let spec = spectrogram::build_from_mono(&mono, 320, 96);
+                snap.lock().spectrogram = spec;
+            }
+        }
+
         thread::sleep(Duration::from_millis(16));
     }
+}
+
+/// Down-mix stereo PCM to ≤`max_frames` mono samples for a cheap overview spectrogram.
+fn subsample_mono_overview(samples: &[f32], max_frames: usize) -> Vec<f32> {
+    let frames = samples.len() / 2;
+    if frames == 0 || max_frames == 0 {
+        return Vec::new();
+    }
+    let step = (frames / max_frames).max(1);
+    let mut out = Vec::with_capacity((frames / step) + 1);
+    let mut i = 0usize;
+    while i < frames {
+        out.push((samples[i * 2] + samples[i * 2 + 1]) * 0.5);
+        i += step;
+    }
+    out
 }
 
 /// Mono slice of the live window (for spectrogram), same framing as `extract_live_window`.

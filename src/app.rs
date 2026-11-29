@@ -536,7 +536,8 @@ impl HiFiApp {
             self.selected = Some(idx);
             self.engine
                 .send(EngineCommand::LoadAndPlay(t.path.clone()));
-            self.prime_following_track();
+            // Defer gapless prime so LoadAndPlay is not followed by another full decode
+            // in the same engine burst (keeps "click → sound" snappy).
             // Track title already shown in the bottom bar / cover area.
             self.begin_lyrics_for(&t);
         }

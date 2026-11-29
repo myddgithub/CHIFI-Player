@@ -864,7 +864,30 @@ impl HiFiApp {
                     changed = true;
                 }
             }
+            if ui.add(eq_btn(&tr.t("autoeq_import"), false)).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("AutoEq / EQ", &["txt", "csv", "tsv"])
+                    .pick_file()
+                {
+                    match crate::autoeq::import_file(&path) {
+                        Ok(imp) => {
+                            self.dsp.eq_on = true;
+                            self.dsp.eq_gains_db = imp.eq_gains_db;
+                            if imp.preamp_db != 0.0 {
+                                self.dsp.preamp_db = imp.preamp_db;
+                            }
+                            self.eq_preset = None;
+                            self.status_line = tr.tf("autoeq_ok", &imp.name);
+                            changed = true;
+                        }
+                        Err(e) => {
+                            self.status_line = format!("{}: {e:#}", tr.t("autoeq_fail"));
+                        }
+                    }
+                }
+            }
         });
+        ui.label(bright(&tr.t("autoeq_hint")).small());
         for i in 0..EQ_BANDS {
             let label = if EQ_FREQS[i] >= 1000.0 {
                 format!("{:.0}k", EQ_FREQS[i] / 1000.0)

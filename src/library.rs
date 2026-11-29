@@ -104,9 +104,16 @@ pub struct Library {
     pub tracks: Vec<Track>,
     /// Import roots used to build relative folder trees.
     pub roots: Vec<PathBuf>,
+    /// Cached folder tree — rebuilt only when the library mutates.
+    #[serde(skip)]
+    tree_cache: Option<Vec<FolderNode>>,
 }
 
 impl Library {
+    fn invalidate_tree(&mut self) {
+        self.tree_cache = None;
+    }
+
     pub fn add_files<I: IntoIterator<Item = PathBuf>>(&mut self, paths: I) -> usize {
         let mut existing: HashSet<PathBuf> = self.tracks.iter().map(|t| t.path.clone()).collect();
         let mut n = 0;
@@ -129,6 +136,9 @@ impl Library {
         }
         self.assign_covers_fast(&new_idxs);
         self.sort_tracks();
+        if n > 0 {
+            self.invalidate_tree();
+        }
         n
     }
 
@@ -157,6 +167,7 @@ impl Library {
         // Import: only fast sidecar filenames — no embedded probe (that was the bottleneck).
         self.assign_covers_fast(&new_idxs);
         self.sort_tracks();
+        self.invalidate_tree();
         n
     }
 
@@ -238,8 +249,15 @@ impl Library {
             .collect()
     }
 
-    /// Build a folder tree under import roots.
-    pub fn folder_tree(&self) -> Vec<FolderNode> {
+    /// Folder tree under import roots (cached across frames).
+    pub fn folder_tree(&mut self) -> &Vec<FolderNode> {
+        if self.tree_cache.is_none() {
+            self.tree_cache = Some(self.build_folder_tree());
+        }
+        self.tree_cache.as_ref().unwrap()
+    }
+
+    fn build_folder_tree(&self) -> Vec<FolderNode> {
         let mut roots_out: Vec<FolderNode> = self
             .roots
             .iter()
@@ -254,8 +272,7 @@ impl Library {
             })
             .collect();
 
-        // Orphan folders (no matching root) get their own top nodes
-        for (idx, track) in self.tracks.iter().enumerate() {
+        for track in &self.tracks {
             let folder = PathBuf::from(&track.folder);
             let root_idx = self
                 .roots
@@ -274,9 +291,7 @@ impl Library {
                     cur = cur.ensure_child(&comp, acc.clone());
                     cur.track_count += 1;
                 }
-                let _ = idx;
             } else {
-                // Attach under a synthetic path node
                 let name = folder
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -307,22 +322,23 @@ fn is_audio(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn normalize_path(p: &Path) -> PathBuf {
-    // Best-effort; keep absolute when possible
-    fs_canonicalize(p).unwrap_or_else(|| p.to_path_buf())
-}
-
-fn fs_canonicalize(p: &Path) -> Option<PathBuf> {
-    std::fs::canonicalize(p).ok()
-}
-
+/// Fast path equality — string only, never touches the filesystem.
+/// (`canonicalize` per call made every UI frame freeze on large libraries.)
 fn paths_equal(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    match (fs_canonicalize(a), fs_canonicalize(b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+    let a = a.to_string_lossy();
+    let b = b.to_string_lossy();
+    if a == b {
+        return true;
+    }
+    // Windows paths are case-insensitive; also normalize slash style lightly.
+    let norm = |s: &str| s.replace('/', "\\").to_lowercase();
+    if cfg!(windows) {
+        norm(&a) == norm(&b)
+    } else {
+        false
     }
 }
 

@@ -1,6 +1,7 @@
 use eframe::egui;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use crate::cover;
 use crate::engine::dsp::{DspSettings, EQ_BANDS, EQ_FREQS};
@@ -15,6 +16,11 @@ enum RightTab {
     Dsp,
     Settings,
 }
+
+/// Background cover resolve result: track path → optional image path.
+type CoverResolveMsg = (PathBuf, Option<PathBuf>);
+/// Background image decode: image path → pixels (or failure marker via None size).
+type CoverDecodeMsg = (PathBuf, Option<egui::ColorImage>);
 
 pub struct HiFiApp {
     engine: PlaybackEngine,
@@ -36,6 +42,18 @@ pub struct HiFiApp {
     /// Currently selected folder in the tree (`None` = all tracks).
     folder_filter: Option<PathBuf>,
     cover_textures: HashMap<PathBuf, egui::TextureHandle>,
+    /// Tracks (audio paths) already probed with no art found.
+    cover_miss: HashSet<PathBuf>,
+    /// Image paths that failed to decode.
+    cover_decode_miss: HashSet<PathBuf>,
+    cover_resolve_inflight: HashSet<PathBuf>,
+    cover_decode_inflight: HashSet<PathBuf>,
+    cover_resolve_rx: mpsc::Receiver<CoverResolveMsg>,
+    cover_resolve_tx: mpsc::Sender<CoverResolveMsg>,
+    cover_decode_rx: mpsc::Receiver<CoverDecodeMsg>,
+    cover_decode_tx: mpsc::Sender<CoverDecodeMsg>,
+    /// Pending decoded images waiting to become textures.
+    cover_decoded: HashMap<PathBuf, egui::ColorImage>,
     right_tab: RightTab,
 }
 
@@ -60,6 +78,8 @@ impl HiFiApp {
             Some(n) => tr.tf("font_ok", n),
             None => tr.t("font_missing"),
         };
+        let (cover_resolve_tx, cover_resolve_rx) = mpsc::channel();
+        let (cover_decode_tx, cover_decode_rx) = mpsc::channel();
         Self {
             engine,
             library: Library::default(),
@@ -78,6 +98,15 @@ impl HiFiApp {
             font_status,
             folder_filter: None,
             cover_textures: HashMap::new(),
+            cover_miss: HashSet::new(),
+            cover_decode_miss: HashSet::new(),
+            cover_resolve_inflight: HashSet::new(),
+            cover_decode_inflight: HashSet::new(),
+            cover_resolve_rx,
+            cover_resolve_tx,
+            cover_decode_rx,
+            cover_decode_tx,
+            cover_decoded: HashMap::new(),
             right_tab: RightTab::Playlist,
         }
     }
@@ -201,6 +230,33 @@ impl HiFiApp {
         }
     }
 
+    fn poll_cover_jobs(&mut self, ctx: &egui::Context) {
+        while let Ok((track, cover)) = self.cover_resolve_rx.try_recv() {
+            self.cover_resolve_inflight.remove(&track);
+            if let Some(cover) = cover {
+                if let Some(t) = self.library.tracks.iter().find(|t| t.path == track) {
+                    let folder = t.folder.clone();
+                    self.library.set_folder_cover(&folder, cover);
+                }
+            } else {
+                self.cover_miss.insert(track);
+            }
+            ctx.request_repaint();
+        }
+        while let Ok((path, img)) = self.cover_decode_rx.try_recv() {
+            self.cover_decode_inflight.remove(&path);
+            match img {
+                Some(img) => {
+                    self.cover_decoded.insert(path, img);
+                }
+                None => {
+                    self.cover_decode_miss.insert(path);
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
     fn cover_texture(
         &mut self,
         ctx: &egui::Context,
@@ -209,30 +265,36 @@ impl HiFiApp {
         if let Some(tex) = self.cover_textures.get(path) {
             return Some(tex.clone());
         }
-        match cover::load_color_image(path) {
-            Ok(img) => {
-                // Downscale very large art for UI
-                let img = if img.width() > 512 || img.height() > 512 {
+        if let Some(img) = self.cover_decoded.remove(path) {
+            let tex = ctx.load_texture(
+                format!("cover-{}", path.to_string_lossy()),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            self.cover_textures.insert(path.to_path_buf(), tex.clone());
+            return Some(tex);
+        }
+        if self.cover_decode_miss.contains(path) || self.cover_decode_inflight.contains(path) {
+            return None;
+        }
+        // Decode off the UI thread so clicks stay responsive.
+        self.cover_decode_inflight.insert(path.to_path_buf());
+        let path_owned = path.to_path_buf();
+        let tx = self.cover_decode_tx.clone();
+        std::thread::spawn(move || {
+            let img = cover::load_color_image(&path_owned).ok().map(|img| {
+                if img.width() > 512 || img.height() > 512 {
                     resize_color_image(&img, 512)
                 } else {
                     img
-                };
-                let tex = ctx.load_texture(
-                    format!("cover-{}", path.to_string_lossy()),
-                    img,
-                    egui::TextureOptions::LINEAR,
-                );
-                self.cover_textures.insert(path.to_path_buf(), tex.clone());
-                Some(tex)
-            }
-            Err(e) => {
-                eprintln!("cover load failed {}: {e:#}", path.display());
-                None
-            }
-        }
+                }
+            });
+            let _ = tx.send((path_owned, img));
+        });
+        None
     }
 
-    /// Prefer cached cover; if missing, lazily resolve embedded art for the current track/folder.
+    /// Return known cover path immediately; kick off background resolve if needed.
     fn ensure_cover_path(&mut self) -> Option<PathBuf> {
         let idx = self.selected.or_else(|| {
             self.folder_filter.as_ref().and_then(|folder| {
@@ -250,10 +312,16 @@ impl HiFiApp {
             return Some(c);
         }
         let path = self.library.tracks.get(idx)?.path.clone();
-        let folder = self.library.tracks.get(idx)?.folder.clone();
-        let cover = cover::resolve_cover_lazy(&path)?;
-        self.library.set_folder_cover(&folder, cover.clone());
-        Some(cover)
+        if self.cover_miss.contains(&path) || self.cover_resolve_inflight.contains(&path) {
+            return None;
+        }
+        self.cover_resolve_inflight.insert(path.clone());
+        let tx = self.cover_resolve_tx.clone();
+        std::thread::spawn(move || {
+            let cover = cover::resolve_cover_lazy(&path);
+            let _ = tx.send((path, cover));
+        });
+        None
     }
 
     fn show_folder_tree(ui: &mut egui::Ui, nodes: &[FolderNode], selected: &mut Option<PathBuf>) {
@@ -409,6 +477,11 @@ impl HiFiApp {
                 self.selected = None;
                 self.folder_filter = None;
                 self.cover_textures.clear();
+                self.cover_decoded.clear();
+                self.cover_miss.clear();
+                self.cover_decode_miss.clear();
+                self.cover_resolve_inflight.clear();
+                self.cover_decode_inflight.clear();
                 self.status_line = self.tr().t("ready");
             }
 
@@ -430,6 +503,7 @@ impl HiFiApp {
 
 impl eframe::App for HiFiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_cover_jobs(ctx);
         let snap = self.engine.snapshot();
         let tr = self.tr();
 
@@ -695,12 +769,12 @@ impl eframe::App for HiFiApp {
                     self.folder_filter = None;
                 }
                 ui.separator();
-                let tree = self.library.folder_tree();
+                let tree = self.library.folder_tree().clone();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     Self::show_folder_tree(ui, &tree, &mut self.folder_filter);
                 });
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(egui::RichText::new(&self.status_line).color(theme::TEXT_DIM).small());
+                    ui.label(egui::RichText::new(&self.status_line).color(theme::TEXT).small());
                 });
             });
 
@@ -740,59 +814,53 @@ impl eframe::App for HiFiApp {
                     RightTab::Playlist => {
                         ui.label(
                             egui::RichText::new(tr.tf("tracks_in_folder", indices.len()))
-                                .color(theme::TEXT_DIM)
+                                .color(theme::TEXT)
                                 .small(),
                         );
-                        let unknown_artist = tr.t("unknown_artist");
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            egui::Grid::new("pl")
-                                .striped(true)
-                                .num_columns(3)
-                                .spacing([8.0, 2.0])
-                                .show(ui, |ui| {
-                                    ui.label(egui::RichText::new("#").color(theme::TEXT_DIM).small());
-                                    ui.label(
-                                        egui::RichText::new(tr.t("title"))
-                                            .color(theme::TEXT_DIM)
-                                            .small(),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(tr.t("artist"))
-                                            .color(theme::TEXT_DIM)
-                                            .small(),
-                                    );
-                                    ui.end_row();
-                                    for (row, &idx) in indices.iter().enumerate() {
-                                        let title = self.library.tracks[idx].title.clone();
-                                        let artist =
-                                            self.library.tracks[idx].display_artist(&unknown_artist);
-                                        let selected = self.selected == Some(idx);
-                                        let num = egui::RichText::new(format!("{}", row + 1))
-                                            .color(if selected {
-                                                theme::TEXT_BRIGHT
-                                            } else {
-                                                theme::TEXT_DIM
-                                            });
-                                        if ui.selectable_label(selected, num).clicked() {
-                                            self.play_index(idx);
-                                        }
-                                        let title_r = egui::RichText::new(title).color(
-                                            if selected {
-                                                theme::TEXT_BRIGHT
-                                            } else {
-                                                theme::TEXT
-                                            },
-                                        );
-                                        if ui.selectable_label(selected, title_r).clicked() {
-                                            self.play_index(idx);
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(artist).color(theme::TEXT_DIM),
-                                        );
-                                        ui.end_row();
-                                    }
-                                });
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("#").color(theme::TEXT).small());
+                            ui.label(egui::RichText::new(tr.t("title")).color(theme::TEXT).small());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(
+                                    egui::RichText::new(tr.t("artist"))
+                                        .color(theme::TEXT)
+                                        .small(),
+                                );
+                            });
                         });
+                        ui.separator();
+                        let unknown_artist = tr.t("unknown_artist");
+                        let row_h = 22.0_f32;
+                        let mut play_clicked: Option<usize> = None;
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show_rows(ui, row_h, indices.len(), |ui, row_range| {
+                                for row in row_range {
+                                    let idx = indices[row];
+                                    let title = &self.library.tracks[idx].title;
+                                    let artist =
+                                        self.library.tracks[idx].display_artist(&unknown_artist);
+                                    let selected = self.selected == Some(idx);
+                                    let line = format!("{:>3}  {}  ·  {}", row + 1, title, artist);
+                                    let color = if selected {
+                                        theme::TEXT_BRIGHT
+                                    } else {
+                                        theme::TEXT
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            selected,
+                                            egui::RichText::new(line).color(color),
+                                        )
+                                        .clicked()
+                                    {
+                                        play_clicked = Some(idx);
+                                    }
+                                }
+                            });
+                        if let Some(idx) = play_clicked {
+                            self.play_index(idx);
+                        }
                     }
                     RightTab::Dsp => {
                         self.draw_dsp_panel(ui);

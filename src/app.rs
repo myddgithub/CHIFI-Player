@@ -543,6 +543,7 @@ impl HiFiApp {
     fn play_index(&mut self, idx: usize) {
         if let Some(t) = self.library.tracks.get(idx).cloned() {
             self.selected = Some(idx);
+            self.status_line = format!("▶ {}", t.title);
             self.engine
                 .send(EngineCommand::LoadAndPlay(t.path.clone()));
             // Defer gapless prime so LoadAndPlay is not followed by another full decode
@@ -1776,28 +1777,6 @@ impl eframe::App for HiFiApp {
                     {
                         self.set_lang(Lang::En);
                     }
-                    if let Some(err) = snap.error.as_ref() {
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(err)
-                                .color(egui::Color32::from_rgb(220, 80, 80))
-                                .small(),
-                        );
-                    } else if !snap.status.is_empty() {
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(&snap.status)
-                                .color(theme::TEXT())
-                                .small(),
-                        );
-                    } else if !self.status_line.is_empty() {
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(&self.status_line)
-                                .color(theme::TEXT())
-                                .small(),
-                        );
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(tr.t("import_folder")).clicked() {
                             self.import_folder();
@@ -1811,6 +1790,60 @@ impl eframe::App for HiFiApp {
                                 .hint_text(tr.t("search")),
                         );
                     });
+                });
+            });
+
+        // Full-width engine status — never share a row with RTL import/search (was clipped).
+        egui::TopBottomPanel::top("engine_status")
+            .exact_height(26.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(if snap.error.is_some() {
+                        egui::Color32::from_rgb(48, 18, 18)
+                    } else {
+                        theme::BG()
+                    })
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER()))
+                    .inner_margin(egui::Margin::symmetric(10.0, 4.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let device = if snap.device_name.is_empty() {
+                        "—"
+                    } else {
+                        snap.device_name.as_str()
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("♪ {device}"))
+                            .color(theme::TEXT_DIM())
+                            .small(),
+                    );
+                    ui.separator();
+                    if let Some(err) = snap.error.as_ref() {
+                        ui.label(
+                            egui::RichText::new(format!("错误: {err}"))
+                                .color(egui::Color32::from_rgb(255, 120, 100))
+                                .strong(),
+                        );
+                    } else if !snap.status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&snap.status)
+                                .color(theme::TEXT_BRIGHT())
+                                .strong(),
+                        );
+                    } else if !self.status_line.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.status_line)
+                                .color(theme::TEXT())
+                                .small(),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("—")
+                                .color(theme::TEXT_DIM())
+                                .small(),
+                        );
+                    }
                 });
             });
 

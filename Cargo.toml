@@ -1,6 +1,6 @@
 [package]
 name = "hifi_player"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "Windows B-tier HiFi music player (Neutron-aligned DSP + WASAPI exclusive)"
 license = "MIT"

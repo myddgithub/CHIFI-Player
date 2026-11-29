@@ -115,35 +115,74 @@ impl PlaybackEngine {
     }
 }
 
-fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
-    let buffer = Arc::new(Mutex::new(SharedBuffer::new(48000.0)));
-    // Brief yield so the UI thread can paint the first frame before we open WASAPI
-    // (some DAC/ASIO stacks stall for a long time during device open).
-    thread::sleep(Duration::from_millis(50));
-    let mut output = match OutputDevice::start_shared(buffer.clone()) {
-        Ok(o) => Some(o),
-        Err(e) => {
-            snap.lock().error = Some(format!("output init failed: {e:#}"));
-            // Keep thread alive to accept Shutdown
-            while let Ok(cmd) = rx.recv() {
-                if matches!(cmd, EngineCommand::Shutdown) {
-                    break;
-                }
-            }
-            return;
-        }
-    };
+fn reopen_shared(
+    output: &mut Option<OutputDevice>,
+    buffer: &Arc<Mutex<SharedBuffer>>,
+    snap: &Arc<Mutex<PlayerSnapshot>>,
+    pcm_sr: &mut u32,
+) -> bool {
+    *output = None;
+    thread::sleep(Duration::from_millis(80));
 
+    // cpal::Stream is !Send — cannot open on another thread. Watchdog surfaces a
+    // visible error if the host hangs inside start_shared (sticky DAC/ASIO).
+    let opening = Arc::new(AtomicBool::new(true));
     {
-        let o = output.as_ref().unwrap();
-        let mut s = snap.lock();
-        s.sample_rate = o.sample_rate;
-        s.device_name = o.device_name.clone();
-        s.exclusive = o.exclusive;
-        s.status = format!("{} · {} Hz · {}", o.device_name, o.sample_rate, o.backend);
+        let snap_w = snap.clone();
+        let opening_w = opening.clone();
+        let _ = thread::Builder::new()
+            .name("hifi-open-watchdog".into())
+            .spawn(move || {
+                thread::sleep(Duration::from_secs(8));
+                if opening_w.load(Ordering::SeqCst) {
+                    let mut s = snap_w.lock();
+                    s.error = Some(
+                        "打开音频设备超过 8 秒仍未完成 — 检查默认播放设备，或关闭占用声卡的程序"
+                            .into(),
+                    );
+                    s.status = "output opening (slow)…".into();
+                }
+            });
     }
 
-    let mut pcm_sr = output.as_ref().unwrap().sample_rate;
+    let result = OutputDevice::start_shared(buffer.clone());
+    opening.store(false, Ordering::SeqCst);
+
+    match result {
+        Ok(o) => {
+            *pcm_sr = o.sample_rate;
+            let mut s = snap.lock();
+            s.sample_rate = o.sample_rate;
+            s.device_name = o.device_name.clone();
+            s.exclusive = o.exclusive;
+            s.error = None;
+            s.status = format!("{} · {} Hz · {}", o.device_name, o.sample_rate, o.backend);
+            *output = Some(o);
+            true
+        }
+        Err(e) => {
+            let mut s = snap.lock();
+            s.error = Some(format!("音频设备打开失败: {e:#}"));
+            s.status = "output error".into();
+            s.device_name = "—".into();
+            false
+        }
+    }
+}
+
+fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
+    let buffer = Arc::new(Mutex::new(SharedBuffer::new(48000.0)));
+    // Do NOT open WASAPI/cpal here — on some DAC/ASIO stacks device open blocks forever.
+    // Open lazily on the first LoadAndPlay so the engine can still accept commands
+    // and push status/error into the UI.
+    {
+        let mut s = snap.lock();
+        s.status = "engine ready · click a track to open audio".into();
+        s.device_name = "(not open)".into();
+    }
+
+    let mut output: Option<OutputDevice> = None;
+    let mut pcm_sr: u32 = 48000;
     let mut target_sr = pcm_sr;
     let mut shared_needs_reopen = false;
     let mut mode = PlaybackMode::Sequential;
@@ -259,45 +298,30 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     native_dsd = None;
                     buffer.lock().playing = false;
                     dsd_direct = false;
-                    target_sr = pcm_sr;
                     primed_next = None;
                     pending_overview_spec = false;
-
-                    // After WASAPI Exclusive DoP, the shared cpal stream is often dead
-                    // until we reopen it — otherwise PCM looks "playing" with silence.
-                    if was_exclusive || shared_needs_reopen {
-                        shared_needs_reopen = false;
-                        output = None; // drop shared stream, release device
-                        thread::sleep(Duration::from_millis(100));
-                        match OutputDevice::start_shared(buffer.clone()) {
-                            Ok(o) => {
-                                pcm_sr = o.sample_rate;
-                                target_sr = pcm_sr;
-                                let mut s = snap.lock();
-                                s.sample_rate = o.sample_rate;
-                                s.device_name = o.device_name.clone();
-                                s.exclusive = o.exclusive;
-                                s.status = format!(
-                                    "output reopened · {} · {} Hz",
-                                    o.device_name, o.sample_rate
-                                );
-                                output = Some(o);
-                            }
-                            Err(e) => {
-                                snap.lock().error =
-                                    Some(format!("reopen output failed: {e:#}"));
-                                snap.lock().status = "output error".into();
-                                continue;
-                            }
-                        }
-                    }
 
                     let name = path
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| path.display().to_string());
+                    {
+                        let mut s = snap.lock();
+                        s.error = None;
+                        s.status = format!("准备播放 {name}…");
+                    }
+
+                    // Open (or reopen) shared output before decode. Lazy open avoids
+                    // blocking the engine forever at startup on sticky DACs.
+                    if output.is_none() || was_exclusive || shared_needs_reopen {
+                        shared_needs_reopen = false;
+                        snap.lock().status = format!("正在打开音频设备… ({name})");
+                        if !reopen_shared(&mut output, &buffer, &snap, &mut pcm_sr) {
+                            continue;
+                        }
+                    }
+                    target_sr = pcm_sr;
                     snap.lock().status = format!("decoding {name}…");
-                    snap.lock().error = None;
 
                     let is_dsd = super::dsd::is_dsd_file(&path)
                         || super::dsd::parse_sacd_path(&path).is_some();
@@ -426,24 +450,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     // If DoP failed after taking exclusive, reopen shared before PCM.
                     if shared_needs_reopen {
                         shared_needs_reopen = false;
-                        output = None;
-                        thread::sleep(Duration::from_millis(100));
-                        match OutputDevice::start_shared(buffer.clone()) {
-                            Ok(o) => {
-                                pcm_sr = o.sample_rate;
-                                target_sr = pcm_sr;
-                                let mut s = snap.lock();
-                                s.sample_rate = o.sample_rate;
-                                s.device_name = o.device_name.clone();
-                                s.exclusive = false;
-                                output = Some(o);
-                            }
-                            Err(e) => {
-                                snap.lock().error =
-                                    Some(format!("reopen output failed: {e:#}"));
-                                continue;
-                            }
+                        snap.lock().status = "DoP 失败，正在恢复共享输出…".into();
+                        if !reopen_shared(&mut output, &buffer, &snap, &mut pcm_sr) {
+                            continue;
                         }
+                        target_sr = pcm_sr;
                     }
 
                     match decoder::decode_file(&path, pcm_sr) {

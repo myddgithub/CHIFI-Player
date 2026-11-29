@@ -54,6 +54,8 @@ pub struct HiFiApp {
     cover_decode_tx: mpsc::Sender<CoverDecodeMsg>,
     /// Pending decoded images waiting to become textures.
     cover_decoded: HashMap<PathBuf, egui::ColorImage>,
+    /// Rolling peak history for the foobar-style energy strip under the cover.
+    peak_history: Vec<f32>,
     right_tab: RightTab,
 }
 
@@ -107,6 +109,7 @@ impl HiFiApp {
             cover_decode_rx,
             cover_decode_tx,
             cover_decoded: HashMap::new(),
+            peak_history: vec![0.0; 160],
             right_tab: RightTab::Playlist,
         }
     }
@@ -186,7 +189,10 @@ impl HiFiApp {
         if let Some(files) = rfd::FileDialog::new()
             .add_filter(
                 &filter,
-                &["mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff"],
+                &[
+                    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "dsf", "dff",
+                    "iso",
+                ],
             )
             .pick_files()
         {
@@ -871,7 +877,26 @@ impl eframe::App for HiFiApp {
                 }
             });
 
-        // —— Center: large cover (DarkOne focal area) ——
+        // Peak history for energy strip (foobar-style under cover).
+        {
+            let peak = snap.peak_l.max(snap.peak_r).clamp(0.0, 1.0);
+            if let Some(last) = self.peak_history.last_mut() {
+                // Smooth a bit when idle so the strip doesn't freeze as a spike.
+                *last = if snap.playing {
+                    peak
+                } else {
+                    (*last * 0.92).max(peak)
+                };
+            }
+            if snap.playing {
+                self.peak_history.rotate_left(1);
+                if let Some(last) = self.peak_history.last_mut() {
+                    *last = peak;
+                }
+            }
+        }
+
+        // —— Center: large cover + progress / energy (DarkOne focal area) ——
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -880,10 +905,13 @@ impl eframe::App for HiFiApp {
             )
             .show(ctx, |ui| {
                 let avail = ui.available_size();
-                let side = avail.x.min(avail.y) - 8.0;
-                let side = side.clamp(180.0, 720.0);
+                let meter_h = 56.0_f32;
+                let title_h = 48.0_f32;
+                let side = (avail.x.min(avail.y - meter_h - title_h) - 8.0).clamp(160.0, 640.0);
                 ui.vertical_centered(|ui| {
-                    ui.add_space(((avail.y - side).max(0.0)) * 0.5);
+                    let top_pad =
+                        ((avail.y - side - meter_h - title_h).max(0.0)) * 0.35;
+                    ui.add_space(top_pad);
                     let cover_size = egui::vec2(side, side);
                     if let Some(tex) = cover_tex {
                         ui.add(
@@ -908,9 +936,96 @@ impl eframe::App for HiFiApp {
                             theme::TEXT_DIM,
                         );
                     }
+
+                    ui.add_space(8.0);
+                    let bar_w = side.max(220.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(bar_w, meter_h),
+                        egui::Layout::top_down(egui::Align::Center),
+                        |ui| {
+                            // Progress scrubber under cover
+                            let mut pos = snap.position_secs as f32;
+                            let dur = snap.duration_secs.max(0.001) as f32;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format_time(snap.position_secs))
+                                        .color(theme::TEXT)
+                                        .monospace()
+                                        .small(),
+                                );
+                                ui.scope(|ui| {
+                                    ui.set_width(bar_w - 100.0);
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut pos, 0.0..=dur)
+                                                .show_value(false)
+                                                .trailing_fill(true),
+                                        )
+                                        .changed()
+                                    {
+                                        self.engine.send(EngineCommand::Seek(pos as f64));
+                                    }
+                                });
+                                ui.label(
+                                    egui::RichText::new(format_time(snap.duration_secs))
+                                        .color(theme::TEXT)
+                                        .monospace()
+                                        .small(),
+                                );
+                            });
+
+                            // Energy strip (waveform / VU under cover)
+                            let (wave_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(bar_w - 8.0, 28.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter()
+                                .rect_filled(wave_rect, 0.0, theme::BG_PANEL);
+                            ui.painter().rect_stroke(
+                                wave_rect,
+                                0.0,
+                                egui::Stroke::new(1.0_f32, theme::BORDER),
+                            );
+                            let n = self.peak_history.len().max(1);
+                            let bar_w_px = wave_rect.width() / n as f32;
+                            for (i, &v) in self.peak_history.iter().enumerate() {
+                                let h = (v.sqrt() * wave_rect.height() * 0.92).max(1.0);
+                                let x = wave_rect.left() + i as f32 * bar_w_px;
+                                let y = wave_rect.bottom() - h;
+                                let r = egui::Rect::from_min_size(
+                                    egui::pos2(x, y),
+                                    egui::vec2(bar_w_px.max(1.0) - 0.5, h),
+                                );
+                                let t = i as f32 / n as f32;
+                                let col = egui::Color32::from_rgb(
+                                    (70.0 + 40.0 * t) as u8,
+                                    (140.0 + 60.0 * t) as u8,
+                                    (200.0 + 30.0 * (1.0 - t)) as u8,
+                                );
+                                ui.painter().rect_filled(r, 0.0, col);
+                            }
+
+                            // Stereo peak meters
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("L")
+                                        .color(theme::TEXT_DIM)
+                                        .small(),
+                                );
+                                draw_vu(ui, snap.peak_l, bar_w * 0.38);
+                                ui.label(
+                                    egui::RichText::new("R")
+                                        .color(theme::TEXT_DIM)
+                                        .small(),
+                                );
+                                draw_vu(ui, snap.peak_r, bar_w * 0.38);
+                            });
+                        },
+                    );
+
                     if let Some(i) = self.selected {
                         if let Some(t) = self.library.tracks.get(i) {
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
                             ui.label(
                                 egui::RichText::new(&t.title)
                                     .size(18.0)
@@ -919,7 +1034,7 @@ impl eframe::App for HiFiApp {
                             );
                             ui.label(
                                 egui::RichText::new(t.display_artist(&tr.t("unknown_artist")))
-                                    .color(theme::TEXT_DIM),
+                                    .color(theme::TEXT),
                             );
                         }
                     }
@@ -941,6 +1056,23 @@ fn format_time(secs: f64) -> String {
     }
     let s = secs as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn draw_vu(ui: &mut egui::Ui, peak: f32, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 8.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 1.0, theme::BG_PANEL);
+    let p = peak.clamp(0.0, 1.0).sqrt();
+    let fill = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width() * p, rect.height()));
+    let col = if p > 0.9 {
+        egui::Color32::from_rgb(220, 90, 70)
+    } else if p > 0.7 {
+        egui::Color32::from_rgb(220, 180, 70)
+    } else {
+        theme::ACCENT
+    };
+    ui.painter().rect_filled(fill, 1.0, col);
+    ui.painter()
+        .rect_stroke(rect, 1.0, egui::Stroke::new(1.0_f32, theme::BORDER));
 }
 
 fn shorten(s: &str, n: usize) -> String {

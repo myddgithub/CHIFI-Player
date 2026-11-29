@@ -5,10 +5,14 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 use crate::cover;
+use crate::engine::dsd;
 
 const AUDIO_EXT: &[&str] = &[
-    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "aif", "wma", "wv",
+    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "aif", "wma", "wv", "dsf",
+    "dff", "dsdiff",
 ];
+
+const ISO_EXT: &[&str] = &["iso"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
@@ -120,6 +124,10 @@ impl Library {
         let mut new_idxs = Vec::new();
         let mut parent_roots: HashSet<PathBuf> = HashSet::new();
         for p in paths {
+            if is_iso(&p) {
+                n += self.add_iso_inner(&p, &mut existing, &mut new_idxs, &mut parent_roots);
+                continue;
+            }
             if !is_audio(&p) || existing.contains(&p) {
                 continue;
             }
@@ -147,6 +155,8 @@ impl Library {
         let mut existing: HashSet<PathBuf> = self.tracks.iter().map(|t| t.path.clone()).collect();
         let mut n = 0;
         let start = self.tracks.len();
+        let mut new_idxs = Vec::new();
+        let mut parent_roots: HashSet<PathBuf> = HashSet::new();
         for entry in WalkDir::new(root)
             .follow_links(false)
             .into_iter()
@@ -156,18 +166,63 @@ impl Library {
                 continue;
             }
             let p = entry.into_path();
+            if is_iso(&p) {
+                n += self.add_iso_inner(&p, &mut existing, &mut new_idxs, &mut parent_roots);
+                continue;
+            }
             if !is_audio(&p) || existing.contains(&p) {
                 continue;
             }
             existing.insert(p.clone());
             self.tracks.push(Track::from_path(p));
+            new_idxs.push(self.tracks.len() - 1);
             n += 1;
         }
-        let new_idxs: Vec<usize> = (start..self.tracks.len()).collect();
+        for r in parent_roots {
+            self.ensure_root(r);
+        }
+        let _ = start;
         // Import: only fast sidecar filenames — no embedded probe (that was the bottleneck).
         self.assign_covers_fast(&new_idxs);
         self.sort_tracks();
         self.invalidate_tree();
+        n
+    }
+
+    fn add_iso_inner(
+        &mut self,
+        iso: &Path,
+        existing: &mut HashSet<PathBuf>,
+        new_idxs: &mut Vec<usize>,
+        parent_roots: &mut HashSet<PathBuf>,
+    ) -> usize {
+        let Ok(tracks) = dsd::list_sacd_tracks(iso) else {
+            eprintln!("skip non-SACD or unreadable ISO: {}", iso.display());
+            return 0;
+        };
+        if let Some(parent) = iso.parent() {
+            parent_roots.insert(parent.to_path_buf());
+        }
+        let folder = iso.to_string_lossy().into_owned();
+        let mut n = 0;
+        for t in tracks {
+            let path = dsd::encode_sacd_path(iso, t.area_slot, t.track);
+            if existing.contains(&path) {
+                continue;
+            }
+            existing.insert(path.clone());
+            self.tracks.push(Track {
+                path,
+                title: t.title,
+                artist: t.artist,
+                album: t.album,
+                genre: "SACD".into(),
+                folder: folder.clone(),
+                cover: None,
+            });
+            new_idxs.push(self.tracks.len() - 1);
+            n += 1;
+        }
         n
     }
 
@@ -319,6 +374,13 @@ fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| AUDIO_EXT.iter().any(|x| x.eq_ignore_ascii_case(e)))
+        .unwrap_or(false)
+}
+
+fn is_iso(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| ISO_EXT.iter().any(|x| x.eq_ignore_ascii_case(e)))
         .unwrap_or(false)
 }
 

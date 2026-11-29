@@ -14,6 +14,8 @@ HiFi Player · Windows B 档
 用法：顶部可切换「中文 / EN」；导入文件或文件夹后播放。
 左侧可按文件夹层级展开/点选目录；封面自动读取文件夹内
 cover.jpg 等图片，或从音轨内嵌图片提取。
+支持 DSF/DFF（DSD→PCM）与 SACD ISO（立体声区曲目展开）。
+封面下方有播放进度条与能量条（类似 foobar2000）。
 中文曲名依赖系统字体（Windows 会自动加载微软雅黑等）。
 
 
@@ -30,7 +32,8 @@ cover.jpg 等图片，或从音轨内嵌图片提取。
 三、能力说明（B 档）
 --------------------
 本地资料库 + float32 DSP + Windows 共享/独占输出探测。
-尚未包含：DSD、完整 AutoEq、UPnP/Chromecast/SMB 等。
+DSD：DSF/DFF 与 SACD ISO（立体声）经高质量 FIR 转为 PCM 播放。
+尚未包含：原生 DSD/DoP 直出、完整 AutoEq、UPnP/Chromecast/SMB 等。
 
 
 四、与网页版关系

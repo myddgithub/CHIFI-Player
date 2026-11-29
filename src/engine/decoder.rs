@@ -21,6 +21,16 @@ pub struct DecodedTrack {
 }
 
 pub fn decode_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
+    if super::dsd::parse_sacd_path(path).is_some()
+        || super::dsd::is_dsd_file(path)
+    {
+        return super::dsd::decode_dsd_or_sacd(path, target_sr);
+    }
+    decode_pcm_file(path, target_sr)
+}
+
+/// Symphonia decode of a regular PCM/compressed audio file.
+pub fn decode_pcm_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 

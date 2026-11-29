@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crate::engine::dsp::{DspSettings, EQ_BANDS, EQ_FREQS};
 use crate::engine::{EngineCommand, PlaybackEngine, PlaybackMode};
+use crate::i18n::{Lang, Tr};
 use crate::library::Library;
 
 pub struct HiFiApp {
@@ -17,13 +18,18 @@ pub struct HiFiApp {
     ab_b: Option<f64>,
     status_line: String,
     prefer_exclusive: bool,
-    exclusive_note: String,
+    #[allow(dead_code)]
+    exclusive_note_raw: String,
     advance_armed: bool,
+    lang: Lang,
+    font_status: String,
 }
 
 impl HiFiApp {
-    pub fn new(engine: PlaybackEngine) -> Self {
-        let exclusive_note = {
+    pub fn new(engine: PlaybackEngine, font_name: Option<String>) -> Self {
+        let lang = Lang::Zh;
+        let tr = Tr::new(lang);
+        let exclusive_note_raw = {
             #[cfg(windows)]
             {
                 match crate::engine::wasapi::probe_exclusive_default() {
@@ -33,8 +39,12 @@ impl HiFiApp {
             }
             #[cfg(not(windows))]
             {
-                "WASAPI Exclusive is Windows-only; this build uses shared output (cpal).".into()
+                String::new()
             }
+        };
+        let font_status = match font_name {
+            Some(n) => tr.tf("font_ok", n),
+            None => tr.t("font_missing"),
         };
         Self {
             engine,
@@ -46,19 +56,36 @@ impl HiFiApp {
             mode: PlaybackMode::Sequential,
             ab_a: None,
             ab_b: None,
-            status_line: "Import audio to begin".into(),
+            status_line: tr.t("ready"),
             prefer_exclusive: false,
-            exclusive_note,
+            exclusive_note_raw,
             advance_armed: true,
+            lang,
+            font_status,
+        }
+    }
+
+    fn tr(&self) -> Tr {
+        Tr::new(self.lang)
+    }
+
+    fn exclusive_note(&self) -> String {
+        #[cfg(windows)]
+        {
+            self.exclusive_note_raw.clone()
+        }
+        #[cfg(not(windows))]
+        {
+            self.tr().t("exclusive_win_only")
         }
     }
 
     fn play_index(&mut self, idx: usize) {
-        if let Some(t) = self.library.tracks.get(idx) {
+        if let Some(t) = self.library.tracks.get(idx).cloned() {
             self.selected = Some(idx);
             self.engine
                 .send(EngineCommand::LoadAndPlay(t.path.clone()));
-            self.status_line = format!("Playing {}", t.title);
+            self.status_line = self.tr().tf("playing", &t.title);
         }
     }
 
@@ -103,42 +130,72 @@ impl HiFiApp {
     }
 
     fn import_files(&mut self) {
+        let filter = self.tr().t("audio_filter");
         if let Some(files) = rfd::FileDialog::new()
             .add_filter(
-                "Audio",
+                &filter,
                 &["mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff"],
             )
             .pick_files()
         {
             let n = self.library.add_files(files);
-            self.status_line = format!("Imported {n} file(s)");
+            self.status_line = self.tr().tf("imported_files", n);
         }
     }
 
     fn import_folder(&mut self) {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
             let n = self.library.add_folder(&folder);
-            self.status_line = format!("Imported {n} track(s) from folder");
+            self.status_line = self.tr().tf("imported_folder", n);
         }
     }
 
     fn apply_dsp(&mut self) {
         self.engine.send(EngineCommand::SetDsp(self.dsp.clone()));
     }
+
+    fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
+        let tr = self.tr();
+        // Refresh status if it was the idle hint
+        if self.library.tracks.is_empty() {
+            self.status_line = tr.t("ready");
+        }
+        if self.font_status.contains('□')
+            || self.font_status.contains("CJK")
+            || self.font_status.contains("中文")
+            || self.font_status.contains("font")
+        {
+            // keep previous font name if present after colon / 中文冒号
+            if let Some(name) = self
+                .font_status
+                .split([':', '：'])
+                .nth(1)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('□'))
+            {
+                self.font_status = tr.tf("font_ok", name);
+            } else if self.font_status.contains('□')
+                || self.font_status.contains("未找到")
+                || self.font_status.contains("No system")
+            {
+                self.font_status = tr.t("font_missing");
+            }
+        }
+    }
 }
 
 impl eframe::App for HiFiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let snap = self.engine.snapshot();
+        let tr = self.tr();
 
-        // A-B loop
         if let (Some(a), Some(b)) = (self.ab_a, self.ab_b) {
             if snap.playing && snap.position_secs >= b {
                 self.engine.send(EngineCommand::Seek(a));
             }
         }
 
-        // Auto-advance once per finished track
         if snap.finished && self.advance_armed {
             self.advance_armed = false;
             match self.mode {
@@ -156,41 +213,67 @@ impl eframe::App for HiFiApp {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("HiFi Player");
-                ui.label(egui::RichText::new("Windows B-tier · Neutron-aligned").weak());
+                ui.label(egui::RichText::new(tr.t("app_subtitle")).weak());
+                ui.separator();
+                ui.label(tr.t("lang"));
+                if ui
+                    .selectable_label(self.lang == Lang::Zh, "中文")
+                    .clicked()
+                {
+                    self.set_lang(Lang::Zh);
+                }
+                if ui
+                    .selectable_label(self.lang == Lang::En, "EN")
+                    .clicked()
+                {
+                    self.set_lang(Lang::En);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Import folder").clicked() {
+                    if ui.button(tr.t("import_folder")).clicked() {
                         self.import_folder();
                     }
-                    if ui.button("Import files").clicked() {
+                    if ui.button(tr.t("import_files")).clicked() {
                         self.import_files();
                     }
                 });
             });
             ui.horizontal(|ui| {
-                ui.label("Search");
+                ui.label(tr.t("search"));
                 ui.text_edit_singleline(&mut self.query);
                 ui.label(&self.status_line);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(&self.font_status).small().weak());
+                });
             });
         });
 
         egui::TopBottomPanel::bottom("bottom")
             .exact_height(120.0)
             .show(ctx, |ui| {
-                let title = snap
-                    .path
-                    .as_ref()
-                    .and_then(|p| p.file_name())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("—");
+                let title = self
+                    .selected
+                    .and_then(|i| self.library.tracks.get(i))
+                    .map(|t| t.title.clone())
+                    .or_else(|| {
+                        snap.path.as_ref().map(|p| {
+                            p.file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "—".into())
+                        })
+                    })
+                    .unwrap_or_else(|| "—".into());
+                let out_mode = if snap.exclusive {
+                    tr.t("exclusive")
+                } else {
+                    tr.t("shared")
+                };
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.strong(title);
                         ui.label(&snap.status);
                         ui.label(format!(
                             "{} · {:.0} Hz · {}",
-                            snap.device_name,
-                            snap.sample_rate,
-                            if snap.exclusive { "Exclusive" } else { "Shared" }
+                            snap.device_name, snap.sample_rate, out_mode
                         ));
                     });
                     ui.add_space(12.0);
@@ -216,18 +299,21 @@ impl eframe::App for HiFiApp {
                                 self.play_next(1);
                             }
                             if ui
-                                .selectable_label(self.shuffle, "Shuffle")
+                                .selectable_label(self.shuffle, tr.t("shuffle"))
                                 .clicked()
                             {
                                 self.shuffle = !self.shuffle;
                             }
                             let mode_label = match self.mode {
-                                PlaybackMode::Sequential => "Seq",
-                                PlaybackMode::Shuffle => "Shuf",
-                                PlaybackMode::RepeatAll => "All",
-                                PlaybackMode::RepeatOne => "One",
+                                PlaybackMode::Sequential => tr.t("repeat_seq"),
+                                PlaybackMode::Shuffle => tr.t("shuffle"),
+                                PlaybackMode::RepeatAll => tr.t("repeat_all"),
+                                PlaybackMode::RepeatOne => tr.t("repeat_one"),
                             };
-                            if ui.button(format!("Repeat:{mode_label}")).clicked() {
+                            if ui
+                                .button(format!("{}:{}", tr.t("repeat"), mode_label))
+                                .clicked()
+                            {
                                 self.mode = match self.mode {
                                     PlaybackMode::Sequential => PlaybackMode::RepeatAll,
                                     PlaybackMode::RepeatAll => PlaybackMode::RepeatOne,
@@ -240,14 +326,14 @@ impl eframe::App for HiFiApp {
                                 if self.ab_a.is_none() {
                                     self.ab_a = Some(snap.position_secs);
                                     self.ab_b = None;
-                                    self.status_line = "A marker set".into();
+                                    self.status_line = self.tr().t("ab_a");
                                 } else if self.ab_b.is_none() {
                                     self.ab_b = Some(snap.position_secs);
-                                    self.status_line = "A-B loop on".into();
+                                    self.status_line = self.tr().t("ab_on");
                                 } else {
                                     self.ab_a = None;
                                     self.ab_b = None;
-                                    self.status_line = "A-B off".into();
+                                    self.status_line = self.tr().t("ab_off");
                                 }
                             }
                         });
@@ -299,37 +385,40 @@ impl eframe::App for HiFiApp {
         egui::SidePanel::right("dsp")
             .default_width(280.0)
             .show(ctx, |ui| {
-                ui.heading("DSP");
+                let tr = self.tr();
+                ui.heading(tr.t("dsp"));
                 let mut changed = false;
                 changed |= ui
-                    .add(egui::Slider::new(&mut self.dsp.volume, 0.0..=1.0).text("Volume"))
+                    .add(egui::Slider::new(&mut self.dsp.volume, 0.0..=1.0).text(tr.t("volume")))
                     .changed();
                 changed |= ui
                     .add(
                         egui::Slider::new(&mut self.dsp.preamp_db, -24.0..=12.0)
-                            .text("Preamp dB"),
+                            .text(tr.t("preamp")),
                     )
                     .changed();
                 changed |= ui
-                    .add(egui::Slider::new(&mut self.dsp.balance, -1.0..=1.0).text("Balance"))
+                    .add(
+                        egui::Slider::new(&mut self.dsp.balance, -1.0..=1.0).text(tr.t("balance")),
+                    )
                     .changed();
 
                 ui.separator();
                 ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut self.dsp.eq_on, "EQ").changed();
-                    if ui.button("Flat").clicked() {
+                    changed |= ui.checkbox(&mut self.dsp.eq_on, tr.t("eq")).changed();
+                    if ui.button(tr.t("flat")).clicked() {
                         self.dsp.eq_gains_db = DspSettings::eq_preset_flat();
                         changed = true;
                     }
-                    if ui.button("Bass").clicked() {
+                    if ui.button(tr.t("bass")).clicked() {
                         self.dsp.eq_gains_db = DspSettings::eq_preset_bass();
                         changed = true;
                     }
-                    if ui.button("Rock").clicked() {
+                    if ui.button(tr.t("rock")).clicked() {
                         self.dsp.eq_gains_db = DspSettings::eq_preset_rock();
                         changed = true;
                     }
-                    if ui.button("Vocal").clicked() {
+                    if ui.button(tr.t("vocal")).clicked() {
                         self.dsp.eq_gains_db = DspSettings::eq_preset_vocal();
                         changed = true;
                     }
@@ -349,39 +438,43 @@ impl eframe::App for HiFiApp {
                 }
 
                 ui.separator();
-                changed |= ui.checkbox(&mut self.dsp.crossfeed, "Crossfeed").changed();
+                changed |= ui
+                    .checkbox(&mut self.dsp.crossfeed, tr.t("crossfeed"))
+                    .changed();
                 if self.dsp.crossfeed {
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut self.dsp.crossfeed_mix, 0.0..=0.7)
-                                .text("XF mix"),
+                                .text(tr.t("xf_mix")),
                         )
                         .changed();
                 }
-                changed |= ui.checkbox(&mut self.dsp.surround, "Surround").changed();
-                changed |= ui.checkbox(&mut self.dsp.compressor, "Compressor").changed();
-                changed |= ui.checkbox(&mut self.dsp.alc, "ALC").changed();
-                changed |= ui.checkbox(&mut self.dsp.mono, "Mono").changed();
                 changed |= ui
-                    .checkbox(&mut self.dsp.phase_invert, "Phase invert")
+                    .checkbox(&mut self.dsp.surround, tr.t("surround"))
                     .changed();
-                changed |= ui.checkbox(&mut self.dsp.swap_lr, "Swap L/R").changed();
-                changed |= ui.checkbox(&mut self.dsp.subsonic, "Subsonic HPF").changed();
                 changed |= ui
-                    .checkbox(&mut self.dsp.ultrasonic, "Ultrasonic LPF")
+                    .checkbox(&mut self.dsp.compressor, tr.t("compressor"))
+                    .changed();
+                changed |= ui.checkbox(&mut self.dsp.alc, tr.t("alc")).changed();
+                changed |= ui.checkbox(&mut self.dsp.mono, tr.t("mono")).changed();
+                changed |= ui
+                    .checkbox(&mut self.dsp.phase_invert, tr.t("phase"))
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.dsp.swap_lr, tr.t("swap_lr"))
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.dsp.subsonic, tr.t("subsonic"))
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.dsp.ultrasonic, tr.t("ultrasonic"))
                     .changed();
 
                 ui.separator();
-                ui.label("Output");
-                ui.checkbox(&mut self.prefer_exclusive, "Prefer WASAPI Exclusive");
-                ui.label(egui::RichText::new(&self.exclusive_note).small().weak());
-                ui.label(
-                    egui::RichText::new(
-                        "B-tier: local library + float DSP + shared/exclusive Windows output. DSD / UPnP / AutoEq full library → later stages.",
-                    )
-                    .small()
-                    .weak(),
-                );
+                ui.label(tr.t("output"));
+                ui.checkbox(&mut self.prefer_exclusive, tr.t("prefer_exclusive"));
+                ui.label(egui::RichText::new(self.exclusive_note()).small().weak());
+                ui.label(egui::RichText::new(tr.t("b_note")).small().weak());
 
                 if changed {
                     self.apply_dsp();
@@ -389,7 +482,9 @@ impl eframe::App for HiFiApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading(format!("Library ({} tracks)", self.library.tracks.len()));
+            let tr = self.tr();
+            ui.heading(tr.tf("library", self.library.tracks.len()));
+            let unknown_artist = tr.t("unknown_artist");
             let indices = self.library.filtered(&self.query);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Grid::new("tracks")
@@ -397,16 +492,26 @@ impl eframe::App for HiFiApp {
                     .num_columns(4)
                     .show(ui, |ui| {
                         ui.strong("#");
-                        ui.strong("Title");
-                        ui.strong("Artist");
-                        ui.strong("Folder");
+                        ui.strong(tr.t("title"));
+                        ui.strong(tr.t("artist"));
+                        ui.strong(tr.t("folder"));
                         ui.end_row();
                         for (row, &idx) in indices.iter().enumerate() {
                             let title = self.library.tracks[idx].title.clone();
-                            let artist = self.library.tracks[idx].artist.clone();
-                            let folder = shorten(&self.library.tracks[idx].folder, 40);
+                            let artist = self.library.tracks[idx].display_artist(&unknown_artist);
+                            let folder = {
+                                let f = &self.library.tracks[idx].folder;
+                                if f.is_empty() {
+                                    tr.t("local")
+                                } else {
+                                    shorten(f, 40)
+                                }
+                            };
                             let selected = self.selected == Some(idx);
-                            if ui.selectable_label(selected, format!("{}", row + 1)).clicked() {
+                            if ui
+                                .selectable_label(selected, format!("{}", row + 1))
+                                .clicked()
+                            {
                                 self.play_index(idx);
                             }
                             if ui.selectable_label(selected, title).clicked() {

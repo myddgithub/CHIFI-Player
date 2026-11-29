@@ -11,7 +11,8 @@ HiFi Player · Windows B 档
 
 首次运行若出现 SmartScreen：「更多信息」→「仍要运行」。
 
-用法：Import files / Import folder 导入本地音乐，右侧调节 DSP。
+用法：顶部可切换「中文 / EN」；导入文件或文件夹后播放。
+中文曲名依赖系统字体（Windows 会自动加载微软雅黑等）。
 
 
 二、自己从源码编译（仅开发者需要）

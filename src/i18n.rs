@@ -1,0 +1,160 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    Zh,
+    En,
+}
+
+impl Lang {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Zh => Self::En,
+            Self::En => Self::Zh,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Zh => "中文",
+            Self::En => "EN",
+        }
+    }
+}
+
+pub struct Tr {
+    pub lang: Lang,
+}
+
+impl Tr {
+    pub fn new(lang: Lang) -> Self {
+        Self { lang }
+    }
+
+    pub fn t(&self, key: &str) -> String {
+        match self.lang {
+            Lang::Zh => zh(key).to_string(),
+            Lang::En => en(key).to_string(),
+        }
+    }
+
+    pub fn tf(&self, key: &str, a: impl ToString) -> String {
+        self.t(key).replace("{0}", &a.to_string())
+    }
+}
+
+fn zh(key: &str) -> &str {
+    match key {
+        "app_subtitle" => "Windows B档 · Neutron 对标",
+        "import_files" => "导入文件",
+        "import_folder" => "导入文件夹",
+        "search" => "搜索",
+        "ready" => "导入本地音乐开始使用",
+        "imported_files" => "已导入 {0} 个文件",
+        "imported_folder" => "已从文件夹导入 {0} 首",
+        "playing" => "正在播放：{0}",
+        "library" => "资料库（{0} 首）",
+        "title" => "标题",
+        "artist" => "艺人",
+        "folder" => "文件夹",
+        "dsp" => "DSP",
+        "volume" => "音量",
+        "preamp" => "前级 dB",
+        "balance" => "平衡",
+        "eq" => "均衡器",
+        "flat" => "平坦",
+        "bass" => "低音",
+        "rock" => "摇滚",
+        "vocal" => "人声",
+        "crossfeed" => "交叉馈送",
+        "xf_mix" => "交叉混合",
+        "surround" => "环绕",
+        "compressor" => "压缩器",
+        "alc" => "ALC 响度补偿",
+        "mono" => "单声道",
+        "phase" => "相位反转",
+        "swap_lr" => "左右对调",
+        "subsonic" => "次声保护",
+        "ultrasonic" => "超声保护",
+        "output" => "输出",
+        "prefer_exclusive" => "优先 WASAPI 独占",
+        "shared" => "共享",
+        "exclusive" => "独占",
+        "shuffle" => "随机",
+        "repeat" => "循环",
+        "repeat_seq" => "顺序",
+        "repeat_all" => "列表",
+        "repeat_one" => "单曲",
+        "ab_a" => "已标记 A 点，再按一次标记 B",
+        "ab_on" => "A-B 复读已开启",
+        "ab_off" => "A-B 已关闭",
+        "lang" => "语言",
+        "b_note" => "B档：本地书库 + float DSP + Windows 共享/独占输出。DSD / UPnP / 完整 AutoEq 见后续阶段。",
+        "unknown_artist" => "未知艺人",
+        "unknown_album" => "未知专辑",
+        "unknown_genre" => "未分类",
+        "local" => "本地",
+        "audio_filter" => "音频",
+        "font_ok" => "已加载中文字体：{0}",
+        "font_missing" => "未找到系统中文字体，中文可能显示为 □",
+        "exclusive_win_only" => "WASAPI 独占仅 Windows 可用；当前为共享输出（cpal）。",
+        _ => key,
+    }
+}
+
+fn en(key: &str) -> &str {
+    match key {
+        "app_subtitle" => "Windows B-tier · Neutron-aligned",
+        "import_files" => "Import files",
+        "import_folder" => "Import folder",
+        "search" => "Search",
+        "ready" => "Import audio to begin",
+        "imported_files" => "Imported {0} file(s)",
+        "imported_folder" => "Imported {0} track(s) from folder",
+        "playing" => "Playing {0}",
+        "library" => "Library ({0} tracks)",
+        "title" => "Title",
+        "artist" => "Artist",
+        "folder" => "Folder",
+        "dsp" => "DSP",
+        "volume" => "Volume",
+        "preamp" => "Preamp dB",
+        "balance" => "Balance",
+        "eq" => "EQ",
+        "flat" => "Flat",
+        "bass" => "Bass",
+        "rock" => "Rock",
+        "vocal" => "Vocal",
+        "crossfeed" => "Crossfeed",
+        "xf_mix" => "XF mix",
+        "surround" => "Surround",
+        "compressor" => "Compressor",
+        "alc" => "ALC",
+        "mono" => "Mono",
+        "phase" => "Phase invert",
+        "swap_lr" => "Swap L/R",
+        "subsonic" => "Subsonic HPF",
+        "ultrasonic" => "Ultrasonic LPF",
+        "output" => "Output",
+        "prefer_exclusive" => "Prefer WASAPI Exclusive",
+        "shared" => "Shared",
+        "exclusive" => "Exclusive",
+        "shuffle" => "Shuffle",
+        "repeat" => "Repeat",
+        "repeat_seq" => "Seq",
+        "repeat_all" => "All",
+        "repeat_one" => "One",
+        "ab_a" => "A marker set — press again for B",
+        "ab_on" => "A-B loop on",
+        "ab_off" => "A-B off",
+        "lang" => "Language",
+        "b_note" => "B-tier: local library + float DSP + shared/exclusive Windows output. DSD / UPnP / full AutoEq → later.",
+        "unknown_artist" => "Unknown Artist",
+        "unknown_album" => "Unknown Album",
+        "unknown_genre" => "Unknown",
+        "local" => "Local",
+        "audio_filter" => "Audio",
+        "font_ok" => "CJK font loaded: {0}",
+        "font_missing" => "No system CJK font found; Chinese may show as □",
+        "exclusive_win_only" => "WASAPI Exclusive is Windows-only; this build uses shared output (cpal).",
+        _ => key,
+    }
+}

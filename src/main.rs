@@ -2,6 +2,8 @@
 
 mod app;
 mod engine;
+mod fonts;
+mod i18n;
 mod library;
 
 use app::HiFiApp;
@@ -30,6 +32,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "HiFi Player",
         native_options,
-        Box::new(|_cc| Ok(Box::new(HiFiApp::new(engine)))),
+        Box::new(|cc| {
+            let font_name = fonts::install_cjk_fonts(&cc.egui_ctx);
+            Ok(Box::new(HiFiApp::new(engine, font_name)))
+        }),
     )
 }

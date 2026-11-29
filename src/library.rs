@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -18,29 +19,58 @@ pub struct Track {
 
 impl Track {
     pub fn from_path(path: PathBuf) -> Self {
-        let file_name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Unknown")
-            .to_string();
-        let (artist, title) = if let Some((a, t)) = file_name.split_once(" - ") {
-            (a.trim().to_string(), t.trim().to_string())
-        } else {
-            ("Unknown Artist".into(), file_name)
-        };
+        let file_name = os_to_string(path.file_stem());
+        let (artist, title) = split_artist_title(&file_name);
         let folder = path
             .parent()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "Local".into());
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default();
         Self {
             path,
             title,
             artist,
-            album: "Unknown Album".into(),
-            genre: "Unknown".into(),
+            album: String::new(),
+            genre: String::new(),
             folder,
         }
     }
+
+    pub fn display_artist(&self, unknown: &str) -> String {
+        if self.artist.is_empty() {
+            unknown.to_string()
+        } else {
+            self.artist.clone()
+        }
+    }
+
+    pub fn display_album(&self, unknown: &str) -> String {
+        if self.album.is_empty() {
+            unknown.to_string()
+        } else {
+            self.album.clone()
+        }
+    }
+}
+
+fn split_artist_title(file_name: &str) -> (String, String) {
+    // Support both " - " and fullwidth dash variants common in Chinese filenames.
+    for sep in [" - ", " – ", " — ", "-", "－"] {
+        if let Some((a, t)) = file_name.split_once(sep) {
+            let a = a.trim();
+            let t = t.trim();
+            if !a.is_empty() && !t.is_empty() {
+                return (a.to_string(), t.to_string());
+            }
+        }
+    }
+    (String::new(), file_name.to_string())
+}
+
+fn os_to_string(s: Option<&OsStr>) -> String {
+    s.map(|v| v.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown".into())
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

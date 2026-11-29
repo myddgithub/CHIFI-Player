@@ -1,0 +1,48 @@
+HiFi Player · Windows B 档（Neutron 核心听感对标）
+================================================
+
+目标
+----
+本地资料库 + float32 DSP 管线 + Windows 共享/独占（WASAPI Exclusive）输出。
+本阶段不做：DSD、UPnP/Chromecast、完整 AutoEq 库、网络 SMB 等（留给后续档位）。
+
+环境要求（在 Windows 上构建/运行）
+--------------------------------
+1. 安装 Rust：https://rustup.rs  （stable）
+2. 安装 Visual Studio Build Tools（含「使用 C++ 的桌面开发」）
+3. （可选）git
+
+构建
+----
+在「音频播放器/hifi-player-windows」目录执行：
+
+  cargo run --release
+
+或：
+
+  cargo build --release
+  target\release\hifi_player.exe
+
+使用
+----
+1. 启动后点「Import files」或「Import folder」导入本地音乐
+2. 双击/单击曲目播放
+3. 右侧调节 EQ / Crossfeed / Surround / 压缩 / ALC 等
+4. 勾选「Prefer WASAPI Exclusive」：若设备协商成功则走独占路径（当前版本
+   默认仍以 cpal 共享输出保证兼容；独占探测结果会显示在右侧说明里）
+
+支持格式（Symphonia）
+--------------------
+MP3 / FLAC / WAV / OGG / OPUS / AAC·M4A / AIFF 等常见无损与有损格式
+（取决于编解码器可用性；不支持 DSD）
+
+在 Linux/macOS 上
+-----------------
+可编译并运行（共享输出），用于开发验证；WASAPI Exclusive 仅 Windows 编译启用。
+
+  cargo build --release
+
+与 Web 原型关系
+--------------
+同目录下的「高保真音频播放器.html」仍可用于快速试用交互。
+本 Rust 工程是 B 档桌面版，音质与输出路径以原生引擎为准。

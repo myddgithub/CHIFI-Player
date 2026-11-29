@@ -58,10 +58,12 @@ pub struct PlayerSnapshot {
     pub error: Option<String>,
     /// Full-track stereo waveform overview for the UI (not a live meter).
     pub waveform: Vec<WaveBin>,
-    /// Live left-channel samples around the playhead (≈256 points).
-    pub live_wave_l: Vec<f32>,
-    /// Live right-channel samples around the playhead.
-    pub live_wave_r: Vec<f32>,
+    /// Live multi-second stereo envelope around the playhead (L/R min/max bins).
+    pub live_wave: Vec<WaveBin>,
+    /// Start of the live window in seconds (for seek mapping).
+    pub live_window_start: f64,
+    /// Length of the live window in seconds.
+    pub live_window_secs: f64,
 }
 
 impl Default for PlaybackMode {
@@ -199,15 +201,24 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
         {
             let b = buffer.lock();
-            let (live_l, live_r) = if b.playing && !b.samples.is_empty() {
-                extract_live_wave_stereo(&b.samples, b.cursor, 256)
+            let pos = (b.cursor as f64 / 2.0) / target_sr as f64;
+            const LIVE_WINDOW_SECS: f64 = 4.0;
+            const LIVE_BINS: usize = 384;
+            let (live, win_start, win_secs) = if b.playing && !b.samples.is_empty() {
+                extract_live_window(
+                    &b.samples,
+                    b.cursor,
+                    target_sr,
+                    LIVE_WINDOW_SECS,
+                    LIVE_BINS,
+                )
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), 0.0, LIVE_WINDOW_SECS)
             };
             let mut s = snap.lock();
             s.playing = b.playing;
             s.finished = b.finished;
-            s.position_secs = (b.cursor as f64 / 2.0) / target_sr as f64;
+            s.position_secs = pos;
             s.duration_secs = duration;
             s.path = current_path.clone();
             s.peak_l = b.dsp.peak_l;
@@ -215,8 +226,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             s.rms_l = b.dsp.rms_l;
             s.rms_r = b.dsp.rms_r;
             s.mode = mode;
-            s.live_wave_l = live_l;
-            s.live_wave_r = live_r;
+            s.live_wave = live;
+            s.live_window_start = win_start;
+            s.live_window_secs = win_secs;
             if b.finished {
                 s.status = "finished".into();
             }
@@ -226,48 +238,50 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     }
 }
 
-/// Stereo window around the play cursor for dual live oscilloscope strips.
-fn extract_live_wave_stereo(
+/// Multi-second stereo envelope around the play cursor (classic WAV-style columns).
+fn extract_live_window(
     samples: &[f32],
     cursor: usize,
-    points: usize,
-) -> (Vec<f32>, Vec<f32>) {
+    sample_rate: u32,
+    window_secs: f64,
+    bins: usize,
+) -> (Vec<WaveBin>, f64, f64) {
     let frames = samples.len() / 2;
-    if frames == 0 || points == 0 {
-        return (Vec::new(), Vec::new());
+    let sr = sample_rate.max(1) as f64;
+    let win_frames = ((window_secs * sr).round() as usize).max(bins).min(frames.max(1));
+    let win_secs = win_frames as f64 / sr;
+    if frames == 0 || bins == 0 {
+        return (Vec::new(), 0.0, win_secs);
     }
     let cur_frame = (cursor / 2).min(frames.saturating_sub(1));
-    let window = (frames.min(2400)).max(points);
-    let half = window / 2;
+    let half = win_frames / 2;
     let start = cur_frame.saturating_sub(half);
-    let end = (start + window).min(frames);
-    let start = end.saturating_sub(window);
+    let end = (start + win_frames).min(frames);
+    let start = end.saturating_sub(win_frames);
+    let win_start = start as f64 / sr;
     let span = (end - start).max(1);
-    let mut out_l = Vec::with_capacity(points);
-    let mut out_r = Vec::with_capacity(points);
-    for i in 0..points {
-        let f0 = start + i * span / points;
-        let f1 = (start + (i + 1) * span / points).max(f0 + 1).min(frames);
-        let mut acc_l = 0.0f32;
-        let mut acc_r = 0.0f32;
-        let mut n = 0u32;
+    let mut out = vec![WaveBin::default(); bins];
+    for (i, bin) in out.iter_mut().enumerate() {
+        let f0 = start + i * span / bins;
+        let f1 = (start + (i + 1) * span / bins).max(f0 + 1).min(frames);
+        let mut l_mn = 0.0f32;
+        let mut l_mx = 0.0f32;
+        let mut r_mn = 0.0f32;
+        let mut r_mx = 0.0f32;
         for f in f0..f1 {
-            acc_l += samples[f * 2];
-            acc_r += samples[f * 2 + 1];
-            n += 1;
+            let l = samples[f * 2];
+            let r = samples[f * 2 + 1];
+            l_mn = l_mn.min(l);
+            l_mx = l_mx.max(l);
+            r_mn = r_mn.min(r);
+            r_mx = r_mx.max(r);
         }
-        let (l, r) = if n > 0 {
-            (
-                (acc_l / n as f32 * 1.5).clamp(-1.0, 1.0),
-                (acc_r / n as f32 * 1.5).clamp(-1.0, 1.0),
-            )
-        } else {
-            (0.0, 0.0)
-        };
-        out_l.push(l);
-        out_r.push(r);
+        bin.l_min = (l_mn * 1.25).clamp(-1.0, 1.0);
+        bin.l_max = (l_mx * 1.25).clamp(-1.0, 1.0);
+        bin.r_min = (r_mn * 1.25).clamp(-1.0, 1.0);
+        bin.r_max = (r_mx * 1.25).clamp(-1.0, 1.0);
     }
-    (out_l, out_r)
+    (out, win_start, win_secs)
 }
 
 /// Downsample interleaved stereo f32 into `bins` L/R min/max columns.

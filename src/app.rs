@@ -191,7 +191,7 @@ impl HiFiApp {
             self.selected = Some(idx);
             self.engine
                 .send(EngineCommand::LoadAndPlay(t.path.clone()));
-            self.status_line = self.tr().tf("playing", &t.title);
+            // Track title already shown in the bottom bar / cover area.
             self.begin_lyrics_for(&t);
         }
     }
@@ -804,7 +804,7 @@ impl eframe::App for HiFiApp {
             .as_ref()
             .and_then(|p| self.cover_texture(ctx, p));
 
-        // —— Top chrome (DarkOne style) ——
+        // —— Top chrome ——
         egui::TopBottomPanel::top("top")
             .exact_height(36.0)
             .frame(
@@ -821,7 +821,11 @@ impl eframe::App for HiFiApp {
                             .strong(),
                     );
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(tr.t("app_subtitle")).color(theme::TEXT_DIM()).small());
+                    ui.label(
+                        egui::RichText::new(tr.t("app_subtitle"))
+                            .color(theme::TEXT_DIM())
+                            .small(),
+                    );
                     ui.separator();
                     if ui
                         .selectable_label(self.lang == Lang::Zh, "中文")
@@ -834,6 +838,14 @@ impl eframe::App for HiFiApp {
                         .clicked()
                     {
                         self.set_lang(Lang::En);
+                    }
+                    if !self.status_line.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(&self.status_line)
+                                .color(theme::TEXT())
+                                .small(),
+                        );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(tr.t("import_folder")).clicked() {
@@ -851,14 +863,14 @@ impl eframe::App for HiFiApp {
                 });
             });
 
-        // —— Bottom transport ——
+        // —— Bottom: now-playing | centered transport | volume ——
         egui::TopBottomPanel::bottom("bottom")
-            .exact_height(78.0)
+            .exact_height(84.0)
             .frame(
                 egui::Frame::none()
                     .fill(theme::BG_PANEL())
                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER()))
-                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+                    .inner_margin(egui::Margin::symmetric(14.0, 8.0)),
             )
             .show(ctx, |ui| {
                 let title = self
@@ -872,30 +884,66 @@ impl eframe::App for HiFiApp {
                     .map(|t| t.display_artist(&tr.t("unknown_artist")))
                     .unwrap_or_default();
 
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(&title)
-                                .size(16.0)
-                                .color(theme::TEXT_BRIGHT())
-                                .strong(),
-                        );
-                        if !artist.is_empty() {
-                            ui.label(egui::RichText::new(artist).color(theme::TEXT_DIM()).small());
-                        }
-                    });
-                    ui.add_space(16.0);
-                    ui.vertical(|ui| {
+                let full = ui.max_rect();
+                let col_w = full.width() / 3.0;
+                let left_rect = egui::Rect::from_min_size(
+                    full.left_top(),
+                    egui::vec2(col_w, full.height()),
+                );
+                let mid_rect = egui::Rect::from_min_size(
+                    egui::pos2(full.left() + col_w, full.top()),
+                    egui::vec2(col_w, full.height()),
+                );
+                let right_rect = egui::Rect::from_min_size(
+                    egui::pos2(full.left() + col_w * 2.0, full.top()),
+                    egui::vec2(col_w, full.height()),
+                );
+
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(left_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&title)
+                                        .size(15.0)
+                                        .color(theme::TEXT_BRIGHT())
+                                        .strong(),
+                                )
+                                .truncate(),
+                            );
+                            if !artist.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&artist)
+                                            .color(theme::TEXT_DIM())
+                                            .small(),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        });
+                    },
+                );
+
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(mid_rect)
+                        .layout(egui::Layout::top_down(egui::Align::Center)),
+                    |ui| {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             if ui
-                                .add_sized([28.0, 28.0], egui::Button::new("⏮"))
+                                .add_sized([30.0, 30.0], egui::Button::new("⏮"))
                                 .clicked()
                             {
                                 self.play_next(-1);
                             }
                             let play_label = if snap.playing { "⏸" } else { "▶" };
                             if ui
-                                .add_sized([36.0, 28.0], egui::Button::new(play_label))
+                                .add_sized([40.0, 30.0], egui::Button::new(play_label))
                                 .clicked()
                             {
                                 if snap.playing {
@@ -909,12 +957,12 @@ impl eframe::App for HiFiApp {
                                 }
                             }
                             if ui
-                                .add_sized([28.0, 28.0], egui::Button::new("⏭"))
+                                .add_sized([30.0, 30.0], egui::Button::new("⏭"))
                                 .clicked()
                             {
                                 self.play_next(1);
                             }
-                            ui.add_space(6.0);
+                            ui.add_space(8.0);
                             if ui
                                 .selectable_label(self.shuffle, tr.t("shuffle"))
                                 .clicked()
@@ -960,39 +1008,52 @@ impl eframe::App for HiFiApp {
                             ui.label(
                                 egui::RichText::new(format_time(snap.position_secs))
                                     .color(theme::TEXT_DIM())
-                                    .monospace(),
+                                    .monospace()
+                                    .small(),
                             );
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut pos, 0.0..=dur)
-                                        .show_value(false)
-                                        .trailing_fill(true),
-                                )
-                                .changed()
-                            {
-                                self.engine.send(EngineCommand::Seek(pos as f64));
-                            }
+                            ui.scope(|ui| {
+                                ui.set_width((col_w - 100.0).clamp(120.0, 280.0));
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut pos, 0.0..=dur)
+                                            .show_value(false)
+                                            .trailing_fill(true),
+                                    )
+                                    .changed()
+                                {
+                                    self.engine.send(EngineCommand::Seek(pos as f64));
+                                }
+                            });
                             ui.label(
                                 egui::RichText::new(format_time(snap.duration_secs))
                                     .color(theme::TEXT_DIM())
-                                    .monospace(),
+                                    .monospace()
+                                    .small(),
                             );
                         });
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    },
+                );
+
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new()
+                        .max_rect(right_rect)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| {
                         let mut vol = self.dsp.volume;
                         ui.scope(|ui| {
-                            ui.set_width(90.0);
-                            ui.add(
-                                egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false),
-                            );
+                            ui.set_width(100.0);
+                            ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false));
                         });
                         if (vol - self.dsp.volume).abs() > f32::EPSILON {
                             self.dsp.volume = vol;
                             self.apply_dsp();
                         }
-                        ui.label(egui::RichText::new(tr.t("volume")).color(theme::TEXT_DIM()).small());
-                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(tr.t("volume"))
+                                .color(theme::TEXT_DIM())
+                                .small(),
+                        );
+                        ui.add_space(10.0);
                         ui.label(
                             egui::RichText::new(format!(
                                 "{} · {:.0} Hz",
@@ -1001,15 +1062,15 @@ impl eframe::App for HiFiApp {
                             .color(theme::TEXT_DIM())
                             .small(),
                         );
-                    });
-                });
+                    },
+                );
             });
 
-        // —— Fixed equal thirds: library | cover | playlist ——
-        // exact_width keeps long folder names from stretching the panel; scroll instead.
-        let third = ctx.screen_rect().width() / 3.0;
+        // —— Side panels: slightly narrower so the center stage reads larger ——
+        let screen_w = ctx.screen_rect().width();
+        let side_w = (screen_w * 0.28).clamp(260.0, 420.0);
         egui::SidePanel::left("lib")
-            .exact_width(third)
+            .exact_width(side_w)
             .resizable(false)
             .frame(
                 egui::Frame::none()
@@ -1054,14 +1115,11 @@ impl eframe::App for HiFiApp {
                         ui.set_min_width(ui.available_width());
                         Self::show_folder_tree(ui, &tree, &mut self.folder_filter, 0);
                     });
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(egui::RichText::new(&self.status_line).color(theme::TEXT()).small());
-                });
             });
 
         // —— Right playlist / DSP ——
         egui::SidePanel::right("right")
-            .exact_width(third)
+            .exact_width(side_w)
             .resizable(false)
             .frame(
                 egui::Frame::none()
@@ -1107,50 +1165,58 @@ impl eframe::App for HiFiApp {
                                 .color(theme::TEXT())
                                 .small(),
                         );
-                        let num_w = 28.0_f32;
-                        let star_w = 72.0_f32;
-                        let artist_w = 96.0_f32;
-                        let sep = 1.0_f32;
-                        let row_pad = 4.0_f32;
-                        let avail_w = ui.available_width();
-                        let title_w =
-                            (avail_w - num_w - artist_w - star_w - sep * 3.0 - row_pad).max(48.0);
-                        let draw_col_header =
-                            |ui: &mut egui::Ui, w: f32, label: &str| {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(w, 16.0),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(label)
-                                                .color(theme::TEXT())
-                                                .small(),
-                                        );
-                                    },
-                                );
-                            };
-                        let draw_vsep = |ui: &mut egui::Ui, h: f32| {
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(sep, h), egui::Sense::hover());
-                            ui.painter().vline(
-                                rect.center().x,
-                                rect.y_range(),
-                                egui::Stroke::new(1.0_f32, theme::BORDER()),
-                            );
-                        };
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            draw_col_header(ui, num_w, "#");
-                            draw_vsep(ui, 14.0);
-                            draw_col_header(ui, title_w, &tr.t("title"));
-                            draw_vsep(ui, 14.0);
-                            draw_col_header(ui, artist_w, &tr.t("artist"));
-                            draw_vsep(ui, 14.0);
-                            draw_col_header(ui, star_w, &tr.t("rating"));
-                        });
-                        ui.separator();
+                        // Fixed column widths so cells never stack/overlap.
+                        let num_w = 32.0_f32;
+                        let star_w = 78.0_f32;
+                        let artist_w = (ui.available_width() * 0.28).clamp(72.0, 120.0);
+                        let gap = 6.0_f32;
+                        let header_h = 18.0_f32;
+                        let row_h = 26.0_f32;
                         let unknown_artist = tr.t("unknown_artist");
-                        let row_h = 24.0_f32;
+                        let title_hdr = tr.t("title");
+                        let artist_hdr = tr.t("artist");
+                        let rating_hdr = tr.t("rating");
+
+                        let paint_header = |ui: &mut egui::Ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), header_h),
+                                egui::Sense::hover(),
+                            );
+                            let title_w =
+                                (rect.width() - num_w - artist_w - star_w - gap * 3.0).max(40.0);
+                            let cells = [
+                                (num_w, "#"),
+                                (title_w, title_hdr.as_str()),
+                                (artist_w, artist_hdr.as_str()),
+                                (star_w, rating_hdr.as_str()),
+                            ];
+                            let mut x = rect.left();
+                            for (i, (w, label)) in cells.iter().enumerate() {
+                                let cell = egui::Rect::from_min_size(
+                                    egui::pos2(x, rect.top()),
+                                    egui::vec2(*w, rect.height()),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(cell.left() + 2.0, cell.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    *label,
+                                    egui::FontId::proportional(12.0),
+                                    theme::TEXT(),
+                                );
+                                x += *w;
+                                if i + 1 < cells.len() {
+                                    ui.painter().vline(
+                                        x + gap * 0.5,
+                                        rect.y_range(),
+                                        egui::Stroke::new(1.0_f32, theme::BORDER()),
+                                    );
+                                    x += gap;
+                                }
+                            }
+                        };
+                        paint_header(ui);
+                        ui.separator();
+
                         let mut play_clicked: Option<usize> = None;
                         let mut rating_set: Option<(usize, u8)> = None;
                         egui::ScrollArea::vertical()
@@ -1163,119 +1229,117 @@ impl eframe::App for HiFiApp {
                                     let artist = track.display_artist(&unknown_artist);
                                     let rating = track.rating.min(5);
                                     let selected = self.selected == Some(idx);
-                                    let bg = if selected {
-                                        theme::palette().bg_selected
-                                    } else {
-                                        egui::Color32::TRANSPARENT
-                                    };
                                     let (row_rect, _) = ui.allocate_exact_size(
                                         egui::vec2(ui.available_width(), row_h),
                                         egui::Sense::hover(),
                                     );
-                                    if bg.a() > 0 {
-                                        ui.painter().rect_filled(row_rect, 0.0, bg);
+                                    if selected {
+                                        ui.painter().rect_filled(
+                                            row_rect,
+                                            0.0,
+                                            theme::palette().bg_selected,
+                                        );
                                     }
+                                    let title_w = (row_rect.width()
+                                        - num_w
+                                        - artist_w
+                                        - star_w
+                                        - gap * 3.0)
+                                        .max(40.0);
+                                    let mut x = row_rect.left();
+                                    let cell = |x0: f32, w: f32| {
+                                        egui::Rect::from_min_size(
+                                            egui::pos2(x0, row_rect.top()),
+                                            egui::vec2(w, row_h),
+                                        )
+                                    };
+
+                                    // #
+                                    ui.put(
+                                        cell(x, num_w),
+                                        egui::Label::new(
+                                            egui::RichText::new(format!("{:>3}", row + 1))
+                                                .color(theme::TEXT_DIM())
+                                                .monospace()
+                                                .small(),
+                                        ),
+                                    );
+                                    x += num_w + gap;
+                                    ui.painter().vline(
+                                        x - gap * 0.5,
+                                        row_rect.y_range(),
+                                        egui::Stroke::new(1.0_f32, theme::BORDER()),
+                                    );
+
+                                    // Title
+                                    let title_rect = cell(x, title_w);
+                                    let title_resp = ui.put(
+                                        title_rect,
+                                        egui::Label::new(
+                                            egui::RichText::new(&title)
+                                                .color(theme::TEXT_BRIGHT()),
+                                        )
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if title_resp.clicked() {
+                                        play_clicked = Some(idx);
+                                    }
+                                    x += title_w + gap;
+                                    ui.painter().vline(
+                                        x - gap * 0.5,
+                                        row_rect.y_range(),
+                                        egui::Stroke::new(1.0_f32, theme::BORDER()),
+                                    );
+
+                                    // Artist
+                                    ui.put(
+                                        cell(x, artist_w),
+                                        egui::Label::new(
+                                            egui::RichText::new(&artist)
+                                                .color(theme::TEXT())
+                                                .small(),
+                                        )
+                                        .truncate(),
+                                    );
+                                    x += artist_w + gap;
+                                    ui.painter().vline(
+                                        x - gap * 0.5,
+                                        row_rect.y_range(),
+                                        egui::Stroke::new(1.0_f32, theme::BORDER()),
+                                    );
+
+                                    // Stars
                                     ui.allocate_new_ui(
-                                        egui::UiBuilder::new().max_rect(row_rect),
+                                        egui::UiBuilder::new()
+                                            .max_rect(cell(x, star_w))
+                                            .layout(egui::Layout::left_to_right(
+                                                egui::Align::Center,
+                                            )),
                                         |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.set_min_height(row_h);
-                                                ui.spacing_mut().item_spacing.x = 0.0;
-                                                // #
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(num_w, row_h),
-                                                    egui::Layout::left_to_right(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.label(
-                                                            egui::RichText::new(format!(
-                                                                "{:>3}",
-                                                                row + 1
-                                                            ))
-                                                            .color(theme::TEXT_DIM())
-                                                            .monospace()
-                                                            .small(),
-                                                        );
-                                                    },
+                                            ui.set_width(star_w);
+                                            ui.spacing_mut().item_spacing.x = 1.0;
+                                            for s in 1u8..=5 {
+                                                let filled = rating >= s;
+                                                let glyph = if filled { "★" } else { "☆" };
+                                                let color = if filled {
+                                                    theme::ACCENT()
+                                                } else {
+                                                    theme::TEXT_DIM()
+                                                };
+                                                let r = ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(glyph)
+                                                            .color(color)
+                                                            .size(13.0),
+                                                    )
+                                                    .sense(egui::Sense::click()),
                                                 );
-                                                draw_vsep(ui, row_h - 4.0);
-                                                // Title (click to play)
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(title_w, row_h),
-                                                    egui::Layout::left_to_right(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        let r = ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&title)
-                                                                    .color(theme::TEXT_BRIGHT()),
-                                                            )
-                                                            .truncate()
-                                                            .sense(egui::Sense::click()),
-                                                        );
-                                                        if r.clicked() {
-                                                            play_clicked = Some(idx);
-                                                        }
-                                                    },
-                                                );
-                                                draw_vsep(ui, row_h - 4.0);
-                                                // Artist
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(artist_w, row_h),
-                                                    egui::Layout::left_to_right(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&artist)
-                                                                    .color(theme::TEXT())
-                                                                    .small(),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    },
-                                                );
-                                                draw_vsep(ui, row_h - 4.0);
-                                                // Stars
-                                                ui.allocate_ui_with_layout(
-                                                    egui::vec2(star_w, row_h),
-                                                    egui::Layout::left_to_right(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.spacing_mut().item_spacing.x = 1.0;
-                                                        for s in 1u8..=5 {
-                                                            let filled = rating >= s;
-                                                            let glyph =
-                                                                if filled { "★" } else { "☆" };
-                                                            let color = if filled {
-                                                                theme::ACCENT()
-                                                            } else {
-                                                                theme::TEXT_DIM()
-                                                            };
-                                                            let r = ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(glyph)
-                                                                        .color(color)
-                                                                        .size(13.0),
-                                                                )
-                                                                .sense(egui::Sense::click()),
-                                                            );
-                                                            if r.clicked() {
-                                                                let next = if rating == s {
-                                                                    0
-                                                                } else {
-                                                                    s
-                                                                };
-                                                                rating_set = Some((idx, next));
-                                                            }
-                                                        }
-                                                    },
-                                                );
-                                            });
+                                                if r.clicked() {
+                                                    let next = if rating == s { 0 } else { s };
+                                                    rating_set = Some((idx, next));
+                                                }
+                                            }
                                         },
                                     );
                                 }
@@ -1301,24 +1365,22 @@ impl eframe::App for HiFiApp {
 
         self.poll_lyrics(snap.duration_secs);
 
-        // —— Center: cover + stereo wave/VU + lyrics ——
+        // —— Center stage: cover + stereo wave/VU + lyrics ——
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(theme::BG())
-                    .inner_margin(egui::Margin::same(12.0)),
+                    .inner_margin(egui::Margin::same(14.0)),
             )
             .show(ctx, |ui| {
                 let avail = ui.available_size();
-                let meter_h = 100.0_f32;
-                let lyrics_h = 120.0_f32;
-                let title_h = 44.0_f32;
-                let side = (avail.x
-                    .min(avail.y - meter_h - lyrics_h - title_h)
-                    - 8.0)
-                    .clamp(140.0, 520.0);
+                let meter_h = 110.0_f32;
+                let lyrics_h = (avail.y * 0.18).clamp(90.0, 160.0);
+                let side = (avail.x.min(avail.y - meter_h - lyrics_h - 24.0) - 8.0)
+                    .clamp(160.0, 480.0);
                 ui.vertical_centered(|ui| {
-                    let top_pad = ((avail.y - side - meter_h - lyrics_h - title_h).max(0.0)) * 0.2;
+                    let top_pad =
+                        ((avail.y - side - meter_h - lyrics_h).max(0.0)) * 0.18;
                     ui.add_space(top_pad);
                     let cover_size = egui::vec2(side, side);
                     if let Some(tex) = cover_tex {
@@ -1345,18 +1407,31 @@ impl eframe::App for HiFiApp {
                         );
                     }
 
-                    ui.add_space(8.0);
-                    let bar_w = side.max(240.0);
+                    ui.add_space(10.0);
+                    let bar_w = (side.max(260.0)).min(avail.x - 8.0);
                     ui.allocate_ui_with_layout(
                         egui::vec2(bar_w, meter_h),
                         egui::Layout::top_down(egui::Align::Center),
                         |ui| {
                             let dur = snap.duration_secs.max(0.001);
                             let progress = (snap.position_secs / dur).clamp(0.0, 1.0) as f32;
+                            let live = snap.playing && !snap.live_wave.is_empty();
 
                             ui.horizontal(|ui| {
+                                let left_t = if live {
+                                    format_time(snap.live_window_start)
+                                } else {
+                                    format_time(snap.position_secs)
+                                };
+                                let right_t = if live {
+                                    format_time(
+                                        snap.live_window_start + snap.live_window_secs,
+                                    )
+                                } else {
+                                    format_time(snap.duration_secs)
+                                };
                                 ui.label(
-                                    egui::RichText::new(format_time(snap.position_secs))
+                                    egui::RichText::new(left_t)
                                         .color(theme::TEXT_BRIGHT())
                                         .monospace()
                                         .small(),
@@ -1365,7 +1440,7 @@ impl eframe::App for HiFiApp {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         ui.label(
-                                            egui::RichText::new(format_time(snap.duration_secs))
+                                            egui::RichText::new(right_t)
                                                 .color(theme::TEXT_BRIGHT())
                                                 .monospace()
                                                 .small(),
@@ -1376,29 +1451,39 @@ impl eframe::App for HiFiApp {
 
                             // Dual-channel waveform: L on top, R below.
                             let (wave_rect, wave_resp) = ui.allocate_exact_size(
-                                egui::vec2(bar_w - 8.0, 56.0),
+                                egui::vec2(bar_w - 8.0, 64.0),
                                 egui::Sense::click_and_drag(),
                             );
-                            draw_waveform_stereo(
-                                ui,
-                                wave_rect,
-                                &snap.waveform,
-                                &snap.live_wave_l,
-                                &snap.live_wave_r,
-                                snap.playing,
-                                progress,
-                            );
+                            let wave_progress = if live {
+                                ((snap.position_secs - snap.live_window_start)
+                                    / snap.live_window_secs.max(0.001))
+                                    .clamp(0.0, 1.0) as f32
+                            } else {
+                                progress
+                            };
+                            let wave_bins = if live {
+                                &snap.live_wave
+                            } else {
+                                &snap.waveform
+                            };
+                            draw_waveform_stereo(ui, wave_rect, wave_bins, wave_progress);
                             if wave_resp.clicked() || wave_resp.dragged() {
                                 if let Some(pos) = wave_resp.interact_pointer_pos() {
-                                    let t = ((pos.x - wave_rect.left()) / wave_rect.width())
-                                        .clamp(0.0, 1.0);
-                                    self.engine
-                                        .send(EngineCommand::Seek(t as f64 * dur));
+                                    let frac = ((pos.x - wave_rect.left() - 14.0)
+                                        / (wave_rect.width() - 16.0).max(1.0))
+                                    .clamp(0.0, 1.0)
+                                        as f64;
+                                    let seek = if live {
+                                        snap.live_window_start
+                                            + frac * snap.live_window_secs
+                                    } else {
+                                        frac * dur
+                                    };
+                                    self.engine.send(EngineCommand::Seek(seek.max(0.0)));
                                 }
                             }
 
                             ui.add_space(4.0);
-                            // Dual energy bars: L top, R bottom.
                             let (vu_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(bar_w - 8.0, 20.0),
                                 egui::Sense::hover(),
@@ -1407,26 +1492,9 @@ impl eframe::App for HiFiApp {
                         },
                     );
 
-                    // Lyrics under the meters.
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     let lyrics_w = bar_w.max(side);
                     self.draw_lyrics_panel(ui, lyrics_w, lyrics_h, snap.position_secs);
-
-                    if let Some(i) = self.selected {
-                        if let Some(t) = self.library.tracks.get(i) {
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new(&t.title)
-                                    .size(theme::palette().title_pt)
-                                    .color(theme::TEXT_BRIGHT())
-                                    .strong(),
-                            );
-                            ui.label(
-                                egui::RichText::new(t.display_artist(&tr.t("unknown_artist")))
-                                    .color(theme::TEXT()),
-                            );
-                        }
-                    }
                 });
             });
 
@@ -1452,63 +1520,45 @@ fn format_time(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-fn draw_channel_wave(
+fn draw_channel_envelope(
     painter: &egui::Painter,
     rect: egui::Rect,
-    overview: &[crate::engine::player::WaveBin],
-    live: &[f32],
-    playing: bool,
+    bins: &[crate::engine::player::WaveBin],
     progress: f32,
     left_ch: bool,
 ) {
     let pal = theme::palette();
     let mid_y = rect.center().y;
     let half_h = rect.height() * 0.5 - 1.0;
-
-    if playing && live.len() >= 2 {
-        let n = live.len();
-        let mut pts: Vec<egui::Pos2> = Vec::with_capacity(n);
-        let stem = egui::Stroke::new(1.0_f32, pal.wave_played.gamma_multiply(0.4));
-        for (i, &s) in live.iter().enumerate() {
-            let x = rect.left() + rect.width() * (i as f32) / (n - 1) as f32;
-            let y = mid_y - s.clamp(-1.0, 1.0) * half_h;
-            let p = egui::pos2(x, y);
-            pts.push(p);
-            painter.line_segment([egui::pos2(x, mid_y), p], stem);
-        }
-        painter.add(egui::Shape::line(
-            pts,
-            egui::Stroke::new(1.6_f32, pal.wave_played),
-        ));
-    } else if !overview.is_empty() {
-        let n = overview.len();
-        let col_w = (rect.width() / n as f32).max(1.0);
-        for (i, bin) in overview.iter().enumerate() {
-            let (mn, mx) = if left_ch {
-                (bin.l_min, bin.l_max)
-            } else {
-                (bin.r_min, bin.r_max)
-            };
-            let x = rect.left() + i as f32 * col_w;
-            let y0 = mid_y - mx.clamp(-1.0, 1.0) * half_h;
-            let y1 = mid_y - mn.clamp(-1.0, 1.0) * half_h;
-            let played = (i as f32 + 0.5) / n as f32 <= progress;
-            let col = if played {
-                pal.wave_played.gamma_multiply(0.85)
-            } else {
-                pal.wave.gamma_multiply(0.7)
-            };
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(x, y0.min(y1)),
-                    egui::pos2(x + col_w * 0.9, y0.max(y1)),
-                ),
-                0.0,
-                col,
-            );
-        }
+    if bins.is_empty() {
+        return;
     }
-
+    let n = bins.len();
+    let col_w = (rect.width() / n as f32).max(1.0);
+    for (i, bin) in bins.iter().enumerate() {
+        let (mn, mx) = if left_ch {
+            (bin.l_min, bin.l_max)
+        } else {
+            (bin.r_min, bin.r_max)
+        };
+        let x = rect.left() + i as f32 * col_w;
+        let y0 = mid_y - mx.clamp(-1.0, 1.0) * half_h;
+        let y1 = mid_y - mn.clamp(-1.0, 1.0) * half_h;
+        let played = (i as f32 + 0.5) / n as f32 <= progress;
+        let col = if played {
+            pal.wave_played.gamma_multiply(0.85)
+        } else {
+            pal.wave.gamma_multiply(0.7)
+        };
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(x, y0.min(y1)),
+                egui::pos2(x + col_w * 0.9, y0.max(y1)),
+            ),
+            0.0,
+            col,
+        );
+    }
     painter.hline(
         rect.x_range(),
         mid_y,
@@ -1516,14 +1566,11 @@ fn draw_channel_wave(
     );
 }
 
-/// Dual-channel waveform: top = L, bottom = R, with shared playhead.
+/// Dual-channel waveform envelope: top = L, bottom = R, with shared playhead.
 fn draw_waveform_stereo(
     ui: &mut egui::Ui,
     rect: egui::Rect,
-    overview: &[crate::engine::player::WaveBin],
-    live_l: &[f32],
-    live_r: &[f32],
-    playing: bool,
+    bins: &[crate::engine::player::WaveBin],
     progress: f32,
 ) {
     let painter = ui.painter();
@@ -1556,10 +1603,7 @@ fn draw_waveform_stereo(
         theme::TEXT_BRIGHT(),
     );
 
-    if (playing && live_l.len() >= 2) || !overview.is_empty() {
-        draw_channel_wave(painter, l_rect, overview, live_l, playing, progress, true);
-        draw_channel_wave(painter, r_rect, overview, live_r, playing, progress, false);
-    } else {
+    if bins.is_empty() {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
@@ -1567,9 +1611,11 @@ fn draw_waveform_stereo(
             egui::FontId::proportional(12.0),
             theme::palette().text_dim,
         );
+    } else {
+        draw_channel_envelope(painter, l_rect, bins, progress, true);
+        draw_channel_envelope(painter, r_rect, bins, progress, false);
     }
 
-    // Divider between L / R
     painter.hline(
         rect.x_range(),
         rect.top() + half + gap * 0.5,

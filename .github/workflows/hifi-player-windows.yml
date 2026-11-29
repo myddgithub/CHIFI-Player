@@ -5,9 +5,10 @@ on:
     branches:
       - main
       - cursor/hifi-player-windows-b-cfd3
-    paths:
-      - "音频播放器/hifi-player-windows/**"
-      - ".github/workflows/hifi-player-windows.yml"
+    # No `paths` here: tag pushes on an existing SHA can have an empty path diff
+    # and would skip the job if filtered — releases need the tag trigger to always run.
+    tags:
+      - "hifi-player-v*"
   pull_request:
     paths:
       - "音频播放器/hifi-player-windows/**"

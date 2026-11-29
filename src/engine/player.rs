@@ -70,6 +70,8 @@ pub struct PlayerSnapshot {
     pub live_wave: Vec<WaveBin>,
     /// Live-window spectrogram (same time span as `live_wave`).
     pub live_spectrogram: SpecGram,
+    /// Live 2D spectrum analyzer bars (log-frequency magnitudes, ~playhead).
+    pub live_spectrum: Vec<f32>,
     /// Start of the live window in seconds (for seek mapping).
     pub live_window_start: f64,
     /// Length of the live window in seconds.
@@ -112,6 +114,9 @@ impl PlaybackEngine {
 
 fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let buffer = Arc::new(Mutex::new(SharedBuffer::new(48000.0)));
+    // Brief yield so the UI thread can paint the first frame before we open WASAPI
+    // (some DAC/ASIO stacks stall for a long time during device open).
+    thread::sleep(Duration::from_millis(50));
     let output = match OutputDevice::start_shared(buffer.clone()) {
         Ok(o) => o,
         Err(e) => {
@@ -149,6 +154,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let dop_buf = Arc::new(Mutex::new(DopShared::default()));
     let dop_running = Arc::new(AtomicBool::new(false));
     let mut live_spec_cache = SpecGram::empty();
+    let mut live_spectrum_cache: Vec<f32> = Vec::new();
     let mut live_spec_tick: u32 = 0;
 
     loop {
@@ -342,6 +348,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.dsd_direct = true;
                 s.live_wave.clear();
                 s.live_spectrogram = SpecGram::empty();
+                s.live_spectrum.clear();
                 if d.finished {
                     s.status = "finished".into();
                 }
@@ -361,8 +368,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 } else {
                     (Vec::new(), 0.0, LIVE_WINDOW_SECS)
                 };
-                // Live spectrogram shares the same time window as the wave overview.
-                // Recompute ~every 80 ms to keep UI smooth.
+                // Live spectrogram + spectrum analyzer near the playhead.
                 live_spec_tick = live_spec_tick.wrapping_add(1);
                 if b.playing && !b.samples.is_empty() {
                     if live_spec_tick % 5 == 0 {
@@ -374,10 +380,16 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         );
                         live_spec_cache = spectrogram::build_from_mono(&mono, 320, 96);
                     }
+                    // Spectrum bars every tick (~16 ms) from a short window at the cursor.
+                    let (mono_now, _, _) =
+                        extract_live_mono(&b.samples, b.cursor, target_sr, 0.046);
+                    live_spectrum_cache = spectrogram::spectrum_bars_from_mono(&mono_now, 96);
                 } else {
                     live_spec_cache = SpecGram::empty();
+                    live_spectrum_cache.clear();
                 }
                 let live_spec = live_spec_cache.clone();
+                let live_spectrum = live_spectrum_cache.clone();
                 let mut s = snap.lock();
                 s.playing = b.playing;
                 s.finished = b.finished;
@@ -392,6 +404,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.dsd_direct = false;
                 s.live_wave = live;
                 s.live_spectrogram = live_spec;
+                s.live_spectrum = live_spectrum;
                 s.live_window_start = win_start;
                 s.live_window_secs = win_secs;
                 if b.finished {

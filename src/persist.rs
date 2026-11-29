@@ -112,23 +112,10 @@ pub fn load() -> Option<AppState> {
     let path = state_path();
     let bytes = fs::read(&path).ok()?;
     match serde_json::from_slice::<AppState>(&bytes) {
-        Ok(mut state) => {
-            // Drop entries whose files vanished (virtual SACD paths still contain |SACD|).
-            let before = state.library.tracks.len();
-            state.library.tracks.retain(|t| {
-                let s = t.path.to_string_lossy();
-                if s.contains("|SACD|") {
-                    if let Some((iso, _, _)) = crate::engine::dsd::parse_sacd_path(&t.path) {
-                        return iso.is_file();
-                    }
-                    return false;
-                }
-                t.path.is_file()
-            });
-            if state.library.tracks.len() != before {
-                state.library.roots.retain(|r| r.exists());
-                // tree_cache is skipped by serde; leave None
-            }
+        Ok(state) => {
+            // Do NOT call Path::is_file / exists here — on slow / offline / network
+            // volumes a large library can stall startup for a minute+. Missing files
+            // are pruned later via `prune_missing_tracks` on a background thread.
             Some(state)
         }
         Err(e) => {
@@ -136,6 +123,23 @@ pub fn load() -> Option<AppState> {
             None
         }
     }
+}
+
+/// Drop tracks whose files no longer exist. Safe to run off the UI thread; returns
+/// the filtered library (caller swaps it in).
+pub fn prune_missing_tracks(mut library: crate::library::Library) -> crate::library::Library {
+    library.tracks.retain(|t| {
+        let s = t.path.to_string_lossy();
+        if s.contains("|SACD|") {
+            if let Some((iso, _, _)) = crate::engine::dsd::parse_sacd_path(&t.path) {
+                return iso.is_file();
+            }
+            return false;
+        }
+        t.path.is_file()
+    });
+    library.roots.retain(|r| r.exists());
+    library
 }
 
 pub fn save(state: &AppState) -> Result<()> {

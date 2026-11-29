@@ -159,6 +159,53 @@ fn fft_inplace(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
+/// Instantaneous FFT magnitude bars for a live spectrum analyzer (log-frequency).
+/// Returns `bars` values in `[0, 1]`.
+pub fn spectrum_bars_from_mono(mono: &[f32], bars: usize) -> Vec<f32> {
+    if mono.len() < 32 || bars == 0 {
+        return vec![0.0; bars];
+    }
+    let fft_n = next_pow2(mono.len().min(4096).max(512));
+    let mut re = vec![0.0f32; fft_n];
+    let mut im = vec![0.0f32; fft_n];
+    let n = mono.len().min(fft_n);
+    for i in 0..n {
+        let w = 0.5
+            - 0.5 * (std::f32::consts::TAU * i as f32 / (n.saturating_sub(1).max(1) as f32)).cos();
+        re[i] = mono[mono.len() - n + i] * w;
+    }
+    fft_inplace(&mut re, &mut im);
+    let usable = fft_n / 2;
+    let mut out = vec![0.0f32; bars];
+    let mut peak = 1e-9f32;
+    for b in 0..bars {
+        let t0 = b as f32 / bars as f32;
+        let t1 = (b + 1) as f32 / bars as f32;
+        // Skip DC; log-ish spacing across the Nyquist range.
+        let f0 = (t0.powf(1.8) * (usable - 1) as f32).max(1.0) as usize;
+        let f1 = ((t1.powf(1.8) * (usable - 1) as f32) as usize).max(f0 + 1);
+        let mut acc = 0.0f32;
+        let mut nacc = 0usize;
+        for i in f0..f1.min(usable) {
+            acc += (re[i] * re[i] + im[i] * im[i]).sqrt();
+            nacc += 1;
+        }
+        let v = if nacc > 0 { acc / nacc as f32 } else { 0.0 };
+        let db = (v + 1e-8).log10() * 20.0;
+        let norm = ((db + 70.0) / 70.0).clamp(0.0, 1.0);
+        out[b] = norm;
+        if norm > peak {
+            peak = norm;
+        }
+    }
+    if peak > 1e-6 {
+        for v in &mut out {
+            *v = (*v / peak).clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
 /// Turbo-like colormap RGB in 0..1 (engine stays free of egui).
 pub fn mag_to_rgb(t: f32) -> (f32, f32, f32) {
     let t = t.clamp(0.0, 1.0);

@@ -13,18 +13,35 @@ mod theme;
 use app::HiFiApp;
 use engine::dsp::DspSettings;
 use engine::{EngineCommand, PlaybackEngine};
+use std::fs;
+use std::io::Write;
 use std::time::Instant;
+
+fn startup_log(msg: &str) {
+    let dir = persist::data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("startup.log"))
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+    eprintln!("{msg}");
+}
 
 fn main() -> eframe::Result<()> {
     let t0 = Instant::now();
+    startup_log(&format!("=== start pid={} ===", std::process::id()));
+
     let engine = match PlaybackEngine::start() {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("engine failed: {e:#}");
+            startup_log(&format!("engine failed: {e:#}"));
             std::process::exit(1);
         }
     };
-    eprintln!("engine start {} ms", t0.elapsed().as_millis());
+    startup_log(&format!("engine thread spawned {} ms", t0.elapsed().as_millis()));
 
     engine.send(EngineCommand::SetDsp(DspSettings::default()));
 
@@ -36,15 +53,18 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    // Do NOT load multi‑MB CJK fonts in the creation callback — that blocks the
-    // first window paint for a minute+ on some PCs (font I/O + Defender).
+    // Do NOT load multi‑MB CJK fonts / probe audio in the creation callback —
+    // that blocks the first window paint. Library path checks also run later.
     eframe::run_native(
         "HiFi Player",
         native_options,
         Box::new(move |cc| {
-            eprintln!("window create {} ms", t0.elapsed().as_millis());
+            startup_log(&format!("window create callback {} ms", t0.elapsed().as_millis()));
+            let t1 = Instant::now();
             let app = HiFiApp::new(engine, None);
+            startup_log(&format!("HiFiApp::new {} ms", t1.elapsed().as_millis()));
             theme::apply(&cc.egui_ctx, app.theme_id);
+            startup_log(&format!("ready to paint {} ms", t0.elapsed().as_millis()));
             Ok(Box::new(app))
         }),
     )

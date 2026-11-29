@@ -94,8 +94,8 @@ fn load_cjk_font_bytes() -> Option<(Vec<u8>, String, u32, PathBuf)> {
     if found.is_empty() {
         return None;
     }
-    // Soft cap: skip fonts > 12 MB when a smaller candidate exists.
-    const SOFT_MAX: u64 = 12 * 1024 * 1024;
+    // Soft cap: skip fonts > 10 MB when a smaller candidate exists (YaHei TTC is ~17 MB).
+    const SOFT_MAX: u64 = 10 * 1024 * 1024;
     let has_small = found.iter().any(|(_, _, _, len)| *len <= SOFT_MAX);
     if has_small {
         found.retain(|(_, _, _, len)| *len <= SOFT_MAX);

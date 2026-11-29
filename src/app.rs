@@ -58,6 +58,8 @@ pub struct HiFiApp {
     font_load_rx: Option<FontLoadRx>,
     /// Cached ASIO registry / cpal device names (settings panel; avoid per-frame enum).
     asio_cache: Option<(Vec<String>, Vec<crate::engine::dsd_out::AsioDriverInfo>)>,
+    /// Background library prune (drop missing files without blocking startup).
+    library_prune_rx: Option<mpsc::Receiver<Library>>,
     /// Library sidebar filter: all / favorites / folder.
     lib_filter: LibFilter,
     cover_textures: HashMap<PathBuf, egui::TextureHandle>,
@@ -155,6 +157,19 @@ impl HiFiApp {
         let (cover_resolve_tx, cover_resolve_rx) = mpsc::channel();
         let (cover_decode_tx, cover_decode_rx) = mpsc::channel();
         let (lyrics_tx, lyrics_rx) = mpsc::channel();
+        // Prune missing files off the UI thread (can take a minute on slow/network roots).
+        let library_prune_rx = {
+            let lib = library.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("lib-prune".into())
+                .spawn(move || {
+                    let pruned = persist::prune_missing_tracks(lib);
+                    let _ = tx.send(pruned);
+                })
+                .ok();
+            Some(rx)
+        };
         engine.send(EngineCommand::SetDsdMode(dsd_mode));
         Self {
             engine,
@@ -177,6 +192,7 @@ impl HiFiApp {
             font_status,
             font_load_rx,
             asio_cache: None,
+            library_prune_rx,
             lib_filter: LibFilter::All,
             cover_textures: HashMap::new(),
             cover_miss: HashSet::new(),
@@ -972,9 +988,15 @@ impl eframe::App for HiFiApp {
         if let Some(rx) = self.font_load_rx.take() {
             match rx.try_recv() {
                 Ok(loaded) => {
-                    let name = fonts::apply_cjk_font(ctx, loaded);
-                    let tr = self.tr();
-                    self.font_status = tr.tf("font_ok", name);
+                    // Huge TTC + set_fonts on the UI thread can freeze for a minute.
+                    if loaded.bytes.len() > 12 * 1024 * 1024 {
+                        let tr = self.tr();
+                        self.font_status = tr.t("font_too_large");
+                    } else {
+                        let name = fonts::apply_cjk_font(ctx, loaded);
+                        let tr = self.tr();
+                        self.font_status = tr.tf("font_ok", name);
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.font_load_rx = Some(rx);
@@ -991,6 +1013,24 @@ impl eframe::App for HiFiApp {
                 Ok(msg) => self.exclusive_note_raw = msg,
                 Err(mpsc::TryRecvError::Empty) => {
                     self.exclusive_probe_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.library_prune_rx.take() {
+            match rx.try_recv() {
+                Ok(pruned) => {
+                    let n = pruned.tracks.len();
+                    if n != self.library.tracks.len() {
+                        self.library = pruned;
+                        self.status_line = self.tr().tf("library_restored", n);
+                        self.mark_persist();
+                    } else {
+                        self.library = pruned;
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.library_prune_rx = Some(rx);
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {}
             }
@@ -1688,7 +1728,7 @@ impl eframe::App for HiFiApp {
 
         self.poll_lyrics(snap.duration_secs);
 
-        // —— Center: square cover, meters, optional lyrics ——
+        // —— Center: cover + meters / lyrics ——
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -1701,41 +1741,42 @@ impl eframe::App for HiFiApp {
                 let lyrics_on = self.show_lyrics;
                 let gap = 4.0_f32;
 
-                // Lyrics off: top 1/2 = square cover; bottom 1/2 = wave 2/5 + spec 2/5 + VU 1/5.
-                // Lyrics on: compact cover + wave/VU + lyrics panel.
-                let (cover_side, meter_h, wave_h, spec_h, vu_h, lyrics_h, time_in_wave) =
+                // Lyrics off: top 1/2 cover fills area; bottom 1/2 = wave:语图:频谱:能量 = 2:2:2:1.
+                // Lyrics on: compact square cover + wave/VU + lyrics panel.
+                let (cover_side, meter_h, wave_h, gram_h, spectrum_h, vu_h, lyrics_h, time_in_wave) =
                     if lyrics_on {
                         let meter_h = 82.0_f32;
                         let cover_side = full_w
                             .min((avail.y - meter_h - 140.0).max(140.0))
                             .clamp(140.0, 380.0);
                         let lyrics_h = (avail.y - cover_side - meter_h - 12.0).max(120.0);
-                        (cover_side, meter_h, 48.0, 0.0, 16.0, lyrics_h, false)
+                        (cover_side, meter_h, 48.0, 0.0, 0.0, 16.0, lyrics_h, false)
                     } else {
                         let top_h = avail.y * 0.5;
                         let lower_h = (avail.y - top_h - gap).max(1.0);
-                        let cover_side = full_w.min(top_h - 8.0).max(1.0);
-                        // Time is drawn inside the wave rect (not above cover / not a separate strip).
-                        let wave_h = lower_h * 0.4;
-                        let spec_h = lower_h * 0.4;
-                        let vu_h = lower_h * 0.2;
-                        (cover_side, lower_h, wave_h, spec_h, vu_h, 0.0, true)
+                        // 2+2+2+1 = 7 parts
+                        let unit = lower_h / 7.0;
+                        (
+                            0.0,
+                            lower_h,
+                            unit * 2.0,
+                            unit * 2.0,
+                            unit * 2.0,
+                            unit * 1.0,
+                            0.0,
+                            true,
+                        )
                     };
 
-                // Cover: when lyrics hidden, reserve the full upper half then center the square.
                 if lyrics_on {
                     ui.vertical_centered(|ui| {
                         draw_cover_square(ui, cover_side, cover_tex.as_ref(), &tr.t("no_cover"));
                     });
                 } else {
                     let top_h = avail.y * 0.5;
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(full_w, top_h),
-                        egui::Layout::centered_and_justified(egui::Direction::TopDown),
-                        |ui| {
-                            draw_cover_square(ui, cover_side, cover_tex.as_ref(), &tr.t("no_cover"));
-                        },
-                    );
+                    let (cover_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(full_w, top_h), egui::Sense::hover());
+                    draw_cover_fill(ui, cover_rect, cover_tex.as_ref(), &tr.t("no_cover"));
                 }
 
                 ui.add_space(gap);
@@ -1759,7 +1800,6 @@ impl eframe::App for HiFiApp {
                             format_time(snap.duration_secs)
                         };
 
-                        // Lyrics-on keeps a thin time row; lyrics-off puts times inside the wave.
                         if !time_in_wave {
                             ui.horizontal(|ui| {
                                 ui.label(
@@ -1800,7 +1840,6 @@ impl eframe::App for HiFiApp {
                         };
                         draw_waveform_stereo(ui, wave_rect, wave_bins, wave_progress);
                         if time_in_wave {
-                            // Time overlays live in the wave area (not the cover half).
                             let painter = ui.painter();
                             painter.text(
                                 egui::pos2(wave_rect.left() + 18.0, wave_rect.top() + 3.0),
@@ -1832,11 +1871,11 @@ impl eframe::App for HiFiApp {
                             }
                         }
 
-                        // Spectrogram only when lyrics are hidden — same time base as the wave.
-                        if !lyrics_on && spec_h > 0.0 {
-                            ui.add_space(2.0);
-                            let (spec_rect, spec_resp) = ui.allocate_exact_size(
-                                egui::vec2(bar_w, spec_h),
+                        // 语图 (spectrogram) + 频谱图 (live spectrum bars) when lyrics hidden.
+                        if !lyrics_on && gram_h > 0.0 {
+                            ui.add_space(1.0);
+                            let (gram_rect, gram_resp) = ui.allocate_exact_size(
+                                egui::vec2(bar_w, gram_h),
                                 egui::Sense::click_and_drag(),
                             );
                             let spec = if live && !snap.live_spectrogram.data.is_empty() {
@@ -1844,11 +1883,11 @@ impl eframe::App for HiFiApp {
                             } else {
                                 &snap.spectrogram
                             };
-                            draw_spectrogram(ui, spec_rect, spec, wave_progress);
-                            if spec_resp.clicked() || spec_resp.dragged() {
-                                if let Some(pos) = spec_resp.interact_pointer_pos() {
-                                    let frac = ((pos.x - spec_rect.left() - 14.0)
-                                        / (spec_rect.width() - 16.0).max(1.0))
+                            draw_spectrogram(ui, gram_rect, spec, wave_progress);
+                            if gram_resp.clicked() || gram_resp.dragged() {
+                                if let Some(pos) = gram_resp.interact_pointer_pos() {
+                                    let frac = ((pos.x - gram_rect.left() - 14.0)
+                                        / (gram_rect.width() - 16.0).max(1.0))
                                     .clamp(0.0, 1.0)
                                         as f64;
                                     let seek = if live {
@@ -1859,9 +1898,16 @@ impl eframe::App for HiFiApp {
                                     self.engine.send(EngineCommand::Seek(seek.max(0.0)));
                                 }
                             }
+
+                            ui.add_space(1.0);
+                            let (spectrum_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(bar_w, spectrum_h),
+                                egui::Sense::hover(),
+                            );
+                            draw_spectrum_bars(ui, spectrum_rect, &snap.live_spectrum);
                         }
 
-                        ui.add_space(2.0);
+                        ui.add_space(1.0);
                         let (vu_rect, _) =
                             ui.allocate_exact_size(egui::vec2(bar_w, vu_h), egui::Sense::hover());
                         draw_vu_stacked(ui, vu_rect, snap.peak_l, snap.peak_r);
@@ -1914,6 +1960,83 @@ fn draw_cover_square(
             theme::TEXT_DIM(),
         );
     }
+}
+
+/// Fill the entire upper-half rect (cover crop: scale to cover, center).
+fn draw_cover_fill(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    tex: Option<&egui::TextureHandle>,
+    no_cover: &str,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, theme::BG_RAISED());
+    if let Some(tex) = tex {
+        let tex_size = tex.size_vec2();
+        if tex_size.x > 0.0 && tex_size.y > 0.0 {
+            let scale = (rect.width() / tex_size.x).max(rect.height() / tex_size.y);
+            let draw_w = tex_size.x * scale;
+            let draw_h = tex_size.y * scale;
+            let draw_rect = egui::Rect::from_center_size(
+                rect.center(),
+                egui::vec2(draw_w, draw_h),
+            );
+            // Clip to the allocated upper-half region.
+            let mut mesh = egui::Mesh::with_texture(tex.id());
+            mesh.add_rect_with_uv(
+                draw_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            ui.painter().with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+        }
+    } else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            no_cover,
+            egui::FontId::proportional(16.0),
+            theme::TEXT_DIM(),
+        );
+    }
+    painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
+}
+
+/// Live 2D spectrum analyzer (frequency bars).
+fn draw_spectrum_bars(ui: &mut egui::Ui, rect: egui::Rect, bars: &[f32]) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 2.0, theme::BG_RAISED());
+    let pad = 4.0_f32;
+    let inner = rect.shrink2(egui::vec2(pad, 2.0));
+    if bars.is_empty() || inner.width() < 4.0 || inner.height() < 4.0 {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "Spectrum",
+            egui::FontId::proportional(11.0),
+            theme::TEXT_DIM(),
+        );
+        return;
+    }
+    let n = bars.len();
+    let gap = 1.0_f32;
+    let bar_w = ((inner.width() - gap * (n.saturating_sub(1) as f32)) / n as f32).max(1.0);
+    for (i, &v) in bars.iter().enumerate() {
+        let h = (v.clamp(0.0, 1.0) * inner.height()).max(1.0);
+        let x = inner.left() + i as f32 * (bar_w + gap);
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(x, inner.bottom() - h),
+            egui::pos2(x + bar_w, inner.bottom()),
+        );
+        let (r, g, b) = crate::engine::spectrogram::mag_to_rgb(v);
+        let color = egui::Color32::from_rgb(
+            (r * 255.0) as u8,
+            (g * 255.0) as u8,
+            (b * 255.0) as u8,
+        );
+        painter.rect_filled(bar, 0.0, color);
+    }
+    painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
 }
 
 fn format_time(secs: f64) -> String {

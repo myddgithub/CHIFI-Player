@@ -60,6 +60,15 @@ impl Track {
         self.rating = stars.min(5);
     }
 
+    /// Key used to group tracks into an "album" for bulk rating.
+    pub fn album_key(&self) -> String {
+        if !self.album.is_empty() {
+            format!("a:{}", self.album)
+        } else {
+            format!("f:{}", self.folder)
+        }
+    }
+
     pub fn display_artist(&self, unknown: &str) -> String {
         if self.artist.is_empty() {
             unknown.to_string()
@@ -286,21 +295,42 @@ impl Library {
         self.roots.sort();
     }
 
-    fn sort_tracks(&mut self) {
+    /// Re-apply natural order (also used after restoring a persisted library).
+    pub fn sort_tracks(&mut self) {
         self.tracks.sort_by(|a, b| {
-            a.folder
-                .cmp(&b.folder)
-                .then(a.artist.cmp(&b.artist))
-                .then(a.title.cmp(&b.title))
+            natural_cmp(&a.folder, &b.folder)
+                .then_with(|| natural_cmp(&a.artist, &b.artist))
+                .then_with(|| natural_cmp(&a.title, &b.title))
+                .then_with(|| a.path.cmp(&b.path))
         });
     }
 
-    pub fn filtered(&self, query: &str, folder_filter: Option<&Path>) -> Vec<usize> {
+    pub fn filtered(
+        &self,
+        query: &str,
+        folder_filter: Option<&Path>,
+        favorites_only: bool,
+    ) -> Vec<usize> {
         let q = query.trim().to_lowercase();
+        // Albums that contain at least one starred track (for favorites view).
+        let fav_albums: HashSet<String> = if favorites_only {
+            self.tracks
+                .iter()
+                .filter(|t| t.rating >= 1)
+                .map(|t| t.album_key())
+                .collect()
+        } else {
+            HashSet::new()
+        };
         self.tracks
             .iter()
             .enumerate()
             .filter(|(_, t)| {
+                if favorites_only {
+                    if t.rating < 1 && !fav_albums.contains(&t.album_key()) {
+                        return false;
+                    }
+                }
                 if let Some(folder) = folder_filter {
                     let tp = Path::new(&t.folder);
                     if !paths_equal(tp, folder) && !is_subpath(tp, folder) {
@@ -317,6 +347,22 @@ impl Library {
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Set rating for every track sharing the same album key as `idx`.
+    pub fn set_album_rating(&mut self, idx: usize, stars: u8) -> usize {
+        let Some(key) = self.tracks.get(idx).map(|t| t.album_key()) else {
+            return 0;
+        };
+        let stars = stars.min(5);
+        let mut n = 0;
+        for t in &mut self.tracks {
+            if t.album_key() == key {
+                t.rating = stars;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Folder tree under import roots (cached across frames).
@@ -432,6 +478,60 @@ fn is_subpath(child: &Path, parent: &Path) -> bool {
     };
     child_s.starts_with(&prefix)
         || child_s.to_lowercase().starts_with(&prefix.to_lowercase())
+}
+
+/// Natural order: `"track2"` < `"track10"`, not lexicographic `"track10"` < `"track2"`.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut a_chars = a.chars().peekable();
+    let mut b_chars = b.chars().peekable();
+    loop {
+        match (a_chars.peek().copied(), b_chars.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(ac), Some(bc)) if ac.is_ascii_digit() && bc.is_ascii_digit() => {
+                // Consume full digit runs and compare as integers (leading zeros ignored for value).
+                let mut anum: u64 = 0;
+                let mut alen: usize = 0;
+                while let Some(c) = a_chars.peek().copied() {
+                    if !c.is_ascii_digit() {
+                        break;
+                    }
+                    anum = anum.saturating_mul(10).saturating_add((c as u8 - b'0') as u64);
+                    alen += 1;
+                    a_chars.next();
+                }
+                let mut bnum: u64 = 0;
+                let mut blen: usize = 0;
+                while let Some(c) = b_chars.peek().copied() {
+                    if !c.is_ascii_digit() {
+                        break;
+                    }
+                    bnum = bnum.saturating_mul(10).saturating_add((c as u8 - b'0') as u64);
+                    blen += 1;
+                    b_chars.next();
+                }
+                match anum.cmp(&bnum) {
+                    std::cmp::Ordering::Equal => {
+                        // Same value: shorter digit run (fewer leading zeros) first.
+                        match alen.cmp(&blen) {
+                            std::cmp::Ordering::Equal => {}
+                            o => return o,
+                        }
+                    }
+                    o => return o,
+                }
+            }
+            (Some(ac), Some(bc)) => {
+                let ao = ac.to_lowercase().cmp(bc.to_lowercase());
+                a_chars.next();
+                b_chars.next();
+                if ao != std::cmp::Ordering::Equal {
+                    return ao;
+                }
+            }
+        }
+    }
 }
 
 fn relative_components(folder: &Path, root: &Path) -> Vec<String> {

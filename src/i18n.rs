@@ -39,6 +39,12 @@ impl Tr {
     pub fn tf(&self, key: &str, a: impl ToString) -> String {
         self.t(key).replace("{0}", &a.to_string())
     }
+
+    pub fn tf2(&self, key: &str, a: impl ToString, b: impl ToString) -> String {
+        self.t(key)
+            .replace("{0}", &a.to_string())
+            .replace("{1}", &b.to_string())
+    }
 }
 
 fn zh(key: &str) -> &str {
@@ -54,6 +60,9 @@ fn zh(key: &str) -> &str {
         "library" => "资料库（{0} 首）",
         "folders" => "资料库",
         "all_tracks" => "全部音乐",
+        "favorites" => "最爱",
+        "album_rated" => "已将专辑设为 {0} 星（{1} 首）",
+        "rate_album_hint" => "左键：本曲  ·  右键：整张专辑",
         "playlist" => "播放列表",
         "dsp_tab" => "DSP",
         "lib_tab" => "库",
@@ -141,6 +150,9 @@ fn en(key: &str) -> &str {
         "library" => "Library ({0} tracks)",
         "folders" => "Library",
         "all_tracks" => "All music",
+        "favorites" => "Favorites",
+        "album_rated" => "Album set to {0}★ ({1} tracks)",
+        "rate_album_hint" => "L-click: track  ·  R-click: whole album",
         "playlist" => "Playlist",
         "dsp_tab" => "DSP",
         "lib_tab" => "LIB",

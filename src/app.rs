@@ -131,7 +131,7 @@ impl HiFiApp {
             .as_ref()
             .map(|s| ThemeId::from(s.theme))
             .unwrap_or(ThemeId::Black);
-        let (mut library, show_lyrics, dsd_mode) = match saved {
+        let (mut library, show_lyrics, mut dsd_mode) = match saved {
             Some(s) => (
                 s.library,
                 s.show_lyrics,
@@ -143,6 +143,13 @@ impl HiFiApp {
                 crate::engine::dsd_out::DsdOutputMode::Pcm,
             ),
         };
+        // Stub builds cannot do ASIO native — avoid a persisted mode that used to
+        // re-enumerate the registry on every click (felt like "nothing plays").
+        if dsd_mode == crate::engine::dsd_out::DsdOutputMode::AsioNative
+            && !crate::engine::asio_dsd::native_dsd_available()
+        {
+            dsd_mode = crate::engine::dsd_out::DsdOutputMode::Pcm;
+        }
         // Re-sort with natural numeric order (older saves used lexicographic title order).
         library.sort_tracks();
         let tr = Tr::new(lang);
@@ -201,11 +208,13 @@ impl HiFiApp {
                 .ok();
             Some(rx)
         };
+        let dsp = DspSettings::default();
         engine.send(EngineCommand::SetDsdMode(dsd_mode));
+        engine.send(EngineCommand::SetDsp(dsp.clone()));
         Self {
             engine,
             library,
-            dsp: DspSettings::default(),
+            dsp,
             query: String::new(),
             selected: None,
             last_snap_path: None,
@@ -1767,7 +1776,21 @@ impl eframe::App for HiFiApp {
                     {
                         self.set_lang(Lang::En);
                     }
-                    if !self.status_line.is_empty() {
+                    if let Some(err) = snap.error.as_ref() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(err)
+                                .color(egui::Color32::from_rgb(220, 80, 80))
+                                .small(),
+                        );
+                    } else if !snap.status.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(&snap.status)
+                                .color(theme::TEXT())
+                                .small(),
+                        );
+                    } else if !self.status_line.is_empty() {
                         ui.separator();
                         ui.label(
                             egui::RichText::new(&self.status_line)
@@ -2239,6 +2262,7 @@ impl eframe::App for HiFiApp {
                         ui.separator();
 
                         let mut play_clicked: Option<usize> = None;
+                        // Click anywhere on the row (except stars) to play.
                         let mut rating_set: Option<(usize, u8)> = None;
                         let mut album_rating_set: Option<(usize, u8)> = None;
                         let mut album_fav_toggle: Option<(usize, bool)> = None;
@@ -2344,7 +2368,7 @@ impl eframe::App for HiFiApp {
                                         .truncate()
                                         .sense(egui::Sense::click()),
                                     );
-                                    if title_resp.clicked() {
+                                    if title_resp.clicked() || row_resp.clicked() {
                                         play_clicked = Some(idx);
                                     }
                                     title_resp.context_menu(|ui| {

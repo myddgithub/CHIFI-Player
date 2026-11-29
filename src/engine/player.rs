@@ -120,8 +120,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     // Brief yield so the UI thread can paint the first frame before we open WASAPI
     // (some DAC/ASIO stacks stall for a long time during device open).
     thread::sleep(Duration::from_millis(50));
-    let output = match OutputDevice::start_shared(buffer.clone()) {
-        Ok(o) => o,
+    let mut output = match OutputDevice::start_shared(buffer.clone()) {
+        Ok(o) => Some(o),
         Err(e) => {
             snap.lock().error = Some(format!("output init failed: {e:#}"));
             // Keep thread alive to accept Shutdown
@@ -135,20 +135,17 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     };
 
     {
+        let o = output.as_ref().unwrap();
         let mut s = snap.lock();
-        s.sample_rate = output.sample_rate;
-        s.device_name = output.device_name.clone();
-        s.exclusive = output.exclusive;
-        s.status = format!(
-            "{} · {} Hz · {}",
-            output.device_name,
-            output.sample_rate,
-            output.backend
-        );
+        s.sample_rate = o.sample_rate;
+        s.device_name = o.device_name.clone();
+        s.exclusive = o.exclusive;
+        s.status = format!("{} · {} Hz · {}", o.device_name, o.sample_rate, o.backend);
     }
 
-    let pcm_sr = output.sample_rate;
+    let mut pcm_sr = output.as_ref().unwrap().sample_rate;
     let mut target_sr = pcm_sr;
+    let mut shared_needs_reopen = false;
     let mut mode = PlaybackMode::Sequential;
     let mut dsd_mode = DsdOutputMode::Pcm;
     let mut current_path: Option<PathBuf> = None;
@@ -177,7 +174,12 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         primed_next = None;
                     }
                 }
-                EngineCommand::SetDsdMode(m) => dsd_mode = m,
+                EngineCommand::SetDsdMode(m) => {
+                    if dsd_direct || dop_running.load(Ordering::SeqCst) {
+                        shared_needs_reopen = true;
+                    }
+                    dsd_mode = m;
+                }
                 EngineCommand::SetDsp(settings) => {
                     buffer.lock().dsp.set_settings(settings);
                 }
@@ -252,19 +254,57 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
                 EngineCommand::LoadAndPlay(path) => {
                     // Stop any prior DoP / native DSD session.
+                    let was_exclusive = dsd_direct || dop_running.load(Ordering::SeqCst);
                     dop_running.store(false, Ordering::SeqCst);
                     native_dsd = None;
                     buffer.lock().playing = false;
                     dsd_direct = false;
                     target_sr = pcm_sr;
                     primed_next = None;
+                    pending_overview_spec = false;
 
-                    snap.lock().status = format!("decoding {}…", path.display());
+                    // After WASAPI Exclusive DoP, the shared cpal stream is often dead
+                    // until we reopen it — otherwise PCM looks "playing" with silence.
+                    if was_exclusive || shared_needs_reopen {
+                        shared_needs_reopen = false;
+                        output = None; // drop shared stream, release device
+                        thread::sleep(Duration::from_millis(100));
+                        match OutputDevice::start_shared(buffer.clone()) {
+                            Ok(o) => {
+                                pcm_sr = o.sample_rate;
+                                target_sr = pcm_sr;
+                                let mut s = snap.lock();
+                                s.sample_rate = o.sample_rate;
+                                s.device_name = o.device_name.clone();
+                                s.exclusive = o.exclusive;
+                                s.status = format!(
+                                    "output reopened · {} · {} Hz",
+                                    o.device_name, o.sample_rate
+                                );
+                                output = Some(o);
+                            }
+                            Err(e) => {
+                                snap.lock().error =
+                                    Some(format!("reopen output failed: {e:#}"));
+                                snap.lock().status = "output error".into();
+                                continue;
+                            }
+                        }
+                    }
 
-                    // ASIO native 1-bit (requires local SDK build). On success, skip DoP/PCM.
-                    if dsd_mode == DsdOutputMode::AsioNative {
+                    let name = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    snap.lock().status = format!("decoding {name}…");
+                    snap.lock().error = None;
+
+                    let is_dsd = super::dsd::is_dsd_file(&path)
+                        || super::dsd::parse_sacd_path(&path).is_some();
+
+                    // ASIO native / DoP only for real DSD — never run `reg query` on MP3/FLAC.
+                    if dsd_mode == DsdOutputMode::AsioNative && is_dsd {
                         let hint = {
-                            // Cache registry enum — `reg query` every click was a major stall.
                             if asio_driver_cache.is_none() {
                                 asio_driver_cache = Some(dsd_out::list_asio_drivers());
                             }
@@ -280,6 +320,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 current_path = Some(path.clone());
                                 target_sr = session.dsd_rate;
                                 dsd_direct = true;
+                                shared_needs_reopen = true;
                                 let mut s = snap.lock();
                                 s.path = Some(path.clone());
                                 s.duration_secs = duration;
@@ -306,13 +347,16 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         }
                     }
 
-                    // Try DoP bit-perfect path for DSF when mode is Dop / AsioNative fallback.
-                    let dop_try = dsd_out::try_load_dop(&path, dsd_mode);
+                    // Try DoP only for DSF when mode asks for bit-perfect.
+                    let dop_try = if is_dsd && dsd_mode.wants_bitperfect() {
+                        dsd_out::try_load_dop(&path, dsd_mode)
+                    } else {
+                        Ok(None)
+                    };
                     let used_dop = match dop_try {
                         Ok(Some(dop)) => {
                             #[cfg(windows)]
                             {
-                                // Arm the flag before spawn so the render loop does not exit.
                                 dop_running.store(true, Ordering::SeqCst);
                                 match super::wasapi::start_exclusive_dop_render(
                                     dop_buf.clone(),
@@ -331,6 +375,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                         current_path = Some(path.clone());
                                         target_sr = dop.sample_rate;
                                         dsd_direct = true;
+                                        shared_needs_reopen = true;
                                         let mut s = snap.lock();
                                         s.path = Some(path.clone());
                                         s.duration_secs = duration;
@@ -338,12 +383,13 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                         s.error = None;
                                         s.dsd_direct = true;
                                         s.exclusive = true;
+                                        s.finished = false;
+                                        s.playing = true;
                                         s.status = format!(
                                             "{msg} · DSD{} DoP",
                                             dop.dsd_rate / 44100
                                         );
                                         s.mode = mode;
-                                        // Skip second PCM decode; meters stay quiet in DoP mode.
                                         s.waveform.clear();
                                         s.spectrogram = SpecGram::empty();
                                         s.live_spectrogram = SpecGram::empty();
@@ -351,6 +397,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     }
                                     Err(e) => {
                                         dop_running.store(false, Ordering::SeqCst);
+                                        shared_needs_reopen = true;
                                         snap.lock().status = format!(
                                             "DoP unavailable ({e:#}); falling back to PCM…"
                                         );
@@ -374,6 +421,29 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
                     if used_dop {
                         continue;
+                    }
+
+                    // If DoP failed after taking exclusive, reopen shared before PCM.
+                    if shared_needs_reopen {
+                        shared_needs_reopen = false;
+                        output = None;
+                        thread::sleep(Duration::from_millis(100));
+                        match OutputDevice::start_shared(buffer.clone()) {
+                            Ok(o) => {
+                                pcm_sr = o.sample_rate;
+                                target_sr = pcm_sr;
+                                let mut s = snap.lock();
+                                s.sample_rate = o.sample_rate;
+                                s.device_name = o.device_name.clone();
+                                s.exclusive = false;
+                                output = Some(o);
+                            }
+                            Err(e) => {
+                                snap.lock().error =
+                                    Some(format!("reopen output failed: {e:#}"));
+                                continue;
+                            }
+                        }
                     }
 
                     match decoder::decode_file(&path, pcm_sr) {

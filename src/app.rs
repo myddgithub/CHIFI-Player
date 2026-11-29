@@ -1825,6 +1825,12 @@ impl eframe::App for HiFiApp {
                             .small(),
                     );
                     ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("t{}", snap.engine_tick))
+                            .color(theme::TEXT_DIM())
+                            .small(),
+                    );
+                    ui.separator();
                     if let Some(err) = snap.error.as_ref() {
                         ui.label(
                             egui::RichText::new(format!("错误: {err}"))
@@ -1832,15 +1838,18 @@ impl eframe::App for HiFiApp {
                                 .strong(),
                         );
                     } else {
-                        // Prefer local click feedback while engine is still on idle "ready".
+                        // Always show engine status (queued/opening/decoding/playing).
+                        // Local status_line is only a fallback when engine is still idle.
                         let idle = snap.status.contains("engine ready")
-                            || snap.status.contains("click a track");
-                        let text = if idle && !self.status_line.is_empty() {
-                            self.status_line.as_str()
-                        } else if !snap.status.is_empty() {
+                            || snap.status.contains("click a track")
+                            || snap.status == "starting…"
+                            || snap.status == "ready";
+                        let text = if !idle && !snap.status.is_empty() {
                             snap.status.as_str()
                         } else if !self.status_line.is_empty() {
                             self.status_line.as_str()
+                        } else if !snap.status.is_empty() {
+                            snap.status.as_str()
                         } else {
                             "—"
                         };
@@ -1848,6 +1857,14 @@ impl eframe::App for HiFiApp {
                             egui::RichText::new(text)
                                 .color(theme::TEXT_BRIGHT())
                                 .strong(),
+                        );
+                    }
+                    if !snap.last_cmd.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(&snap.last_cmd)
+                                .color(theme::TEXT_DIM())
+                                .small(),
                         );
                     }
                 });

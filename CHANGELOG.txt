@@ -1,6 +1,13 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.7
+-----
+- **根因修复**：引擎空闲循环对 `buffer` 非重入 Mutex 二次加锁 → 首帧死锁，
+  LoadAndPlay 永远排队，设备停在 `(not open)`，状态只显示「发送播放」
+- 输出改为独立线程打开声卡（卡住也不冻命令循环）；心跳 tick / last_cmd / engine.log
+- 本机单测：`load_and_play_advances_past_idle` 已复现死锁并验证修复
+
 0.1.6
 -----
 - 修复：播放列表行内 Label 抢走点击，导致点曲目无响应、状态一直 engine ready

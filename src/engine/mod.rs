@@ -4,6 +4,7 @@ pub mod dsd;
 pub mod dsd_out;
 pub mod dsp;
 pub mod output;
+pub mod output_worker;
 pub mod player;
 pub mod spectrogram;
 

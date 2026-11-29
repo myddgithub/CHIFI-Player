@@ -1,6 +1,8 @@
 use anyhow::Result;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
+use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -9,7 +11,8 @@ use std::time::Duration;
 use super::decoder;
 use super::dsd_out::{self, DopShared, DsdOutputMode};
 use super::dsp::DspSettings;
-use super::output::{OutputDevice, SharedBuffer};
+use super::output::SharedBuffer;
+use super::output_worker::OutputWorker;
 use super::spectrogram::{self, SpecGram};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -79,6 +82,10 @@ pub struct PlayerSnapshot {
     pub live_window_secs: f64,
     /// True when a gapless next track is already decoded and ready to swap in.
     pub gapless_armed: bool,
+    /// Monotonic engine-loop counter — UI can detect a dead/stuck engine.
+    pub engine_tick: u64,
+    /// Last command the engine actually began handling.
+    pub last_cmd: String,
 }
 
 impl Default for PlaybackMode {
@@ -96,18 +103,51 @@ impl PlaybackEngine {
     pub fn start() -> Result<Self> {
         let (cmd_tx, cmd_rx) = unbounded();
         let snap = Arc::new(Mutex::new(PlayerSnapshot {
-            status: "ready".into(),
+            status: "starting…".into(),
             ..Default::default()
         }));
         let snap_t = snap.clone();
         thread::Builder::new()
             .name("hifi-engine".into())
-            .spawn(move || engine_loop(cmd_rx, snap_t))?;
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    engine_loop(cmd_rx, snap_t.clone())
+                }));
+                if let Err(payload) = result {
+                    let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unknown panic".into()
+                    };
+                    elog(&format!("engine panic: {msg}"));
+                    let mut s = snap_t.lock();
+                    s.error = Some(format!("引擎线程崩溃: {msg}"));
+                    s.status = "engine crashed".into();
+                }
+            })?;
         Ok(Self { cmd_tx, snap })
     }
 
     pub fn send(&self, cmd: EngineCommand) {
-        let _ = self.cmd_tx.send(cmd);
+        // Surface queueing immediately so the UI cannot stay on idle "engine ready"
+        // while the engine is dead or stuck.
+        if let EngineCommand::LoadAndPlay(ref path) = cmd {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let mut s = self.snap.lock();
+            s.error = None;
+            s.status = format!("queued play: {name}");
+            s.last_cmd = format!("queue LoadAndPlay {name}");
+        }
+        if let Err(e) = self.cmd_tx.send(cmd) {
+            let mut s = self.snap.lock();
+            s.error = Some(format!("引擎已停止，无法发送命令: {e}"));
+            s.status = "engine dead".into();
+        }
     }
 
     pub fn snapshot(&self) -> PlayerSnapshot {
@@ -115,73 +155,70 @@ impl PlaybackEngine {
     }
 }
 
+fn elog(msg: &str) {
+    eprintln!("[hifi-engine] {msg}");
+    // Best-effort file log next to other app data (Windows: %APPDATA%\hifi_player).
+    let dir = crate::persist::data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("engine.log"))
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
 fn reopen_shared(
-    output: &mut Option<OutputDevice>,
+    worker: &OutputWorker,
     buffer: &Arc<Mutex<SharedBuffer>>,
     snap: &Arc<Mutex<PlayerSnapshot>>,
     pcm_sr: &mut u32,
+    output_open: &mut bool,
 ) -> bool {
-    *output = None;
-    thread::sleep(Duration::from_millis(80));
-
-    // cpal::Stream is !Send — cannot open on another thread. Watchdog surfaces a
-    // visible error if the host hangs inside start_shared (sticky DAC/ASIO).
-    let opening = Arc::new(AtomicBool::new(true));
-    {
-        let snap_w = snap.clone();
-        let opening_w = opening.clone();
-        let _ = thread::Builder::new()
-            .name("hifi-open-watchdog".into())
-            .spawn(move || {
-                thread::sleep(Duration::from_secs(8));
-                if opening_w.load(Ordering::SeqCst) {
-                    let mut s = snap_w.lock();
-                    s.error = Some(
-                        "打开音频设备超过 8 秒仍未完成 — 检查默认播放设备，或关闭占用声卡的程序"
-                            .into(),
-                    );
-                    s.status = "output opening (slow)…".into();
-                }
-            });
-    }
-
-    let result = OutputDevice::start_shared(buffer.clone());
-    opening.store(false, Ordering::SeqCst);
-
-    match result {
-        Ok(o) => {
-            *pcm_sr = o.sample_rate;
+    *output_open = false;
+    snap.lock().status = "正在打开音频设备…".into();
+    match worker.open_timeout(buffer.clone(), Duration::from_secs(8)) {
+        Ok(info) => {
+            *pcm_sr = info.sample_rate;
+            *output_open = true;
             let mut s = snap.lock();
-            s.sample_rate = o.sample_rate;
-            s.device_name = o.device_name.clone();
-            s.exclusive = o.exclusive;
+            s.sample_rate = info.sample_rate;
+            s.device_name = info.device_name.clone();
+            s.exclusive = info.exclusive;
             s.error = None;
-            s.status = format!("{} · {} Hz · {}", o.device_name, o.sample_rate, o.backend);
-            *output = Some(o);
+            s.status = format!(
+                "{} · {} Hz · {}",
+                info.device_name, info.sample_rate, info.backend
+            );
             true
         }
         Err(e) => {
             let mut s = snap.lock();
-            s.error = Some(format!("音频设备打开失败: {e:#}"));
+            s.error = Some(format!("音频设备打开失败: {e}"));
             s.status = "output error".into();
             s.device_name = "—".into();
+            s.sample_rate = 0;
             false
         }
     }
 }
 
 fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
+    elog("engine_loop enter");
     let buffer = Arc::new(Mutex::new(SharedBuffer::new(48000.0)));
-    // Do NOT open WASAPI/cpal here — on some DAC/ASIO stacks device open blocks forever.
-    // Open lazily on the first LoadAndPlay so the engine can still accept commands
-    // and push status/error into the UI.
+    let output_worker = OutputWorker::start();
+    // Do NOT open WASAPI/cpal on this thread — sticky DAC/ASIO open can block forever.
+    // A dedicated output thread owns the stream; this loop stays responsive.
     {
         let mut s = snap.lock();
         s.status = "engine ready · click a track to open audio".into();
         s.device_name = "(not open)".into();
+        s.last_cmd = "ready".into();
     }
+    elog("engine ready");
 
-    let mut output: Option<OutputDevice> = None;
+    let mut output_open = false;
     let mut pcm_sr: u32 = 48000;
     let mut target_sr = pcm_sr;
     let mut shared_needs_reopen = false;
@@ -199,12 +236,51 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut live_spec_cache = SpecGram::empty();
     let mut live_spectrum_cache: Vec<f32> = Vec::new();
     let mut live_spec_tick: u32 = 0;
+    let mut tick: u64 = 0;
 
     loop {
+        // Block briefly so we are not a pure spin loop, but wake as soon as a cmd arrives.
+        let mut cmds: Vec<EngineCommand> = Vec::new();
+        match rx.recv_timeout(Duration::from_millis(16)) {
+            Ok(cmd) => cmds.push(cmd),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                elog("cmd channel disconnected");
+                dop_running.store(false, Ordering::SeqCst);
+                output_worker.shutdown();
+                return;
+            }
+        }
         while let Ok(cmd) = rx.try_recv() {
+            cmds.push(cmd);
+        }
+
+        for cmd in cmds {
+            let cmd_label = match &cmd {
+                EngineCommand::LoadAndPlay(p) => format!(
+                    "LoadAndPlay {}",
+                    p.file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ),
+                EngineCommand::PrimeNext(_) => "PrimeNext".into(),
+                EngineCommand::Pause => "Pause".into(),
+                EngineCommand::Resume => "Resume".into(),
+                EngineCommand::Stop => "Stop".into(),
+                EngineCommand::Seek(_) => "Seek".into(),
+                EngineCommand::SetDsp(_) => "SetDsp".into(),
+                EngineCommand::SetMode(_) => "SetMode".into(),
+                EngineCommand::SetDsdMode(_) => "SetDsdMode".into(),
+                EngineCommand::Shutdown => "Shutdown".into(),
+            };
+            elog(&format!("recv {cmd_label}"));
+            snap.lock().last_cmd = cmd_label;
+
             match cmd {
                 EngineCommand::Shutdown => {
                     dop_running.store(false, Ordering::SeqCst);
+                    output_worker.shutdown();
+                    elog("shutdown");
                     return;
                 }
                 EngineCommand::SetMode(m) => {
@@ -310,15 +386,24 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         s.error = None;
                         s.status = format!("准备播放 {name}…");
                     }
+                    elog(&format!("LoadAndPlay begin {name}"));
 
-                    // Open (or reopen) shared output before decode. Lazy open avoids
-                    // blocking the engine forever at startup on sticky DACs.
-                    if output.is_none() || was_exclusive || shared_needs_reopen {
+                    // Open (or reopen) shared output before decode. Runs on the
+                    // output worker thread so a sticky DAC cannot freeze this loop.
+                    if !output_open || was_exclusive || shared_needs_reopen {
                         shared_needs_reopen = false;
                         snap.lock().status = format!("正在打开音频设备… ({name})");
-                        if !reopen_shared(&mut output, &buffer, &snap, &mut pcm_sr) {
+                        if !reopen_shared(
+                            &output_worker,
+                            &buffer,
+                            &snap,
+                            &mut pcm_sr,
+                            &mut output_open,
+                        ) {
+                            elog("open output failed");
                             continue;
                         }
+                        elog(&format!("output open ok sr={pcm_sr}"));
                     }
                     target_sr = pcm_sr;
                     snap.lock().status = format!("decoding {name}…");
@@ -340,6 +425,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             hint.as_deref(),
                         ) {
                             Ok(session) => {
+                                output_worker.close_timeout(Duration::from_secs(2));
+                                output_open = false;
                                 duration = session.duration_secs;
                                 current_path = Some(path.clone());
                                 target_sr = session.dsd_rate;
@@ -388,6 +475,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     dop.sample_rate,
                                 ) {
                                     Ok(msg) => {
+                                        output_worker.close_timeout(Duration::from_secs(2));
+                                        output_open = false;
                                         {
                                             let mut d = dop_buf.lock();
                                             d.samples = dop.samples;
@@ -451,7 +540,13 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     if shared_needs_reopen {
                         shared_needs_reopen = false;
                         snap.lock().status = "DoP 失败，正在恢复共享输出…".into();
-                        if !reopen_shared(&mut output, &buffer, &snap, &mut pcm_sr) {
+                        if !reopen_shared(
+                            &output_worker,
+                            &buffer,
+                            &snap,
+                            &mut pcm_sr,
+                            &mut output_open,
+                        ) {
                             continue;
                         }
                         target_sr = pcm_sr;
@@ -487,10 +582,12 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 s.spectrogram = SpecGram::empty();
                                 s.live_spectrogram = SpecGram::empty();
                             }
+                            elog(&format!("playing ok dur={duration:.2}s sr={pcm_sr}"));
                             // Overview spectrogram after audible start (cheaper grid than before).
                             pending_overview_spec = true;
                         }
                         Err(e) => {
+                            elog(&format!("decode error: {e:#}"));
                             let mut s = snap.lock();
                             s.error = Some(format!("{e:#}"));
                             s.status = "decode error".into();
@@ -503,6 +600,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
             }
         }
+
+        tick = tick.wrapping_add(1);
+        snap.lock().engine_tick = tick;
 
         {
             if let Some(ref sess) = native_dsd {
@@ -552,19 +652,23 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     s.status = "finished".into();
                 }
             } else {
-                let b = buffer.lock();
-                if b.finished {
-                    drop(b);
+                // IMPORTANT: parking_lot::Mutex is not reentrant. Never lock `buffer`
+                // twice in the same scope — that deadlocks the engine on the first
+                // idle tick (finished == false), so LoadAndPlay sits forever in the queue.
+                let finished_now = buffer.lock().finished;
+                if finished_now {
                     if let Some((path, decoded, wave, spec)) = primed_next.take() {
                         duration = decoded.duration_secs;
                         current_path = Some(path.clone());
                         target_sr = pcm_sr;
                         dsd_direct = false;
-                        let mut b = buffer.lock();
-                        b.samples = decoded.samples;
-                        b.cursor = 0;
-                        b.playing = true;
-                        b.finished = false;
+                        {
+                            let mut b = buffer.lock();
+                            b.samples = decoded.samples;
+                            b.cursor = 0;
+                            b.playing = true;
+                            b.finished = false;
+                        }
                         let mut s = snap.lock();
                         s.path = Some(path);
                         s.duration_secs = duration;
@@ -676,8 +780,6 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 snap.lock().spectrogram = spec;
             }
         }
-
-        thread::sleep(Duration::from_millis(16));
     }
 }
 
@@ -799,4 +901,112 @@ fn build_waveform(samples: &[f32], bins: usize) -> Vec<WaveBin> {
         bin.r_max = (r_mx * 1.35).clamp(-1.0, 1.0);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn load_and_play_advances_past_idle() {
+        let engine = PlaybackEngine::start().expect("start");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let s = engine.snapshot();
+            if s.status.contains("engine ready") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "never ready: {} err={:?}",
+                s.status,
+                s.error
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let path = PathBuf::from("/tmp/test_tone.wav");
+        assert!(path.is_file(), "need {}", path.display());
+        let tick0 = engine.snapshot().engine_tick;
+        engine.send(EngineCommand::LoadAndPlay(path));
+
+        // Phase 1: send() must flip status off idle immediately.
+        {
+            let s = engine.snapshot();
+            assert!(
+                s.status.starts_with("queued play") || !s.status.contains("engine ready"),
+                "send() did not queue: {}",
+                s.status
+            );
+        }
+
+        // Phase 2: leave "queued" — engine thread accepted the command.
+        let deadline = Instant::now() + Duration::from_secs(25);
+        loop {
+            let s = engine.snapshot();
+            let accepted = s.last_cmd.starts_with("LoadAndPlay")
+                || s.status.contains("准备播放")
+                || s.status.contains("打开")
+                || s.status.contains("decoding")
+                || s.status.contains("playing")
+                || s.status.contains("output")
+                || s.error.is_some();
+            if accepted {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "engine never accepted LoadAndPlay: status={} tick={} last={}",
+                s.status,
+                s.engine_tick,
+                s.last_cmd
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Phase 3: open+decode must finish (playing, or explicit device/decode error).
+        // On headless CI, cpal often errors or times out — that still proves the loop lives.
+        loop {
+            let s = engine.snapshot();
+            let done = s.playing
+                || s.status.contains("playing")
+                || s.status.contains("decoding")
+                || s.status.starts_with("output")
+                || s.error.is_some()
+                || (s.device_name != "(not open)" && !s.device_name.is_empty())
+                || s.duration_secs > 0.5;
+            if done {
+                eprintln!(
+                    "done: status={} device={} tick={} last={} err={:?} playing={} dur={}",
+                    s.status,
+                    s.device_name,
+                    s.engine_tick,
+                    s.last_cmd,
+                    s.error,
+                    s.playing,
+                    s.duration_secs
+                );
+                assert!(
+                    s.engine_tick > tick0 || s.error.is_some() || s.playing,
+                    "engine tick frozen at {}",
+                    s.engine_tick
+                );
+                engine.send(EngineCommand::Shutdown);
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "open/decode stalled: status={} device={} tick={} last={} err={:?}",
+                s.status,
+                s.device_name,
+                s.engine_tick,
+                s.last_cmd,
+                s.error
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }

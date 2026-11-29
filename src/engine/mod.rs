@@ -1,5 +1,6 @@
 pub mod decoder;
 pub mod dsd;
+pub mod dsd_out;
 pub mod dsp;
 pub mod output;
 pub mod player;

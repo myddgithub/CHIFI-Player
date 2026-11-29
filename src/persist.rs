@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+use crate::engine::dsd_out::DsdModePersist;
 use crate::i18n::Lang;
 use crate::library::Library;
 use crate::theme::ThemeId;
@@ -16,6 +17,14 @@ pub struct AppState {
     pub lang: LangPersist,
     #[serde(default)]
     pub theme: ThemePersist,
+    #[serde(default = "default_true")]
+    pub show_lyrics: bool,
+    #[serde(default)]
+    pub dsd_mode: DsdModePersist,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]

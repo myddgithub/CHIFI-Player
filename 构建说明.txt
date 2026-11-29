@@ -38,8 +38,9 @@ EQ 预设选中为高亮色、未选中为面板底色。默认窗口 1440×900�
 三、能力说明（B 档）
 --------------------
 本地资料库 + float32 DSP + Windows 共享/独占输出探测。
-DSD：DSF/DFF 与 SACD ISO（立体声）经高质量 FIR 转为 PCM 播放。
-尚未包含：原生 DSD/DoP 直出、完整 AutoEq、UPnP/Chromecast/SMB 等。
+DSD：默认 DSF/DFF / SACD→PCM；设置中可选 DoP 直出（WASAPI 独占，适配索尼等 DSD DAC）。
+设置页会列出本机 ASIO 驱动（含索尼）。ASIO 原生 1-bit 直出需本地 ASIO SDK 编译，CI 包以 DoP 为准。
+尚未包含：完整 AutoEq、UPnP/Chromecast/SMB、ASIO 原生 DSD 比特流（需 SDK）等。
 
 
 四、与网页版关系

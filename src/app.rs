@@ -44,6 +44,10 @@ pub struct HiFiApp {
     ab_b: Option<f64>,
     status_line: String,
     prefer_exclusive: bool,
+    /// When false, hide lyrics panel so wave/VU can expand.
+    show_lyrics: bool,
+    /// DSD playback: PCM convert (default) or DoP bit-perfect exclusive.
+    dsd_mode: crate::engine::dsd_out::DsdOutputMode,
     #[allow(dead_code)]
     exclusive_note_raw: String,
     advance_armed: bool,
@@ -90,9 +94,18 @@ impl HiFiApp {
             .as_ref()
             .map(|s| ThemeId::from(s.theme))
             .unwrap_or(ThemeId::Black);
-        let mut library = saved
-            .map(|s| s.library)
-            .unwrap_or_default();
+        let (mut library, show_lyrics, dsd_mode) = match saved {
+            Some(s) => (
+                s.library,
+                s.show_lyrics,
+                crate::engine::dsd_out::DsdOutputMode::from(s.dsd_mode),
+            ),
+            None => (
+                Library::default(),
+                true,
+                crate::engine::dsd_out::DsdOutputMode::Pcm,
+            ),
+        };
         // Re-sort with natural numeric order (older saves used lexicographic title order).
         library.sort_tracks();
         let tr = Tr::new(lang);
@@ -121,6 +134,7 @@ impl HiFiApp {
         let (cover_resolve_tx, cover_resolve_rx) = mpsc::channel();
         let (cover_decode_tx, cover_decode_rx) = mpsc::channel();
         let (lyrics_tx, lyrics_rx) = mpsc::channel();
+        engine.send(EngineCommand::SetDsdMode(dsd_mode));
         Self {
             engine,
             library,
@@ -133,6 +147,8 @@ impl HiFiApp {
             ab_b: None,
             status_line,
             prefer_exclusive: false,
+            show_lyrics,
+            dsd_mode,
             exclusive_note_raw,
             advance_armed: true,
             lang,
@@ -170,6 +186,8 @@ impl HiFiApp {
             library: self.library.clone(),
             lang: self.lang.into(),
             theme: self.theme_id.into(),
+            show_lyrics: self.show_lyrics,
+            dsd_mode: self.dsd_mode.into(),
         };
         if let Err(e) = persist::save(&state) {
             eprintln!("persist save failed: {e:#}");
@@ -745,6 +763,47 @@ impl HiFiApp {
             ui.label(bright(&self.exclusive_note()).small());
             ui.label(bright(&format!("{snap_device} · {snap_rate} Hz")).small());
 
+            ui.add_space(6.0);
+            ui.label(bright(&tr.t("dsd_output")));
+            ui.horizontal(|ui| {
+                use crate::engine::dsd_out::DsdOutputMode;
+                for m in [DsdOutputMode::Pcm, DsdOutputMode::Dop] {
+                    let selected = self.dsd_mode == m;
+                    if ui
+                        .selectable_label(selected, bright(&tr.t(m.key())))
+                        .clicked()
+                    {
+                        self.dsd_mode = m;
+                        self.engine
+                            .send(EngineCommand::SetDsdMode(m));
+                        self.mark_persist();
+                    }
+                }
+            });
+            ui.label(bright(&tr.t("dsd_dop_hint")).small());
+            ui.add_space(4.0);
+            ui.label(bright(&tr.t("asio_drivers")));
+            let asio = crate::engine::dsd_out::list_asio_drivers();
+            if asio.is_empty() {
+                ui.label(bright(&tr.t("asio_none")).small());
+            } else {
+                let sonyish = asio.iter().any(|d| {
+                    let n = d.name.to_ascii_lowercase();
+                    n.contains("sony") || n.contains("walkman") || n.contains("nw-")
+                });
+                for d in &asio {
+                    let line = if d.clsid.is_empty() {
+                        format!("· {}", d.name)
+                    } else {
+                        format!("· {} ({})", d.name, d.clsid)
+                    };
+                    ui.label(bright(&line).small());
+                }
+                if sonyish {
+                    ui.label(bright(&tr.t("asio_sony_ok")).small());
+                }
+            }
+
             ui.separator();
             ui.label(bright(&tr.t("font_section")));
             ui.label(bright(&self.font_status).small());
@@ -1016,14 +1075,19 @@ impl eframe::App for HiFiApp {
                         .max_rect(mid_r)
                         .layout(egui::Layout::top_down(egui::Align::Center)),
                     |ui| {
-                        // Large transport — fill mid column width.
-                        let btn_gap = 10.0_f32;
-                        let play_w = (col_w * 0.28).clamp(48.0, 72.0);
-                        let side_w = (col_w * 0.20).clamp(40.0, 56.0);
+                        // Equal-size transport buttons, centered in the mid column.
+                        let btn = 44.0_f32;
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = btn_gap;
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            // Center the three buttons as a group inside the column.
+                            let group_w = btn * 3.0 + 24.0;
+                            let pad = ((col_w - group_w) * 0.5).max(0.0);
+                            ui.add_space(pad);
                             if ui
-                                .add_sized([side_w, 40.0], egui::Button::new("⏮"))
+                                .add_sized(
+                                    [btn, btn],
+                                    egui::Button::new(egui::RichText::new("⏮").size(18.0)),
+                                )
                                 .clicked()
                             {
                                 self.play_next(-1);
@@ -1031,9 +1095,9 @@ impl eframe::App for HiFiApp {
                             let play_label = if snap.playing { "⏸" } else { "▶" };
                             if ui
                                 .add_sized(
-                                    [play_w, 44.0],
+                                    [btn, btn],
                                     egui::Button::new(
-                                        egui::RichText::new(play_label).size(22.0),
+                                        egui::RichText::new(play_label).size(18.0),
                                     ),
                                 )
                                 .clicked()
@@ -1049,41 +1113,55 @@ impl eframe::App for HiFiApp {
                                 }
                             }
                             if ui
-                                .add_sized([side_w, 40.0], egui::Button::new("⏭"))
+                                .add_sized(
+                                    [btn, btn],
+                                    egui::Button::new(egui::RichText::new("⏭").size(18.0)),
+                                )
                                 .clicked()
                             {
                                 self.play_next(1);
                             }
                         });
-                        // Play modes: sequential / list loop / one / shuffle
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let modes = [
-                                (PlaybackMode::Sequential, tr.t("repeat_seq")),
-                                (PlaybackMode::RepeatAll, tr.t("repeat_all")),
-                                (PlaybackMode::RepeatOne, tr.t("repeat_one")),
-                                (PlaybackMode::Shuffle, tr.t("shuffle")),
-                            ];
-                            for (m, label) in modes {
-                                let selected = self.mode == m;
-                                if ui.selectable_label(selected, label).clicked() {
-                                    self.set_play_mode(m);
+                        // Play modes — larger text, centered as a group.
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let modes = [
+                                    (PlaybackMode::Sequential, tr.t("repeat_seq")),
+                                    (PlaybackMode::RepeatAll, tr.t("repeat_all")),
+                                    (PlaybackMode::RepeatOne, tr.t("repeat_one")),
+                                    (PlaybackMode::Shuffle, tr.t("shuffle")),
+                                ];
+                                for (m, label) in modes {
+                                    let selected = self.mode == m;
+                                    if ui
+                                        .selectable_label(
+                                            selected,
+                                            egui::RichText::new(label).size(14.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.set_play_mode(m);
+                                    }
                                 }
-                            }
-                            if ui.button("A-B").clicked() {
-                                if self.ab_a.is_none() {
-                                    self.ab_a = Some(snap.position_secs);
-                                    self.ab_b = None;
-                                    self.status_line = self.tr().t("ab_a");
-                                } else if self.ab_b.is_none() {
-                                    self.ab_b = Some(snap.position_secs);
-                                    self.status_line = self.tr().t("ab_on");
-                                } else {
-                                    self.ab_a = None;
-                                    self.ab_b = None;
-                                    self.status_line = self.tr().t("ab_off");
+                                if ui
+                                    .button(egui::RichText::new("A-B").size(14.0))
+                                    .clicked()
+                                {
+                                    if self.ab_a.is_none() {
+                                        self.ab_a = Some(snap.position_secs);
+                                        self.ab_b = None;
+                                        self.status_line = self.tr().t("ab_a");
+                                    } else if self.ab_b.is_none() {
+                                        self.ab_b = Some(snap.position_secs);
+                                        self.status_line = self.tr().t("ab_on");
+                                    } else {
+                                        self.ab_a = None;
+                                        self.ab_b = None;
+                                        self.status_line = self.tr().t("ab_off");
+                                    }
                                 }
-                            }
+                            });
                         });
                     },
                 );
@@ -1188,28 +1266,33 @@ impl eframe::App for HiFiApp {
                         );
                     });
                 });
-                ui.add_space(4.0);
-                if ui
-                    .selectable_label(
-                        self.lib_filter == LibFilter::All,
-                        egui::RichText::new(tr.t("all_tracks"))
-                            .color(theme::TEXT_BRIGHT()),
-                    )
-                    .clicked()
-                {
-                    self.lib_filter = LibFilter::All;
-                }
+                ui.add_space(2.0);
                 let fav_n = self.library.tracks.iter().filter(|t| t.rating >= 1).count();
-                if ui
-                    .selectable_label(
-                        self.lib_filter == LibFilter::Favorites,
-                        egui::RichText::new(format!("{} ({})", tr.t("favorites"), fav_n))
-                            .color(theme::TEXT_BRIGHT()),
-                    )
-                    .clicked()
-                {
-                    self.lib_filter = LibFilter::Favorites;
-                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui
+                        .selectable_label(
+                            self.lib_filter == LibFilter::All,
+                            egui::RichText::new(tr.t("all_tracks"))
+                                .color(theme::TEXT_BRIGHT())
+                                .small(),
+                        )
+                        .clicked()
+                    {
+                        self.lib_filter = LibFilter::All;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.lib_filter == LibFilter::Favorites,
+                            egui::RichText::new(format!("{} ({})", tr.t("favorites"), fav_n))
+                                .color(theme::TEXT_BRIGHT())
+                                .small(),
+                        )
+                        .clicked()
+                    {
+                        self.lib_filter = LibFilter::Favorites;
+                    }
+                });
                 ui.separator();
                 let tree = self.library.folder_tree().clone();
                 egui::ScrollArea::both()
@@ -1494,7 +1577,7 @@ impl eframe::App for HiFiApp {
 
         self.poll_lyrics(snap.duration_secs);
 
-        // —— Center: square cover, meters snug below, lyrics take remaining height ——
+        // —— Center: square cover, meters, optional lyrics ——
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -1504,12 +1587,28 @@ impl eframe::App for HiFiApp {
             .show(ctx, |ui| {
                 let avail = ui.available_size();
                 let full_w = avail.x.max(1.0);
-                let meter_h = 82.0_f32;
-                // Square cover: fit width, leave room for meters + wide lyrics.
-                let cover_side = full_w
-                    .min((avail.y - meter_h - 160.0).max(140.0))
-                    .clamp(140.0, 380.0);
-                let lyrics_h = (avail.y - cover_side - meter_h - 14.0).max(140.0);
+                let toggle_h = 22.0_f32;
+                let lyrics_on = self.show_lyrics;
+                let meter_h = if lyrics_on {
+                    82.0_f32
+                } else {
+                    // Fill remaining space below cover when lyrics are hidden.
+                    (avail.y - 200.0 - toggle_h).clamp(120.0, avail.y * 0.55)
+                };
+                let cover_side = if lyrics_on {
+                    full_w
+                        .min((avail.y - meter_h - 160.0).max(140.0))
+                        .clamp(140.0, 380.0)
+                } else {
+                    full_w
+                        .min((avail.y - meter_h - toggle_h - 20.0).max(140.0))
+                        .clamp(140.0, 420.0)
+                };
+                let lyrics_h = if lyrics_on {
+                    (avail.y - cover_side - meter_h - toggle_h - 18.0).max(120.0)
+                } else {
+                    0.0
+                };
 
                 ui.vertical_centered(|ui| {
                     let cover_size = egui::vec2(cover_side, cover_side);
@@ -1538,8 +1637,30 @@ impl eframe::App for HiFiApp {
                     }
                 });
 
-                ui.add_space(4.0);
-                // Wave + VU immediately under cover, full width.
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let label = if self.show_lyrics {
+                        tr.t("lyrics_hide")
+                    } else {
+                        tr.t("lyrics_show")
+                    };
+                    if ui
+                        .small_button(egui::RichText::new(label).size(12.0))
+                        .clicked()
+                    {
+                        self.show_lyrics = !self.show_lyrics;
+                        self.mark_persist();
+                    }
+                });
+
+                ui.add_space(2.0);
+                // Wave + VU — taller when lyrics are off.
+                let wave_h = if lyrics_on {
+                    48.0
+                } else {
+                    (meter_h - 28.0).max(64.0)
+                };
+                let vu_h = if lyrics_on { 16.0 } else { 22.0 };
                 ui.allocate_ui_with_layout(
                     egui::vec2(full_w, meter_h),
                     egui::Layout::top_down(egui::Align::Min),
@@ -1580,7 +1701,7 @@ impl eframe::App for HiFiApp {
                         });
 
                         let (wave_rect, wave_resp) = ui.allocate_exact_size(
-                            egui::vec2(bar_w, 48.0),
+                            egui::vec2(bar_w, wave_h),
                             egui::Sense::click_and_drag(),
                         );
                         let wave_progress = if live {
@@ -1613,13 +1734,15 @@ impl eframe::App for HiFiApp {
 
                         ui.add_space(2.0);
                         let (vu_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(bar_w, 16.0), egui::Sense::hover());
+                            ui.allocate_exact_size(egui::vec2(bar_w, vu_h), egui::Sense::hover());
                         draw_vu_stacked(ui, vu_rect, snap.peak_l, snap.peak_r);
                     },
                 );
 
-                ui.add_space(4.0);
-                self.draw_lyrics_panel(ui, full_w, lyrics_h, snap.position_secs);
+                if lyrics_on && lyrics_h > 0.0 {
+                    ui.add_space(4.0);
+                    self.draw_lyrics_panel(ui, full_w, lyrics_h, snap.position_secs);
+                }
             });
 
         if self.persist_dirty {

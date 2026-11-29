@@ -7,8 +7,10 @@ use std::thread;
 use std::time::Duration;
 
 use super::decoder;
+use super::dsd_out::{self, DopShared, DsdOutputMode};
 use super::dsp::DspSettings;
 use super::output::{OutputDevice, SharedBuffer};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackMode {
@@ -27,6 +29,7 @@ pub enum EngineCommand {
     Seek(f64),
     SetDsp(DspSettings),
     SetMode(PlaybackMode),
+    SetDsdMode(DsdOutputMode),
     Shutdown,
 }
 
@@ -48,6 +51,8 @@ pub struct PlayerSnapshot {
     pub sample_rate: u32,
     pub device_name: String,
     pub exclusive: bool,
+    /// True while playing DoP / DSD bit-perfect path (DSP bypassed).
+    pub dsd_direct: bool,
     pub finished: bool,
     pub peak_l: f32,
     pub peak_r: f32,
@@ -133,27 +138,45 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
         );
     }
 
-    let target_sr = output.sample_rate;
+    let pcm_sr = output.sample_rate;
+    let mut target_sr = pcm_sr;
     let mut mode = PlaybackMode::Sequential;
+    let mut dsd_mode = DsdOutputMode::Pcm;
     let mut current_path: Option<PathBuf> = None;
     let mut duration = 0.0f64;
+    let mut dsd_direct = false;
+    let dop_buf = Arc::new(Mutex::new(DopShared::default()));
+    let dop_running = Arc::new(AtomicBool::new(false));
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
-                EngineCommand::Shutdown => return,
+                EngineCommand::Shutdown => {
+                    dop_running.store(false, Ordering::SeqCst);
+                    return;
+                }
                 EngineCommand::SetMode(m) => mode = m,
+                EngineCommand::SetDsdMode(m) => dsd_mode = m,
                 EngineCommand::SetDsp(settings) => {
                     buffer.lock().dsp.set_settings(settings);
                 }
                 EngineCommand::Pause => {
                     buffer.lock().playing = false;
+                    dop_buf.lock().playing = false;
                 }
                 EngineCommand::Resume => {
-                    let mut b = buffer.lock();
-                    if !b.samples.is_empty() && b.cursor < b.samples.len() {
-                        b.playing = true;
-                        b.finished = false;
+                    if dsd_direct {
+                        let mut d = dop_buf.lock();
+                        if !d.samples.is_empty() && d.cursor < d.samples.len() {
+                            d.playing = true;
+                            d.finished = false;
+                        }
+                    } else {
+                        let mut b = buffer.lock();
+                        if !b.samples.is_empty() && b.cursor < b.samples.len() {
+                            b.playing = true;
+                            b.finished = false;
+                        }
                     }
                 }
                 EngineCommand::Stop => {
@@ -161,19 +184,107 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     b.playing = false;
                     b.cursor = 0;
                     b.finished = false;
+                    let mut d = dop_buf.lock();
+                    d.playing = false;
+                    d.cursor = 0;
+                    d.finished = false;
                 }
                 EngineCommand::Seek(secs) => {
-                    let mut b = buffer.lock();
-                    let frame = (secs.max(0.0) * target_sr as f64) as usize;
-                    b.cursor = (frame * 2).min(b.samples.len().saturating_sub(2));
-                    b.finished = false;
+                    if dsd_direct {
+                        let mut d = dop_buf.lock();
+                        let frame = (secs.max(0.0) * target_sr as f64) as usize;
+                        d.cursor = (frame * 2).min(d.samples.len().saturating_sub(2));
+                        d.finished = false;
+                    } else {
+                        let mut b = buffer.lock();
+                        let frame = (secs.max(0.0) * target_sr as f64) as usize;
+                        b.cursor = (frame * 2).min(b.samples.len().saturating_sub(2));
+                        b.finished = false;
+                    }
                 }
                 EngineCommand::LoadAndPlay(path) => {
+                    // Stop any prior DoP thread.
+                    dop_running.store(false, Ordering::SeqCst);
+                    buffer.lock().playing = false;
+                    dsd_direct = false;
+                    target_sr = pcm_sr;
+
                     snap.lock().status = format!("decoding {}…", path.display());
-                    match decoder::decode_file(&path, target_sr) {
+
+                    // Try DoP bit-perfect path for DSF when mode is Dop.
+                    let dop_try = dsd_out::try_load_dop(&path, dsd_mode);
+                    let used_dop = match dop_try {
+                        Ok(Some(dop)) => {
+                            #[cfg(windows)]
+                            {
+                                // Arm the flag before spawn so the render loop does not exit.
+                                dop_running.store(true, Ordering::SeqCst);
+                                match super::wasapi::start_exclusive_dop_render(
+                                    dop_buf.clone(),
+                                    dop_running.clone(),
+                                    dop.sample_rate,
+                                ) {
+                                    Ok(msg) => {
+                                        {
+                                            let mut d = dop_buf.lock();
+                                            d.samples = dop.samples;
+                                            d.cursor = 0;
+                                            d.playing = true;
+                                            d.finished = false;
+                                        }
+                                        duration = dop.duration_secs;
+                                        current_path = Some(path.clone());
+                                        target_sr = dop.sample_rate;
+                                        dsd_direct = true;
+                                        let mut s = snap.lock();
+                                        s.path = Some(path.clone());
+                                        s.duration_secs = duration;
+                                        s.sample_rate = dop.sample_rate;
+                                        s.error = None;
+                                        s.dsd_direct = true;
+                                        s.exclusive = true;
+                                        s.status = format!(
+                                            "{msg} · DSD{} DoP",
+                                            dop.dsd_rate / 44100
+                                        );
+                                        s.mode = mode;
+                                        // Skip second PCM decode; meters stay quiet in DoP mode.
+                                        s.waveform.clear();
+                                        true
+                                    }
+                                    Err(e) => {
+                                        dop_running.store(false, Ordering::SeqCst);
+                                        snap.lock().status = format!(
+                                            "DoP unavailable ({e:#}); falling back to PCM…"
+                                        );
+                                        false
+                                    }
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let _ = dop;
+                                false
+                            }
+                        }
+                        Ok(None) => false,
+                        Err(e) => {
+                            snap.lock().status =
+                                format!("DoP load failed ({e:#}); falling back to PCM…");
+                            false
+                        }
+                    };
+
+                    if used_dop {
+                        continue;
+                    }
+
+                    match decoder::decode_file(&path, pcm_sr) {
                         Ok(decoded) => {
                             duration = decoded.duration_secs;
                             current_path = Some(path.clone());
+                            target_sr = pcm_sr;
+                            dsd_direct = false;
                             let wave = build_waveform(&decoded.samples, 512);
                             let mut b = buffer.lock();
                             b.samples = decoded.samples;
@@ -183,7 +294,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             let mut s = snap.lock();
                             s.path = Some(path);
                             s.duration_secs = duration;
+                            s.sample_rate = pcm_sr;
                             s.error = None;
+                            s.dsd_direct = false;
                             s.status = "playing".into();
                             s.mode = mode;
                             s.waveform = wave;
@@ -193,6 +306,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             s.error = Some(format!("{e:#}"));
                             s.status = "decode error".into();
                             s.waveform.clear();
+                            s.dsd_direct = false;
                         }
                     }
                 }
@@ -200,37 +314,59 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
         }
 
         {
-            let b = buffer.lock();
-            let pos = (b.cursor as f64 / 2.0) / target_sr as f64;
-            const LIVE_WINDOW_SECS: f64 = 4.0;
-            const LIVE_BINS: usize = 384;
-            let (live, win_start, win_secs) = if b.playing && !b.samples.is_empty() {
-                extract_live_window(
-                    &b.samples,
-                    b.cursor,
-                    target_sr,
-                    LIVE_WINDOW_SECS,
-                    LIVE_BINS,
-                )
+            if dsd_direct {
+                let d = dop_buf.lock();
+                let pos = (d.cursor as f64 / 2.0) / target_sr as f64;
+                let mut s = snap.lock();
+                s.playing = d.playing;
+                s.finished = d.finished;
+                s.position_secs = pos;
+                s.duration_secs = duration;
+                s.path = current_path.clone();
+                s.peak_l = 0.0;
+                s.peak_r = 0.0;
+                s.rms_l = 0.0;
+                s.rms_r = 0.0;
+                s.mode = mode;
+                s.dsd_direct = true;
+                s.live_wave.clear();
+                if d.finished {
+                    s.status = "finished".into();
+                }
             } else {
-                (Vec::new(), 0.0, LIVE_WINDOW_SECS)
-            };
-            let mut s = snap.lock();
-            s.playing = b.playing;
-            s.finished = b.finished;
-            s.position_secs = pos;
-            s.duration_secs = duration;
-            s.path = current_path.clone();
-            s.peak_l = b.dsp.peak_l;
-            s.peak_r = b.dsp.peak_r;
-            s.rms_l = b.dsp.rms_l;
-            s.rms_r = b.dsp.rms_r;
-            s.mode = mode;
-            s.live_wave = live;
-            s.live_window_start = win_start;
-            s.live_window_secs = win_secs;
-            if b.finished {
-                s.status = "finished".into();
+                let b = buffer.lock();
+                let pos = (b.cursor as f64 / 2.0) / target_sr as f64;
+                const LIVE_WINDOW_SECS: f64 = 4.0;
+                const LIVE_BINS: usize = 384;
+                let (live, win_start, win_secs) = if b.playing && !b.samples.is_empty() {
+                    extract_live_window(
+                        &b.samples,
+                        b.cursor,
+                        target_sr,
+                        LIVE_WINDOW_SECS,
+                        LIVE_BINS,
+                    )
+                } else {
+                    (Vec::new(), 0.0, LIVE_WINDOW_SECS)
+                };
+                let mut s = snap.lock();
+                s.playing = b.playing;
+                s.finished = b.finished;
+                s.position_secs = pos;
+                s.duration_secs = duration;
+                s.path = current_path.clone();
+                s.peak_l = b.dsp.peak_l;
+                s.peak_r = b.dsp.peak_r;
+                s.rms_l = b.dsp.rms_l;
+                s.rms_r = b.dsp.rms_r;
+                s.mode = mode;
+                s.dsd_direct = false;
+                s.live_wave = live;
+                s.live_window_start = win_start;
+                s.live_window_secs = win_secs;
+                if b.finished {
+                    s.status = "finished".into();
+                }
             }
         }
 

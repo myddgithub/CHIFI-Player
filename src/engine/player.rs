@@ -30,6 +30,13 @@ pub enum EngineCommand {
     Shutdown,
 }
 
+/// One column of a waveform overview: min/max of a time bucket (mono mix), in [-1, 1].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WaveBin {
+    pub min: f32,
+    pub max: f32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PlayerSnapshot {
     pub playing: bool,
@@ -47,6 +54,8 @@ pub struct PlayerSnapshot {
     pub mode: PlaybackMode,
     pub status: String,
     pub error: Option<String>,
+    /// Full-track waveform overview for the UI (not a live meter).
+    pub waveform: Vec<WaveBin>,
 }
 
 impl Default for PlaybackMode {
@@ -157,6 +166,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         Ok(decoded) => {
                             duration = decoded.duration_secs;
                             current_path = Some(path.clone());
+                            let wave = build_waveform(&decoded.samples, 512);
                             let mut b = buffer.lock();
                             b.samples = decoded.samples;
                             b.cursor = 0;
@@ -168,10 +178,13 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             s.error = None;
                             s.status = "playing".into();
                             s.mode = mode;
+                            s.waveform = wave;
                         }
                         Err(e) => {
-                            snap.lock().error = Some(format!("{e:#}"));
-                            snap.lock().status = "decode error".into();
+                            let mut s = snap.lock();
+                            s.error = Some(format!("{e:#}"));
+                            s.status = "decode error".into();
+                            s.waveform.clear();
                         }
                     }
                 }
@@ -198,4 +211,30 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
         thread::sleep(Duration::from_millis(16));
     }
+}
+
+/// Downsample interleaved stereo f32 into `bins` min/max columns (classic WAV overview).
+fn build_waveform(samples: &[f32], bins: usize) -> Vec<WaveBin> {
+    let frames = samples.len() / 2;
+    if frames == 0 || bins == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![WaveBin { min: 0.0, max: 0.0 }; bins];
+    for (i, bin) in out.iter_mut().enumerate() {
+        let start = i * frames / bins;
+        let end = ((i + 1) * frames / bins).max(start + 1).min(frames);
+        let mut mn = 0.0f32;
+        let mut mx = 0.0f32;
+        for f in start..end {
+            let l = samples[f * 2];
+            let r = samples[f * 2 + 1];
+            let m = 0.5 * (l + r);
+            mn = mn.min(m);
+            mx = mx.max(m);
+        }
+        // Soft boost so quiet tracks remain visible.
+        bin.min = (mn * 1.35).clamp(-1.0, 1.0);
+        bin.max = (mx * 1.35).clamp(-1.0, 1.0);
+    }
+    out
 }

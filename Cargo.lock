@@ -1671,7 +1671,6 @@ dependencies = [
  "rubato",
  "serde",
  "symphonia",
- "thiserror 1.0.69",
  "walkdir",
  "windows 0.58.0",
 ]

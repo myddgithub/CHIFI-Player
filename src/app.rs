@@ -496,7 +496,7 @@ impl HiFiApp {
                 let header_res = ui.horizontal(|ui| {
                     // "+" collapsed, "-" expanded (instead of default triangle).
                     state.show_toggle_button(ui, |ui, openness, response| {
-                        let glyph = if openness >= 0.5 { "−" } else { "+" };
+                        let glyph = if openness >= 0.5 { "-" } else { "+" };
                         ui.painter().text(
                             response.rect.center(),
                             egui::Align2::CENTER_CENTER,

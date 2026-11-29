@@ -27,8 +27,8 @@ fn main() -> eframe::Result<()> {
 
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([960.0, 600.0])
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([1024.0, 680.0])
             .with_title("HiFi Player"),
         ..Default::default()
     };

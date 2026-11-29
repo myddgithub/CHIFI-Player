@@ -24,6 +24,7 @@ pub enum PlaybackMode {
 #[derive(Clone, Debug)]
 pub enum EngineCommand {
     LoadAndPlay(PathBuf),
+    PrimeNext(PathBuf),
     Pause,
     Resume,
     Stop,
@@ -151,6 +152,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut current_path: Option<PathBuf> = None;
     let mut duration = 0.0f64;
     let mut dsd_direct = false;
+    let mut primed_next: Option<(PathBuf, decoder::DecodedTrack, Vec<WaveBin>, SpecGram)> = None;
     let dop_buf = Arc::new(Mutex::new(DopShared::default()));
     let dop_running = Arc::new(AtomicBool::new(false));
     let mut live_spec_cache = SpecGram::empty();
@@ -168,6 +170,30 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::SetDsdMode(m) => dsd_mode = m,
                 EngineCommand::SetDsp(settings) => {
                     buffer.lock().dsp.set_settings(settings);
+                }
+                EngineCommand::PrimeNext(path) => {
+                    if current_path.as_ref() == Some(&path) {
+                        primed_next = None;
+                        continue;
+                    }
+                    let already = primed_next
+                        .as_ref()
+                        .map(|(p, _, _, _)| p == &path)
+                        .unwrap_or(false);
+                    if already {
+                        continue;
+                    }
+                    match decoder::decode_file(&path, pcm_sr) {
+                        Ok(decoded) => {
+                            let wave = build_waveform(&decoded.samples, 512);
+                            let spec =
+                                spectrogram::build_from_stereo(&decoded.samples, 640, 192);
+                            primed_next = Some((path, decoded, wave, spec));
+                        }
+                        Err(_) => {
+                            primed_next = None;
+                        }
+                    }
                 }
                 EngineCommand::Pause => {
                     buffer.lock().playing = false;
@@ -217,6 +243,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     buffer.lock().playing = false;
                     dsd_direct = false;
                     target_sr = pcm_sr;
+                    primed_next = None;
 
                     snap.lock().status = format!("decoding {}…", path.display());
 
@@ -354,6 +381,33 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     s.status = "finished".into();
                 }
             } else {
+                let b = buffer.lock();
+                if b.finished {
+                    drop(b);
+                    if let Some((path, decoded, wave, spec)) = primed_next.take() {
+                        duration = decoded.duration_secs;
+                        current_path = Some(path.clone());
+                        target_sr = pcm_sr;
+                        dsd_direct = false;
+                        let mut b = buffer.lock();
+                        b.samples = decoded.samples;
+                        b.cursor = 0;
+                        b.playing = true;
+                        b.finished = false;
+                        let mut s = snap.lock();
+                        s.path = Some(path);
+                        s.duration_secs = duration;
+                        s.sample_rate = pcm_sr;
+                        s.error = None;
+                        s.dsd_direct = false;
+                        s.finished = false;
+                        s.status = "playing · gapless".into();
+                        s.mode = mode;
+                        s.waveform = wave;
+                        s.spectrogram = spec;
+                        continue;
+                    }
+                }
                 let b = buffer.lock();
                 let pos = (b.cursor as f64 / 2.0) / target_sr as f64;
                 const LIVE_WINDOW_SECS: f64 = 4.0;

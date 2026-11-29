@@ -39,6 +39,7 @@ pub struct HiFiApp {
     dsp: DspSettings,
     query: String,
     selected: Option<usize>,
+    last_snap_path: Option<PathBuf>,
     shuffle: bool,
     mode: PlaybackMode,
     ab_a: Option<f64>,
@@ -182,6 +183,7 @@ impl HiFiApp {
             dsp: DspSettings::default(),
             query: String::new(),
             selected: None,
+            last_snap_path: None,
             shuffle: false,
             mode: PlaybackMode::Sequential,
             ab_a: None,
@@ -330,6 +332,7 @@ impl HiFiApp {
             self.selected = Some(idx);
             self.engine
                 .send(EngineCommand::LoadAndPlay(t.path.clone()));
+            self.prime_following_track();
             // Track title already shown in the bottom bar / cover area.
             self.begin_lyrics_for(&t);
         }
@@ -414,6 +417,53 @@ impl HiFiApp {
         self.mode = mode;
         self.shuffle = matches!(mode, PlaybackMode::Shuffle);
         self.engine.send(EngineCommand::SetMode(mode));
+        self.prime_following_track();
+    }
+
+    fn prime_following_track(&mut self) {
+        let Some(next_idx) = self.next_visible_index(1) else {
+            return;
+        };
+        if let Some(t) = self.library.tracks.get(next_idx) {
+            self.engine.send(EngineCommand::PrimeNext(t.path.clone()));
+        }
+    }
+
+    fn next_visible_index(&self, dir: i32) -> Option<usize> {
+        let indices = self.visible_indices();
+        if indices.is_empty() {
+            return None;
+        }
+        let cur_pos = self
+            .selected
+            .and_then(|s| indices.iter().position(|&i| i == s))
+            .unwrap_or(0);
+        let n = indices.len();
+        let shuffle = self.shuffle || self.mode == PlaybackMode::Shuffle;
+        if shuffle {
+            return None;
+        }
+        let next_pos = if self.mode == PlaybackMode::RepeatOne && dir > 0 {
+            cur_pos
+        } else {
+            let i = cur_pos as isize + dir as isize;
+            if i < 0 {
+                if self.mode == PlaybackMode::RepeatAll {
+                    n - 1
+                } else {
+                    0
+                }
+            } else if i as usize >= n {
+                if self.mode == PlaybackMode::RepeatAll {
+                    0
+                } else {
+                    n - 1
+                }
+            } else {
+                i as usize
+            }
+        };
+        indices.get(next_pos).copied()
     }
 
     fn play_next(&mut self, dir: i32) {
@@ -1220,6 +1270,23 @@ impl eframe::App for HiFiApp {
         self.poll_cover_jobs(ctx);
         self.poll_duration_probes();
         let snap = self.engine.snapshot();
+        if snap.path != self.last_snap_path {
+            self.last_snap_path = snap.path.clone();
+            if let Some(path) = snap.path.as_ref() {
+                if let Some((idx, track)) = self
+                    .library
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .find(|(_, t)| &t.path == path)
+                    .map(|(i, t)| (i, t.clone()))
+                {
+                    self.selected = Some(idx);
+                    self.begin_lyrics_for(&track);
+                    self.prime_following_track();
+                }
+            }
+        }
         // Persist duration learned from playback.
         if let Some(idx) = self.selected {
             if snap.duration_secs > 0.5 {
@@ -1275,6 +1342,11 @@ impl eframe::App for HiFiApp {
                         egui::RichText::new("HiFi Player")
                             .color(theme::TEXT_BRIGHT())
                             .strong(),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .color(theme::TEXT_DIM())
+                            .small(),
                     );
                     ui.add_space(8.0);
                     ui.label(

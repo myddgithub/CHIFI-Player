@@ -7,6 +7,13 @@ use crate::engine::dsp::{DspSettings, EQ_BANDS, EQ_FREQS};
 use crate::engine::{EngineCommand, PlaybackEngine, PlaybackMode};
 use crate::i18n::{Lang, Tr};
 use crate::library::{FolderNode, Library};
+use crate::theme;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    Playlist,
+    Dsp,
+}
 
 pub struct HiFiApp {
     engine: PlaybackEngine,
@@ -28,6 +35,7 @@ pub struct HiFiApp {
     /// Currently selected folder in the tree (`None` = all tracks).
     folder_filter: Option<PathBuf>,
     cover_textures: HashMap<PathBuf, egui::TextureHandle>,
+    right_tab: RightTab,
 }
 
 impl HiFiApp {
@@ -69,6 +77,7 @@ impl HiFiApp {
             font_status,
             folder_filter: None,
             cover_textures: HashMap::new(),
+            right_tab: RightTab::Playlist,
         }
     }
 
@@ -239,7 +248,7 @@ impl HiFiApp {
 
     fn show_folder_tree(ui: &mut egui::Ui, nodes: &[FolderNode], selected: &mut Option<PathBuf>) {
         for node in nodes {
-            let label = format!("{} ({})", node.name, node.track_count);
+            let label = format!("▪ {} ({})", node.name, node.track_count);
             let is_sel = selected
                 .as_ref()
                 .map(|p| paths_eq(p, &node.path))
@@ -263,6 +272,78 @@ impl HiFiApp {
             }
         }
     }
+
+    fn draw_dsp_panel(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        let mut changed = false;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            changed |= ui
+                .add(egui::Slider::new(&mut self.dsp.volume, 0.0..=1.0).text(tr.t("volume")))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut self.dsp.preamp_db, -24.0..=12.0).text(tr.t("preamp")))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut self.dsp.balance, -1.0..=1.0).text(tr.t("balance")))
+                .changed();
+            ui.separator();
+            ui.horizontal(|ui| {
+                changed |= ui.checkbox(&mut self.dsp.eq_on, tr.t("eq")).changed();
+                if ui.button(tr.t("flat")).clicked() {
+                    self.dsp.eq_gains_db = DspSettings::eq_preset_flat();
+                    changed = true;
+                }
+                if ui.button(tr.t("bass")).clicked() {
+                    self.dsp.eq_gains_db = DspSettings::eq_preset_bass();
+                    changed = true;
+                }
+                if ui.button(tr.t("rock")).clicked() {
+                    self.dsp.eq_gains_db = DspSettings::eq_preset_rock();
+                    changed = true;
+                }
+                if ui.button(tr.t("vocal")).clicked() {
+                    self.dsp.eq_gains_db = DspSettings::eq_preset_vocal();
+                    changed = true;
+                }
+            });
+            for i in 0..EQ_BANDS {
+                let label = if EQ_FREQS[i] >= 1000.0 {
+                    format!("{:.0}k", EQ_FREQS[i] / 1000.0)
+                } else {
+                    format!("{:.0}", EQ_FREQS[i])
+                };
+                changed |= ui
+                    .add(egui::Slider::new(&mut self.dsp.eq_gains_db[i], -12.0..=12.0).text(label))
+                    .changed();
+            }
+            ui.separator();
+            changed |= ui.checkbox(&mut self.dsp.crossfeed, tr.t("crossfeed")).changed();
+            if self.dsp.crossfeed {
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut self.dsp.crossfeed_mix, 0.0..=0.7).text(tr.t("xf_mix")),
+                    )
+                    .changed();
+            }
+            changed |= ui.checkbox(&mut self.dsp.surround, tr.t("surround")).changed();
+            changed |= ui.checkbox(&mut self.dsp.compressor, tr.t("compressor")).changed();
+            changed |= ui.checkbox(&mut self.dsp.alc, tr.t("alc")).changed();
+            changed |= ui.checkbox(&mut self.dsp.mono, tr.t("mono")).changed();
+            changed |= ui.checkbox(&mut self.dsp.phase_invert, tr.t("phase")).changed();
+            changed |= ui.checkbox(&mut self.dsp.swap_lr, tr.t("swap_lr")).changed();
+            changed |= ui.checkbox(&mut self.dsp.subsonic, tr.t("subsonic")).changed();
+            changed |= ui.checkbox(&mut self.dsp.ultrasonic, tr.t("ultrasonic")).changed();
+            ui.separator();
+            ui.label(tr.t("output"));
+            ui.checkbox(&mut self.prefer_exclusive, tr.t("prefer_exclusive"));
+            ui.label(egui::RichText::new(self.exclusive_note()).color(theme::TEXT_DIM).small());
+            ui.label(egui::RichText::new(tr.t("b_note")).color(theme::TEXT_DIM).small());
+            if changed {
+                self.apply_dsp();
+            }
+        });
+    }
+
 }
 
 impl eframe::App for HiFiApp {
@@ -290,126 +371,125 @@ impl eframe::App for HiFiApp {
             self.advance_armed = true;
         }
 
-        egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("HiFi Player");
-                ui.label(egui::RichText::new(tr.t("app_subtitle")).weak());
-                ui.separator();
-                ui.label(tr.t("lang"));
-                if ui
-                    .selectable_label(self.lang == Lang::Zh, "中文")
-                    .clicked()
-                {
-                    self.set_lang(Lang::Zh);
-                }
-                if ui
-                    .selectable_label(self.lang == Lang::En, "EN")
-                    .clicked()
-                {
-                    self.set_lang(Lang::En);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(tr.t("import_folder")).clicked() {
-                        self.import_folder();
-                    }
-                    if ui.button(tr.t("import_files")).clicked() {
-                        self.import_files();
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label(tr.t("search"));
-                ui.text_edit_singleline(&mut self.query);
-                ui.label(&self.status_line);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(&self.font_status).small().weak());
-                });
-            });
-        });
-
-        // Cover for now-playing (load before panels that need it)
+        let indices = self
+            .library
+            .filtered(&self.query, self.folder_filter.as_deref());
         let cover_path = self.current_cover_path();
         let cover_tex = cover_path
             .as_ref()
             .and_then(|p| self.cover_texture(ctx, p));
 
+        // —— Top chrome (DarkOne style) ——
+        egui::TopBottomPanel::top("top")
+            .exact_height(36.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+                    .inner_margin(egui::Margin::symmetric(10.0, 6.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("HiFi Player")
+                            .color(theme::TEXT_BRIGHT)
+                            .strong(),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(tr.t("app_subtitle")).color(theme::TEXT_DIM).small());
+                    ui.separator();
+                    if ui
+                        .selectable_label(self.lang == Lang::Zh, "中文")
+                        .clicked()
+                    {
+                        self.set_lang(Lang::Zh);
+                    }
+                    if ui
+                        .selectable_label(self.lang == Lang::En, "EN")
+                        .clicked()
+                    {
+                        self.set_lang(Lang::En);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(tr.t("import_folder")).clicked() {
+                            self.import_folder();
+                        }
+                        if ui.button(tr.t("import_files")).clicked() {
+                            self.import_files();
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.query)
+                                .desired_width(180.0)
+                                .hint_text(tr.t("search")),
+                        );
+                    });
+                });
+            });
+
+        // —— Bottom transport ——
         egui::TopBottomPanel::bottom("bottom")
-            .exact_height(132.0)
+            .exact_height(78.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+            )
             .show(ctx, |ui| {
                 let title = self
                     .selected
                     .and_then(|i| self.library.tracks.get(i))
                     .map(|t| t.title.clone())
-                    .or_else(|| {
-                        snap.path.as_ref().map(|p| {
-                            p.file_name()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| "—".into())
-                        })
-                    })
                     .unwrap_or_else(|| "—".into());
-                let out_mode = if snap.exclusive {
-                    tr.t("exclusive")
-                } else {
-                    tr.t("shared")
-                };
+                let artist = self
+                    .selected
+                    .and_then(|i| self.library.tracks.get(i))
+                    .map(|t| t.display_artist(&tr.t("unknown_artist")))
+                    .unwrap_or_default();
+
                 ui.horizontal(|ui| {
-                    // Cover art
-                    let cover_size = egui::vec2(108.0, 108.0);
-                    if let Some(tex) = cover_tex {
-                        ui.add(egui::Image::new(&tex).fit_to_exact_size(cover_size));
-                    } else {
-                        let (rect, _) = ui.allocate_exact_size(cover_size, egui::Sense::hover());
-                        ui.painter().rect_filled(
-                            rect,
-                            4.0,
-                            egui::Color32::from_rgb(30, 36, 42),
-                        );
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            tr.t("no_cover"),
-                            egui::FontId::proportional(12.0),
-                            egui::Color32::from_rgb(140, 150, 160),
-                        );
-                    }
-                    ui.add_space(10.0);
                     ui.vertical(|ui| {
-                        ui.strong(title);
-                        ui.label(&snap.status);
-                        ui.label(format!(
-                            "{} · {:.0} Hz · {}",
-                            snap.device_name, snap.sample_rate, out_mode
-                        ));
+                        ui.label(
+                            egui::RichText::new(&title)
+                                .size(16.0)
+                                .color(theme::TEXT_BRIGHT)
+                                .strong(),
+                        );
+                        if !artist.is_empty() {
+                            ui.label(egui::RichText::new(artist).color(theme::TEXT_DIM).small());
+                        }
                     });
-                    ui.add_space(12.0);
+                    ui.add_space(16.0);
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
-                            if ui.button("⏮").clicked() {
+                            if ui
+                                .add_sized([28.0, 28.0], egui::Button::new("⏮"))
+                                .clicked()
+                            {
                                 self.play_next(-1);
                             }
-                            if snap.playing {
-                                if ui.button("⏸").clicked() {
+                            let play_label = if snap.playing { "⏸" } else { "▶" };
+                            if ui
+                                .add_sized([36.0, 28.0], egui::Button::new(play_label))
+                                .clicked()
+                            {
+                                if snap.playing {
                                     self.engine.send(EngineCommand::Pause);
-                                }
-                            } else if ui.button("▶").clicked() {
-                                if snap.path.is_some() {
+                                } else if snap.path.is_some() {
                                     self.engine.send(EngineCommand::Resume);
                                 } else if let Some(i) = self.selected {
                                     self.play_index(i);
-                                } else {
-                                    let idxs = self.library.filtered(
-                                        &self.query,
-                                        self.folder_filter.as_deref(),
-                                    );
-                                    if let Some(&i) = idxs.first() {
-                                        self.play_index(i);
-                                    }
+                                } else if let Some(&i) = indices.first() {
+                                    self.play_index(i);
                                 }
                             }
-                            if ui.button("⏭").clicked() {
+                            if ui
+                                .add_sized([28.0, 28.0], egui::Button::new("⏭"))
+                                .clicked()
+                            {
                                 self.play_next(1);
                             }
+                            ui.add_space(6.0);
                             if ui
                                 .selectable_label(self.shuffle, tr.t("shuffle"))
                                 .clicked()
@@ -452,56 +532,82 @@ impl eframe::App for HiFiApp {
                         let mut pos = snap.position_secs as f32;
                         let dur = snap.duration_secs.max(0.001) as f32;
                         ui.horizontal(|ui| {
-                            ui.label(format_time(snap.position_secs));
+                            ui.label(
+                                egui::RichText::new(format_time(snap.position_secs))
+                                    .color(theme::TEXT_DIM)
+                                    .monospace(),
+                            );
                             if ui
-                                .add(egui::Slider::new(&mut pos, 0.0..=dur).show_value(false))
+                                .add(
+                                    egui::Slider::new(&mut pos, 0.0..=dur)
+                                        .show_value(false)
+                                        .trailing_fill(true),
+                                )
                                 .changed()
                             {
                                 self.engine.send(EngineCommand::Seek(pos as f64));
                             }
-                            ui.label(format_time(snap.duration_secs));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(format!(
-                                "RMS L {:.1} dB  R {:.1} dB",
-                                crate::engine::dsp::gain_to_db(snap.rms_l),
-                                crate::engine::dsp::gain_to_db(snap.rms_r)
-                            ));
-                            let (p1, p2) = (snap.peak_l, snap.peak_r);
-                            let w = ui.available_width().max(40.0);
-                            let h = 10.0;
-                            let (rect, _) =
-                                ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::hover());
-                            ui.painter()
-                                .rect_filled(rect, 2.0, egui::Color32::from_rgb(20, 24, 28));
-                            let rw = rect.width() * p1.clamp(0.0, 1.0);
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_size(rect.min, egui::vec2(rw, h / 2.0)),
-                                0.0,
-                                egui::Color32::from_rgb(61, 156, 240),
-                            );
-                            let rw2 = rect.width() * p2.clamp(0.0, 1.0);
-                            ui.painter().rect_filled(
-                                egui::Rect::from_min_size(
-                                    egui::pos2(rect.min.x, rect.min.y + h / 2.0),
-                                    egui::vec2(rw2, h / 2.0),
-                                ),
-                                0.0,
-                                egui::Color32::from_rgb(90, 209, 255),
+                            ui.label(
+                                egui::RichText::new(format_time(snap.duration_secs))
+                                    .color(theme::TEXT_DIM)
+                                    .monospace(),
                             );
                         });
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut vol = self.dsp.volume;
+                        ui.scope(|ui| {
+                            ui.set_width(90.0);
+                            ui.add(
+                                egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false),
+                            );
+                        });
+                        if (vol - self.dsp.volume).abs() > f32::EPSILON {
+                            self.dsp.volume = vol;
+                            self.apply_dsp();
+                        }
+                        ui.label(egui::RichText::new(tr.t("volume")).color(theme::TEXT_DIM).small());
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {:.0} Hz",
+                                snap.device_name, snap.sample_rate
+                            ))
+                            .color(theme::TEXT_DIM)
+                            .small(),
+                        );
                     });
                 });
             });
 
-        egui::SidePanel::left("folders")
-            .default_width(240.0)
+        // —— Left library tree ——
+        egui::SidePanel::left("lib")
+            .default_width(260.0)
             .resizable(true)
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+                    .inner_margin(egui::Margin::same(8.0)),
+            )
             .show(ctx, |ui| {
-                let tr = self.tr();
-                ui.heading(tr.t("folders"));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(tr.t("folders"))
+                            .color(theme::TEXT_BRIGHT)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}", self.library.tracks.len()))
+                                .color(theme::TEXT_DIM)
+                                .small(),
+                        );
+                    });
+                });
+                ui.add_space(4.0);
                 if ui
-                    .selectable_label(self.folder_filter.is_none(), tr.t("all_tracks"))
+                    .selectable_label(self.folder_filter.is_none(), format!("▪ {}", tr.t("all_tracks")))
                     .clicked()
                 {
                     self.folder_filter = None;
@@ -511,158 +617,155 @@ impl eframe::App for HiFiApp {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     Self::show_folder_tree(ui, &tree, &mut self.folder_filter);
                 });
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(egui::RichText::new(&self.status_line).color(theme::TEXT_DIM).small());
+                });
             });
 
-        egui::SidePanel::right("dsp")
-            .default_width(280.0)
+        // —— Right playlist / DSP ——
+        egui::SidePanel::right("right")
+            .default_width(340.0)
+            .resizable(true)
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG_PANEL)
+                    .stroke(egui::Stroke::new(1.0_f32, theme::BORDER))
+                    .inner_margin(egui::Margin::same(8.0)),
+            )
             .show(ctx, |ui| {
-                let tr = self.tr();
-                ui.heading(tr.t("dsp"));
-                let mut changed = false;
-                changed |= ui
-                    .add(egui::Slider::new(&mut self.dsp.volume, 0.0..=1.0).text(tr.t("volume")))
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.dsp.preamp_db, -24.0..=12.0)
-                            .text(tr.t("preamp")),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut self.dsp.balance, -1.0..=1.0).text(tr.t("balance")),
-                    )
-                    .changed();
-
-                ui.separator();
                 ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut self.dsp.eq_on, tr.t("eq")).changed();
-                    if ui.button(tr.t("flat")).clicked() {
-                        self.dsp.eq_gains_db = DspSettings::eq_preset_flat();
-                        changed = true;
+                    if ui
+                        .selectable_label(self.right_tab == RightTab::Playlist, tr.t("playlist"))
+                        .clicked()
+                    {
+                        self.right_tab = RightTab::Playlist;
                     }
-                    if ui.button(tr.t("bass")).clicked() {
-                        self.dsp.eq_gains_db = DspSettings::eq_preset_bass();
-                        changed = true;
-                    }
-                    if ui.button(tr.t("rock")).clicked() {
-                        self.dsp.eq_gains_db = DspSettings::eq_preset_rock();
-                        changed = true;
-                    }
-                    if ui.button(tr.t("vocal")).clicked() {
-                        self.dsp.eq_gains_db = DspSettings::eq_preset_vocal();
-                        changed = true;
+                    if ui
+                        .selectable_label(self.right_tab == RightTab::Dsp, tr.t("dsp_tab"))
+                        .clicked()
+                    {
+                        self.right_tab = RightTab::Dsp;
                     }
                 });
-                for i in 0..EQ_BANDS {
-                    let label = if EQ_FREQS[i] >= 1000.0 {
-                        format!("{:.0}k", EQ_FREQS[i] / 1000.0)
+                ui.separator();
+                match self.right_tab {
+                    RightTab::Playlist => {
+                        ui.label(
+                            egui::RichText::new(tr.tf("tracks_in_folder", indices.len()))
+                                .color(theme::TEXT_DIM)
+                                .small(),
+                        );
+                        let unknown_artist = tr.t("unknown_artist");
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            egui::Grid::new("pl")
+                                .striped(true)
+                                .num_columns(3)
+                                .spacing([8.0, 2.0])
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new("#").color(theme::TEXT_DIM).small());
+                                    ui.label(
+                                        egui::RichText::new(tr.t("title"))
+                                            .color(theme::TEXT_DIM)
+                                            .small(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(tr.t("artist"))
+                                            .color(theme::TEXT_DIM)
+                                            .small(),
+                                    );
+                                    ui.end_row();
+                                    for (row, &idx) in indices.iter().enumerate() {
+                                        let title = self.library.tracks[idx].title.clone();
+                                        let artist =
+                                            self.library.tracks[idx].display_artist(&unknown_artist);
+                                        let selected = self.selected == Some(idx);
+                                        let num = egui::RichText::new(format!("{}", row + 1))
+                                            .color(if selected {
+                                                theme::TEXT_BRIGHT
+                                            } else {
+                                                theme::TEXT_DIM
+                                            });
+                                        if ui.selectable_label(selected, num).clicked() {
+                                            self.play_index(idx);
+                                        }
+                                        let title_r = egui::RichText::new(title).color(
+                                            if selected {
+                                                theme::TEXT_BRIGHT
+                                            } else {
+                                                theme::TEXT
+                                            },
+                                        );
+                                        if ui.selectable_label(selected, title_r).clicked() {
+                                            self.play_index(idx);
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(artist).color(theme::TEXT_DIM),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    }
+                    RightTab::Dsp => {
+                        self.draw_dsp_panel(ui);
+                    }
+                }
+            });
+
+        // —— Center: large cover (DarkOne focal area) ——
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::BG)
+                    .inner_margin(egui::Margin::same(12.0)),
+            )
+            .show(ctx, |ui| {
+                let avail = ui.available_size();
+                let side = avail.x.min(avail.y) - 8.0;
+                let side = side.clamp(180.0, 720.0);
+                ui.vertical_centered(|ui| {
+                    ui.add_space(((avail.y - side).max(0.0)) * 0.5);
+                    let cover_size = egui::vec2(side, side);
+                    if let Some(tex) = cover_tex {
+                        ui.add(
+                            egui::Image::new(&tex)
+                                .fit_to_exact_size(cover_size)
+                                .rounding(egui::Rounding::same(2.0)),
+                        );
                     } else {
-                        format!("{:.0}", EQ_FREQS[i])
-                    };
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.dsp.eq_gains_db[i], -12.0..=12.0)
-                                .text(label),
-                        )
-                        .changed();
-                }
-
-                ui.separator();
-                changed |= ui
-                    .checkbox(&mut self.dsp.crossfeed, tr.t("crossfeed"))
-                    .changed();
-                if self.dsp.crossfeed {
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut self.dsp.crossfeed_mix, 0.0..=0.7)
-                                .text(tr.t("xf_mix")),
-                        )
-                        .changed();
-                }
-                changed |= ui
-                    .checkbox(&mut self.dsp.surround, tr.t("surround"))
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut self.dsp.compressor, tr.t("compressor"))
-                    .changed();
-                changed |= ui.checkbox(&mut self.dsp.alc, tr.t("alc")).changed();
-                changed |= ui.checkbox(&mut self.dsp.mono, tr.t("mono")).changed();
-                changed |= ui
-                    .checkbox(&mut self.dsp.phase_invert, tr.t("phase"))
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut self.dsp.swap_lr, tr.t("swap_lr"))
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut self.dsp.subsonic, tr.t("subsonic"))
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut self.dsp.ultrasonic, tr.t("ultrasonic"))
-                    .changed();
-
-                ui.separator();
-                ui.label(tr.t("output"));
-                ui.checkbox(&mut self.prefer_exclusive, tr.t("prefer_exclusive"));
-                ui.label(egui::RichText::new(self.exclusive_note()).small().weak());
-                ui.label(egui::RichText::new(tr.t("b_note")).small().weak());
-
-                if changed {
-                    self.apply_dsp();
-                }
-            });
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let tr = self.tr();
-            let indices = self
-                .library
-                .filtered(&self.query, self.folder_filter.as_deref());
-            ui.horizontal(|ui| {
-                ui.heading(tr.tf("library", self.library.tracks.len()));
-                ui.label(egui::RichText::new(tr.tf("tracks_in_folder", indices.len())).weak());
-            });
-            if let Some(ref folder) = self.folder_filter {
-                ui.label(egui::RichText::new(folder.to_string_lossy()).small().weak());
-            }
-            let unknown_artist = tr.t("unknown_artist");
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                egui::Grid::new("tracks")
-                    .striped(true)
-                    .num_columns(4)
-                    .show(ui, |ui| {
-                        ui.strong("#");
-                        ui.strong(tr.t("title"));
-                        ui.strong(tr.t("artist"));
-                        ui.strong(tr.t("folder"));
-                        ui.end_row();
-                        for (row, &idx) in indices.iter().enumerate() {
-                            let title = self.library.tracks[idx].title.clone();
-                            let artist = self.library.tracks[idx].display_artist(&unknown_artist);
-                            let folder = {
-                                let f = &self.library.tracks[idx].folder;
-                                if f.is_empty() {
-                                    tr.t("local")
-                                } else {
-                                    shorten(f, 48)
-                                }
-                            };
-                            let selected = self.selected == Some(idx);
-                            if ui
-                                .selectable_label(selected, format!("{}", row + 1))
-                                .clicked()
-                            {
-                                self.play_index(idx);
-                            }
-                            if ui.selectable_label(selected, title).clicked() {
-                                self.play_index(idx);
-                            }
-                            ui.label(artist);
-                            ui.label(folder);
-                            ui.end_row();
+                        let (rect, _) =
+                            ui.allocate_exact_size(cover_size, egui::Sense::hover());
+                        ui.painter().rect_filled(rect, 2.0, theme::BG_RAISED);
+                        ui.painter().rect_stroke(
+                            rect,
+                            2.0,
+                            egui::Stroke::new(1.0_f32, theme::BORDER),
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            tr.t("no_cover"),
+                            egui::FontId::proportional(16.0),
+                            theme::TEXT_DIM,
+                        );
+                    }
+                    if let Some(i) = self.selected {
+                        if let Some(t) = self.library.tracks.get(i) {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new(&t.title)
+                                    .size(18.0)
+                                    .color(theme::TEXT_BRIGHT)
+                                    .strong(),
+                            );
+                            ui.label(
+                                egui::RichText::new(t.display_artist(&tr.t("unknown_artist")))
+                                    .color(theme::TEXT_DIM),
+                            );
                         }
-                    });
+                    }
+                });
             });
-        });
 
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
@@ -671,6 +774,7 @@ impl eframe::App for HiFiApp {
         self.engine.send(EngineCommand::Shutdown);
     }
 }
+
 
 fn format_time(secs: f64) -> String {
     if !secs.is_finite() || secs < 0.0 {

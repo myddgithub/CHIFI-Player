@@ -543,13 +543,19 @@ impl HiFiApp {
     fn play_index(&mut self, idx: usize) {
         if let Some(t) = self.library.tracks.get(idx).cloned() {
             self.selected = Some(idx);
-            self.status_line = format!("▶ {}", t.title);
+            let name = t
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| t.title.clone());
+            self.status_line = format!("▶ 发送播放: {name}");
             self.engine
                 .send(EngineCommand::LoadAndPlay(t.path.clone()));
             // Defer gapless prime so LoadAndPlay is not followed by another full decode
             // in the same engine burst (keeps "click → sound" snappy).
-            // Track title already shown in the bottom bar / cover area.
             self.begin_lyrics_for(&t);
+        } else {
+            self.status_line = format!("▶ 无效曲目索引 {idx}");
         }
     }
 
@@ -1825,23 +1831,23 @@ impl eframe::App for HiFiApp {
                                 .color(egui::Color32::from_rgb(255, 120, 100))
                                 .strong(),
                         );
-                    } else if !snap.status.is_empty() {
+                    } else {
+                        // Prefer local click feedback while engine is still on idle "ready".
+                        let idle = snap.status.contains("engine ready")
+                            || snap.status.contains("click a track");
+                        let text = if idle && !self.status_line.is_empty() {
+                            self.status_line.as_str()
+                        } else if !snap.status.is_empty() {
+                            snap.status.as_str()
+                        } else if !self.status_line.is_empty() {
+                            self.status_line.as_str()
+                        } else {
+                            "—"
+                        };
                         ui.label(
-                            egui::RichText::new(&snap.status)
+                            egui::RichText::new(text)
                                 .color(theme::TEXT_BRIGHT())
                                 .strong(),
-                        );
-                    } else if !self.status_line.is_empty() {
-                        ui.label(
-                            egui::RichText::new(&self.status_line)
-                                .color(theme::TEXT())
-                                .small(),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new("—")
-                                .color(theme::TEXT_DIM())
-                                .small(),
                         );
                     }
                 });
@@ -2317,15 +2323,24 @@ impl eframe::App for HiFiApp {
                                         "—:—".into()
                                     };
                                     let selected = self.selected == Some(idx);
-                                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                                    // One interactive rect for the whole row. Paint text with
+                                    // painter (not Labels) so nested widgets cannot steal clicks.
+                                    let row_id = ui.id().with("pl_row").with(idx);
+                                    let (row_rect, _) = ui.allocate_exact_size(
                                         egui::vec2(ui.available_width(), row_h),
-                                        egui::Sense::click(),
+                                        egui::Sense::hover(),
                                     );
-                                    if selected {
+                                    let row_resp =
+                                        ui.interact(row_rect, row_id, egui::Sense::click());
+                                    if selected || row_resp.hovered() {
                                         ui.painter().rect_filled(
                                             row_rect,
                                             0.0,
-                                            theme::palette().bg_selected,
+                                            if selected {
+                                                theme::palette().bg_selected
+                                            } else {
+                                                theme::BG_RAISED()
+                                            },
                                         );
                                     }
                                     row_resp.context_menu(|ui| {
@@ -2353,35 +2368,34 @@ impl eframe::App for HiFiApp {
                                         )
                                     };
 
-                                    let put_left =
-                                        |ui: &mut egui::Ui,
-                                         rect: egui::Rect,
-                                         widget: egui::Label| {
-                                            ui.allocate_new_ui(
-                                                egui::UiBuilder::new()
-                                                    .max_rect(rect)
-                                                    .layout(egui::Layout::left_to_right(
-                                                        egui::Align::Center,
-                                                    )),
-                                                |ui| {
-                                                    ui.set_min_width(rect.width());
-                                                    ui.set_max_width(rect.width());
-                                                    ui.add(widget)
-                                                },
-                                            )
-                                            .inner
+                                    let paint_left = |ui: &mut egui::Ui,
+                                                     rect: egui::Rect,
+                                                     text: &str,
+                                                     color: egui::Color32,
+                                                     size: f32,
+                                                     mono: bool| {
+                                        let font = if mono {
+                                            egui::FontId::monospace(size)
+                                        } else {
+                                            egui::FontId::proportional(size)
                                         };
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 2.0, rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            text,
+                                            font,
+                                            color,
+                                        );
+                                    };
 
                                     // #
-                                    put_left(
+                                    paint_left(
                                         ui,
                                         cell(x, num_w),
-                                        egui::Label::new(
-                                            egui::RichText::new(format!("{:>3}", row + 1))
-                                                .color(theme::TEXT_DIM())
-                                                .monospace()
-                                                .small(),
-                                        ),
+                                        &format!("{:>3}", row + 1),
+                                        theme::TEXT_DIM(),
+                                        11.0,
+                                        true,
                                     );
                                     x += num_w + gap;
                                     ui.painter().vline(
@@ -2391,29 +2405,14 @@ impl eframe::App for HiFiApp {
                                     );
 
                                     // Title
-                                    let title_resp = put_left(
+                                    paint_left(
                                         ui,
                                         cell(x, title_w),
-                                        egui::Label::new(
-                                            egui::RichText::new(&title)
-                                                .color(theme::TEXT_BRIGHT()),
-                                        )
-                                        .truncate()
-                                        .sense(egui::Sense::click()),
+                                        &title,
+                                        theme::TEXT_BRIGHT(),
+                                        13.0,
+                                        false,
                                     );
-                                    if title_resp.clicked() || row_resp.clicked() {
-                                        play_clicked = Some(idx);
-                                    }
-                                    title_resp.context_menu(|ui| {
-                                        if ui.button(&album_fav_add).clicked() {
-                                            album_fav_toggle = Some((idx, true));
-                                            ui.close_menu();
-                                        }
-                                        if ui.button(&album_fav_clear).clicked() {
-                                            album_fav_toggle = Some((idx, false));
-                                            ui.close_menu();
-                                        }
-                                    });
                                     x += title_w + gap;
                                     ui.painter().vline(
                                         x - gap * 0.5,
@@ -2422,15 +2421,13 @@ impl eframe::App for HiFiApp {
                                     );
 
                                     // Artist
-                                    put_left(
+                                    paint_left(
                                         ui,
                                         cell(x, artist_w),
-                                        egui::Label::new(
-                                            egui::RichText::new(&artist)
-                                                .color(theme::TEXT())
-                                                .small(),
-                                        )
-                                        .truncate(),
+                                        &artist,
+                                        theme::TEXT(),
+                                        12.0,
+                                        false,
                                     );
                                     x += artist_w + gap;
                                     ui.painter().vline(
@@ -2439,10 +2436,12 @@ impl eframe::App for HiFiApp {
                                         egui::Stroke::new(1.0_f32, theme::BORDER()),
                                     );
 
-                                    // Stars + album-favorite button
+                                    // Stars + album-favorite (only interactive sub-widgets)
+                                    let star_rect = cell(x, star_w);
+                                    let mut star_clicked = false;
                                     ui.allocate_new_ui(
                                         egui::UiBuilder::new()
-                                            .max_rect(cell(x, star_w))
+                                            .max_rect(star_rect)
                                             .layout(egui::Layout::left_to_right(
                                                 egui::Align::Center,
                                             )),
@@ -2468,10 +2467,12 @@ impl eframe::App for HiFiApp {
                                                     )
                                                     .on_hover_text(&rate_hint);
                                                 if r.clicked() {
+                                                    star_clicked = true;
                                                     let next = if rating == s { 0 } else { s };
                                                     rating_set = Some((idx, next));
                                                 }
                                                 if r.secondary_clicked() {
+                                                    star_clicked = true;
                                                     album_rating_set = Some((idx, s));
                                                 }
                                             }
@@ -2486,9 +2487,11 @@ impl eframe::App for HiFiApp {
                                                 )
                                                 .on_hover_text(&album_fav_add);
                                             if alb.clicked() {
+                                                star_clicked = true;
                                                 album_fav_toggle = Some((idx, true));
                                             }
                                             if alb.secondary_clicked() {
+                                                star_clicked = true;
                                                 album_fav_toggle = Some((idx, false));
                                             }
                                         },
@@ -2511,6 +2514,15 @@ impl eframe::App for HiFiApp {
                                         egui::FontId::monospace(11.0),
                                         theme::TEXT_DIM(),
                                     );
+
+                                    // Play on row click outside the star column.
+                                    let click_on_stars = row_resp
+                                        .interact_pointer_pos()
+                                        .map(|p| star_rect.contains(p))
+                                        .unwrap_or(false);
+                                    if row_resp.clicked() && !star_clicked && !click_on_stars {
+                                        play_clicked = Some(idx);
+                                    }
                                 }
                             });
                         if let Some(idx) = play_clicked {

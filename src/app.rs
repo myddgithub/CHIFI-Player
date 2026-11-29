@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use crate::cover;
 use crate::engine::dsp::{DspSettings, EQ_BANDS, EQ_FREQS};
 use crate::engine::{EngineCommand, PlaybackEngine, PlaybackMode};
+use crate::fonts::{self, FontLoadRx};
 use crate::i18n::{Lang, Tr};
 use crate::library::{FolderNode, Library};
 use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
@@ -50,9 +51,13 @@ pub struct HiFiApp {
     dsd_mode: crate::engine::dsd_out::DsdOutputMode,
     #[allow(dead_code)]
     exclusive_note_raw: String,
+    exclusive_probe_rx: Option<mpsc::Receiver<String>>,
     advance_armed: bool,
     lang: Lang,
     font_status: String,
+    font_load_rx: Option<FontLoadRx>,
+    /// Cached ASIO registry / cpal device names (settings panel; avoid per-frame enum).
+    asio_cache: Option<(Vec<String>, Vec<crate::engine::dsd_out::AsioDriverInfo>)>,
     /// Library sidebar filter: all / favorites / folder.
     lib_filter: LibFilter,
     cover_textures: HashMap<PathBuf, egui::TextureHandle>,
@@ -114,22 +119,38 @@ impl HiFiApp {
         } else {
             tr.tf("library_restored", library.tracks.len())
         };
-        let exclusive_note_raw = {
+        // WASAPI exclusive probe can hang for a long time on some ASIO/DAC stacks —
+        // never do it on the UI thread before the first frame.
+        let exclusive_probe_rx = {
             #[cfg(windows)]
             {
-                match crate::engine::wasapi::probe_exclusive_default() {
-                    Ok(info) => info.message,
-                    Err(e) => format!("Exclusive probe failed: {e:#}"),
-                }
+                let (tx, rx) = mpsc::channel();
+                std::thread::Builder::new()
+                    .name("wasapi-probe".into())
+                    .spawn(move || {
+                        let msg = match crate::engine::wasapi::probe_exclusive_default() {
+                            Ok(info) => info.message,
+                            Err(e) => format!("Exclusive probe failed: {e:#}"),
+                        };
+                        let _ = tx.send(msg);
+                    })
+                    .ok();
+                Some(rx)
             }
             #[cfg(not(windows))]
             {
-                String::new()
+                let _ = ();
+                None
             }
+        };
+        let font_load_rx = if font_name.is_none() {
+            Some(fonts::start_cjk_font_load())
+        } else {
+            None
         };
         let font_status = match font_name {
             Some(n) => tr.tf("font_ok", n),
-            None => tr.t("font_missing"),
+            None => tr.t("font_loading"),
         };
         let (cover_resolve_tx, cover_resolve_rx) = mpsc::channel();
         let (cover_decode_tx, cover_decode_rx) = mpsc::channel();
@@ -149,10 +170,13 @@ impl HiFiApp {
             prefer_exclusive: false,
             show_lyrics,
             dsd_mode,
-            exclusive_note_raw,
+            exclusive_note_raw: String::new(),
+            exclusive_probe_rx,
             advance_armed: true,
             lang,
             font_status,
+            font_load_rx,
+            asio_cache: None,
             lib_filter: LibFilter::All,
             cover_textures: HashMap::new(),
             cover_miss: HashSet::new(),
@@ -209,12 +233,31 @@ impl HiFiApp {
     fn exclusive_note(&self) -> String {
         #[cfg(windows)]
         {
-            self.exclusive_note_raw.clone()
+            if !self.exclusive_note_raw.is_empty() {
+                self.exclusive_note_raw.clone()
+            } else if self.exclusive_probe_rx.is_some() {
+                self.tr().t("exclusive_probing")
+            } else {
+                String::new()
+            }
         }
         #[cfg(not(windows))]
         {
             self.tr().t("exclusive_win_only")
         }
+    }
+
+    fn ensure_asio_cache(&mut self) {
+        if self.asio_cache.is_some() {
+            return;
+        }
+        let cpal = if crate::engine::output::asio_feature_enabled() {
+            crate::engine::output::list_asio_cpal_devices()
+        } else {
+            Vec::new()
+        };
+        let drivers = crate::engine::dsd_out::list_asio_drivers();
+        self.asio_cache = Some((cpal, drivers));
     }
 
     fn play_index(&mut self, idx: usize) {
@@ -785,9 +828,10 @@ impl HiFiApp {
             ui.label(bright(&tr.t("dsd_dop_hint")).small());
             ui.add_space(4.0);
             ui.label(bright(&tr.t("asio_drivers")));
+            self.ensure_asio_cache();
+            let (cpal_asio, asio) = self.asio_cache.clone().unwrap_or_default();
             if crate::engine::output::asio_feature_enabled() {
                 ui.label(bright(&tr.t("asio_build_yes")).small());
-                let cpal_asio = crate::engine::output::list_asio_cpal_devices();
                 if !cpal_asio.is_empty() {
                     ui.label(bright(&tr.t("asio_cpal_devs")).small());
                     for n in &cpal_asio {
@@ -797,7 +841,6 @@ impl HiFiApp {
             } else {
                 ui.label(bright(&tr.t("asio_build_no")).small());
             }
-            let asio = crate::engine::dsd_out::list_asio_drivers();
             if asio.is_empty() {
                 ui.label(bright(&tr.t("asio_none")).small());
             } else {
@@ -925,6 +968,33 @@ impl HiFiApp {
 
 impl eframe::App for HiFiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Apply CJK font when background read finishes (keeps first paint instant).
+        if let Some(rx) = self.font_load_rx.take() {
+            match rx.try_recv() {
+                Ok(loaded) => {
+                    let name = fonts::apply_cjk_font(ctx, loaded);
+                    let tr = self.tr();
+                    self.font_status = tr.tf("font_ok", name);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.font_load_rx = Some(rx);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let tr = self.tr();
+                    self.font_status = tr.t("font_missing");
+                }
+            }
+        }
+        if let Some(rx) = self.exclusive_probe_rx.take() {
+            match rx.try_recv() {
+                Ok(msg) => self.exclusive_note_raw = msg,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.exclusive_probe_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
         self.poll_cover_jobs(ctx);
         let snap = self.engine.snapshot();
         let tr = self.tr();

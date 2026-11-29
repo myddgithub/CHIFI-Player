@@ -143,7 +143,9 @@ fn zh(key: &str) -> &str {
         "local" => "本地",
         "audio_filter" => "音频",
         "font_ok" => "已加载中文字体：{0}",
+        "font_loading" => "正在后台加载中文字体…",
         "font_missing" => "未找到系统中文字体，中文可能显示为 □",
+        "exclusive_probing" => "正在检测 WASAPI 独占模式…",
         "exclusive_win_only" => "WASAPI 独占仅 Windows 可用；当前为共享输出（cpal）。",
         _ => key,
     }
@@ -245,7 +247,9 @@ fn en(key: &str) -> &str {
         "local" => "Local",
         "audio_filter" => "Audio",
         "font_ok" => "CJK font loaded: {0}",
+        "font_loading" => "Loading CJK font in background…",
         "font_missing" => "No system CJK font found; Chinese may show as □",
+        "exclusive_probing" => "Probing WASAPI exclusive…",
         "exclusive_win_only" => "WASAPI Exclusive is Windows-only; this build uses shared output (cpal).",
         _ => key,
     }

@@ -13,8 +13,10 @@ mod theme;
 use app::HiFiApp;
 use engine::dsp::DspSettings;
 use engine::{EngineCommand, PlaybackEngine};
+use std::time::Instant;
 
 fn main() -> eframe::Result<()> {
+    let t0 = Instant::now();
     let engine = match PlaybackEngine::start() {
         Ok(e) => e,
         Err(e) => {
@@ -22,6 +24,7 @@ fn main() -> eframe::Result<()> {
             std::process::exit(1);
         }
     };
+    eprintln!("engine start {} ms", t0.elapsed().as_millis());
 
     engine.send(EngineCommand::SetDsp(DspSettings::default()));
 
@@ -33,13 +36,14 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    // Do NOT load multi‑MB CJK fonts in the creation callback — that blocks the
+    // first window paint for a minute+ on some PCs (font I/O + Defender).
     eframe::run_native(
         "HiFi Player",
         native_options,
-        Box::new(|cc| {
-            let font_name = fonts::install_cjk_fonts(&cc.egui_ctx);
-            let app = HiFiApp::new(engine, font_name);
-            // Apply restored (or default) theme after fonts are installed.
+        Box::new(move |cc| {
+            eprintln!("window create {} ms", t0.elapsed().as_millis());
+            let app = HiFiApp::new(engine, None);
             theme::apply(&cc.egui_ctx, app.theme_id);
             Ok(Box::new(app))
         }),

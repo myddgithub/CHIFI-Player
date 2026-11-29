@@ -69,6 +69,21 @@ impl DspSettings {
     pub fn eq_preset_vocal() -> [f32; EQ_BANDS] {
         [-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 3.0, 1.0, 0.0, -1.0]
     }
+
+    /// Classical: gentle lows, slightly restrained top end.
+    pub fn eq_preset_classical() -> [f32; EQ_BANDS] {
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.5, -2.0, -2.5, -3.0]
+    }
+
+    /// Jazz: warm bass, lifted presence, soft air.
+    pub fn eq_preset_jazz() -> [f32; EQ_BANDS] {
+        [2.0, 1.5, 0.5, 1.0, 2.0, 2.5, 1.5, 0.5, 1.5, 2.0]
+    }
+
+    /// Pop: mild V-curve — punchy lows and sparkle on top.
+    pub fn eq_preset_pop() -> [f32; EQ_BANDS] {
+        [3.5, 2.5, 0.5, -1.0, -1.5, -1.0, 0.5, 2.0, 3.0, 3.5]
+    }
 }
 
 #[derive(Clone, Copy)]

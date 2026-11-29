@@ -6,6 +6,7 @@ mod engine;
 mod fonts;
 mod i18n;
 mod library;
+mod lyrics;
 mod persist;
 mod theme;
 

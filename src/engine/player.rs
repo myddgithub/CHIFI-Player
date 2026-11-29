@@ -30,11 +30,13 @@ pub enum EngineCommand {
     Shutdown,
 }
 
-/// One column of a waveform overview: min/max of a time bucket (mono mix), in [-1, 1].
+/// One column of a stereo waveform overview: L/R min/max of a time bucket, in [-1, 1].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WaveBin {
-    pub min: f32,
-    pub max: f32,
+    pub l_min: f32,
+    pub l_max: f32,
+    pub r_min: f32,
+    pub r_max: f32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -54,10 +56,12 @@ pub struct PlayerSnapshot {
     pub mode: PlaybackMode,
     pub status: String,
     pub error: Option<String>,
-    /// Full-track waveform overview for the UI (not a live meter).
+    /// Full-track stereo waveform overview for the UI (not a live meter).
     pub waveform: Vec<WaveBin>,
-    /// Live mono samples around the playhead for an animated scope (≈256 points).
-    pub live_wave: Vec<f32>,
+    /// Live left-channel samples around the playhead (≈256 points).
+    pub live_wave_l: Vec<f32>,
+    /// Live right-channel samples around the playhead.
+    pub live_wave_r: Vec<f32>,
 }
 
 impl Default for PlaybackMode {
@@ -195,10 +199,10 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
         {
             let b = buffer.lock();
-            let live = if b.playing && !b.samples.is_empty() {
-                extract_live_wave(&b.samples, b.cursor, 256)
+            let (live_l, live_r) = if b.playing && !b.samples.is_empty() {
+                extract_live_wave_stereo(&b.samples, b.cursor, 256)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             let mut s = snap.lock();
             s.playing = b.playing;
@@ -211,7 +215,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             s.rms_l = b.dsp.rms_l;
             s.rms_r = b.dsp.rms_r;
             s.mode = mode;
-            s.live_wave = live;
+            s.live_wave_l = live_l;
+            s.live_wave_r = live_r;
             if b.finished {
                 s.status = "finished".into();
             }
@@ -221,11 +226,15 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     }
 }
 
-/// Mono window around the play cursor for a live oscilloscope strip.
-fn extract_live_wave(samples: &[f32], cursor: usize, points: usize) -> Vec<f32> {
+/// Stereo window around the play cursor for dual live oscilloscope strips.
+fn extract_live_wave_stereo(
+    samples: &[f32],
+    cursor: usize,
+    points: usize,
+) -> (Vec<f32>, Vec<f32>) {
     let frames = samples.len() / 2;
     if frames == 0 || points == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let cur_frame = (cursor / 2).min(frames.saturating_sub(1));
     let window = (frames.min(2400)).max(points);
@@ -234,47 +243,60 @@ fn extract_live_wave(samples: &[f32], cursor: usize, points: usize) -> Vec<f32> 
     let end = (start + window).min(frames);
     let start = end.saturating_sub(window);
     let span = (end - start).max(1);
-    let mut out = Vec::with_capacity(points);
+    let mut out_l = Vec::with_capacity(points);
+    let mut out_r = Vec::with_capacity(points);
     for i in 0..points {
         let f0 = start + i * span / points;
         let f1 = (start + (i + 1) * span / points).max(f0 + 1).min(frames);
-        let mut acc = 0.0f32;
+        let mut acc_l = 0.0f32;
+        let mut acc_r = 0.0f32;
         let mut n = 0u32;
         for f in f0..f1 {
-            acc += 0.5 * (samples[f * 2] + samples[f * 2 + 1]);
+            acc_l += samples[f * 2];
+            acc_r += samples[f * 2 + 1];
             n += 1;
         }
-        out.push(if n > 0 {
-            (acc / n as f32 * 1.5).clamp(-1.0, 1.0)
+        let (l, r) = if n > 0 {
+            (
+                (acc_l / n as f32 * 1.5).clamp(-1.0, 1.0),
+                (acc_r / n as f32 * 1.5).clamp(-1.0, 1.0),
+            )
         } else {
-            0.0
-        });
+            (0.0, 0.0)
+        };
+        out_l.push(l);
+        out_r.push(r);
     }
-    out
+    (out_l, out_r)
 }
 
-/// Downsample interleaved stereo f32 into `bins` min/max columns (classic WAV overview).
+/// Downsample interleaved stereo f32 into `bins` L/R min/max columns.
 fn build_waveform(samples: &[f32], bins: usize) -> Vec<WaveBin> {
     let frames = samples.len() / 2;
     if frames == 0 || bins == 0 {
         return Vec::new();
     }
-    let mut out = vec![WaveBin { min: 0.0, max: 0.0 }; bins];
+    let mut out = vec![WaveBin::default(); bins];
     for (i, bin) in out.iter_mut().enumerate() {
         let start = i * frames / bins;
         let end = ((i + 1) * frames / bins).max(start + 1).min(frames);
-        let mut mn = 0.0f32;
-        let mut mx = 0.0f32;
+        let mut l_mn = 0.0f32;
+        let mut l_mx = 0.0f32;
+        let mut r_mn = 0.0f32;
+        let mut r_mx = 0.0f32;
         for f in start..end {
             let l = samples[f * 2];
             let r = samples[f * 2 + 1];
-            let m = 0.5 * (l + r);
-            mn = mn.min(m);
-            mx = mx.max(m);
+            l_mn = l_mn.min(l);
+            l_mx = l_mx.max(l);
+            r_mn = r_mn.min(r);
+            r_mx = r_mx.max(r);
         }
         // Soft boost so quiet tracks remain visible.
-        bin.min = (mn * 1.35).clamp(-1.0, 1.0);
-        bin.max = (mx * 1.35).clamp(-1.0, 1.0);
+        bin.l_min = (l_mn * 1.35).clamp(-1.0, 1.0);
+        bin.l_max = (l_mx * 1.35).clamp(-1.0, 1.0);
+        bin.r_min = (r_mn * 1.35).clamp(-1.0, 1.0);
+        bin.r_max = (r_mx * 1.35).clamp(-1.0, 1.0);
     }
     out
 }

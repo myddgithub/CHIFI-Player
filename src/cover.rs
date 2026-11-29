@@ -1,4 +1,4 @@
-//! Auto-discover album art: folder sidecar images, then embedded metadata visuals.
+//! Album art: fast sidecar lookup at import; embedded art resolved lazily on play.
 
 use anyhow::{anyhow, Result};
 use std::collections::hash_map::DefaultHasher;
@@ -34,23 +34,22 @@ const SIDE_CAR_NAMES: &[&str] = &[
     "Front.jpg",
 ];
 
-/// Resolve cover for a track: sidecar in folder first, else embedded art cached to disk.
-pub fn resolve_cover(track_path: &Path) -> Option<PathBuf> {
-    let folder = track_path.parent()?;
-    if let Some(p) = find_sidecar(folder) {
-        return Some(p);
-    }
-    extract_embedded_to_cache(track_path, folder).ok().flatten()
-}
-
-pub fn find_sidecar(folder: &Path) -> Option<PathBuf> {
+/// Fast path for import: only known filenames via `is_file` (no directory scan, no decode).
+pub fn find_sidecar_fast(folder: &Path) -> Option<PathBuf> {
     for name in SIDE_CAR_NAMES {
         let p = folder.join(name);
         if p.is_file() {
             return Some(p);
         }
     }
-    // Any image named like *cover* / *front* / *folder*
+    None
+}
+
+/// Broader sidecar search (may `read_dir`) — use sparingly / lazily.
+pub fn find_sidecar(folder: &Path) -> Option<PathBuf> {
+    if let Some(p) = find_sidecar_fast(folder) {
+        return Some(p);
+    }
     if let Ok(rd) = fs::read_dir(folder) {
         let mut candidates: Vec<PathBuf> = rd
             .filter_map(|e| e.ok())
@@ -76,11 +75,18 @@ pub fn find_sidecar(folder: &Path) -> Option<PathBuf> {
             })
             .collect();
         candidates.sort();
-        if let Some(p) = candidates.into_iter().next() {
-            return Some(p);
-        }
+        return candidates.into_iter().next();
     }
     None
+}
+
+/// Lazy full resolve: sidecar (incl. fuzzy) then embedded metadata → disk cache.
+pub fn resolve_cover_lazy(track_path: &Path) -> Option<PathBuf> {
+    let folder = track_path.parent()?;
+    if let Some(p) = find_sidecar(folder) {
+        return Some(p);
+    }
+    extract_embedded_to_cache(track_path, folder).ok().flatten()
 }
 
 fn cache_root() -> PathBuf {
@@ -97,14 +103,19 @@ fn extract_embedded_to_cache(track_path: &Path, folder: &Path) -> Result<Option<
     let key = path_hash(folder);
     let dir = cache_root();
     fs::create_dir_all(&dir)?;
-    // Prefer folder-level cache so one extract serves the album.
-    let cached_jpg = dir.join(format!("{key:016x}.bin"));
+    let cached = dir.join(format!("{key:016x}.bin"));
     let meta = dir.join(format!("{key:016x}.ext"));
-    if cached_jpg.is_file() && meta.is_file() {
-        return Ok(Some(cached_jpg));
+    if cached.is_file() && meta.is_file() {
+        return Ok(Some(cached));
+    }
+    // Negative cache: skip re-probing empty albums for a while
+    let miss = dir.join(format!("{key:016x}.miss"));
+    if miss.is_file() {
+        return Ok(None);
     }
 
     let Some((bytes, ext)) = read_embedded_visual(track_path)? else {
+        let _ = fs::write(&miss, b"0");
         return Ok(None);
     };
     let out = dir.join(format!("{key:016x}.bin"));
@@ -113,6 +124,7 @@ fn extract_embedded_to_cache(track_path: &Path, folder: &Path) -> Result<Option<
         f.write_all(&bytes)?;
     }
     fs::write(&meta, ext)?;
+    let _ = fs::remove_file(&miss);
     Ok(Some(out))
 }
 
@@ -134,14 +146,12 @@ fn read_embedded_visual(path: &Path) -> Result<Option<(Vec<u8>, String)>> {
 
     if let Some(rev) = probed.metadata.get().as_ref().and_then(|m| m.current()) {
         if let Some(v) = rev.visuals().iter().find(|v| !v.data.is_empty()) {
-            let ext = media_type_ext(&v.media_type);
-            return Ok(Some((v.data.to_vec(), ext)));
+            return Ok(Some((v.data.to_vec(), media_type_ext(&v.media_type))));
         }
     }
     if let Some(rev) = probed.format.metadata().current() {
         if let Some(v) = rev.visuals().iter().find(|v| !v.data.is_empty()) {
-            let ext = media_type_ext(&v.media_type);
-            return Ok(Some((v.data.to_vec(), ext)));
+            return Ok(Some((v.data.to_vec(), media_type_ext(&v.media_type))));
         }
     }
     Ok(None)
@@ -156,10 +166,8 @@ fn media_type_ext(mt: &str) -> String {
     }
 }
 
-/// Load cover image bytes into an egui ColorImage (RGB).
 pub fn load_color_image(path: &Path) -> Result<egui::ColorImage> {
     let bytes = fs::read(path)?;
-    // Cached embedded files are raw image bytes (.bin); sidecars use normal extensions.
     let img = image::load_from_memory(&bytes)
         .or_else(|_| image::open(path))
         .map_err(|e| anyhow!("image decode: {e}"))?

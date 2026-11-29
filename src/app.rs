@@ -13,6 +13,7 @@ use crate::theme;
 enum RightTab {
     Playlist,
     Dsp,
+    Settings,
 }
 
 pub struct HiFiApp {
@@ -167,7 +168,7 @@ impl HiFiApp {
 
     fn import_folder(&mut self) {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-            self.status_line = self.tr().t("import_folder");
+            self.status_line = self.tr().t("importing");
             let n = self.library.add_folder(&folder);
             self.folder_filter = Some(folder);
             self.status_line = self.tr().tf("imported_folder", n);
@@ -231,19 +232,28 @@ impl HiFiApp {
         }
     }
 
-    fn current_cover_path(&self) -> Option<PathBuf> {
-        self.selected
-            .and_then(|i| self.library.tracks.get(i))
-            .and_then(|t| t.cover.clone())
-            .or_else(|| {
-                self.folder_filter.as_ref().and_then(|folder| {
-                    self.library
-                        .tracks
-                        .iter()
-                        .find(|t| Path::new(&t.folder) == folder || t.folder.starts_with(&format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR)))
-                        .and_then(|t| t.cover.clone())
+    /// Prefer cached cover; if missing, lazily resolve embedded art for the current track/folder.
+    fn ensure_cover_path(&mut self) -> Option<PathBuf> {
+        let idx = self.selected.or_else(|| {
+            self.folder_filter.as_ref().and_then(|folder| {
+                self.library.tracks.iter().position(|t| {
+                    Path::new(&t.folder) == folder.as_path()
+                        || t.folder.starts_with(&format!(
+                            "{}{}",
+                            folder.display(),
+                            std::path::MAIN_SEPARATOR
+                        ))
                 })
             })
+        })?;
+        if let Some(c) = self.library.tracks.get(idx).and_then(|t| t.cover.clone()) {
+            return Some(c);
+        }
+        let path = self.library.tracks.get(idx)?.path.clone();
+        let folder = self.library.tracks.get(idx)?.folder.clone();
+        let cover = cover::resolve_cover_lazy(&path)?;
+        self.library.set_folder_cover(&folder, cover.clone());
+        Some(cover)
     }
 
     fn show_folder_tree(ui: &mut egui::Ui, nodes: &[FolderNode], selected: &mut Option<PathBuf>) {
@@ -333,14 +343,86 @@ impl HiFiApp {
             changed |= ui.checkbox(&mut self.dsp.swap_lr, tr.t("swap_lr")).changed();
             changed |= ui.checkbox(&mut self.dsp.subsonic, tr.t("subsonic")).changed();
             changed |= ui.checkbox(&mut self.dsp.ultrasonic, tr.t("ultrasonic")).changed();
-            ui.separator();
-            ui.label(tr.t("output"));
-            ui.checkbox(&mut self.prefer_exclusive, tr.t("prefer_exclusive"));
-            ui.label(egui::RichText::new(self.exclusive_note()).color(theme::TEXT_DIM).small());
-            ui.label(egui::RichText::new(tr.t("b_note")).color(theme::TEXT_DIM).small());
             if changed {
                 self.apply_dsp();
             }
+        });
+    }
+
+    fn draw_settings_panel(&mut self, ui: &mut egui::Ui, snap_device: &str, snap_rate: u32) {
+        let tr = self.tr();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(tr.t("settings"))
+                    .color(theme::TEXT_BRIGHT)
+                    .strong(),
+            );
+            ui.add_space(6.0);
+
+            ui.label(egui::RichText::new(tr.t("lang")).color(theme::TEXT_DIM));
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(self.lang == Lang::Zh, "中文")
+                    .clicked()
+                {
+                    self.set_lang(Lang::Zh);
+                }
+                if ui
+                    .selectable_label(self.lang == Lang::En, "EN")
+                    .clicked()
+                {
+                    self.set_lang(Lang::En);
+                }
+            });
+
+            ui.separator();
+            ui.label(egui::RichText::new(tr.t("output")).color(theme::TEXT_DIM));
+            ui.checkbox(&mut self.prefer_exclusive, tr.t("prefer_exclusive"));
+            ui.label(
+                egui::RichText::new(self.exclusive_note())
+                    .color(theme::TEXT_DIM)
+                    .small(),
+            );
+            ui.label(
+                egui::RichText::new(format!("{snap_device} · {snap_rate} Hz"))
+                    .color(theme::TEXT_DIM)
+                    .small(),
+            );
+
+            ui.separator();
+            ui.label(egui::RichText::new(tr.t("font_section")).color(theme::TEXT_DIM));
+            ui.label(
+                egui::RichText::new(&self.font_status)
+                    .color(theme::TEXT_DIM)
+                    .small(),
+            );
+
+            ui.separator();
+            ui.label(egui::RichText::new(tr.t("folders")).color(theme::TEXT_DIM));
+            ui.label(
+                egui::RichText::new(tr.tf("library", self.library.tracks.len()))
+                    .color(theme::TEXT_DIM)
+                    .small(),
+            );
+            if ui.button(tr.t("clear_library")).clicked() {
+                self.library = Library::default();
+                self.selected = None;
+                self.folder_filter = None;
+                self.cover_textures.clear();
+                self.status_line = self.tr().t("ready");
+            }
+
+            ui.separator();
+            ui.label(
+                egui::RichText::new(tr.t("b_note"))
+                    .color(theme::TEXT_DIM)
+                    .small(),
+            );
+            ui.label(
+                egui::RichText::new(tr.t("settings_hint"))
+                    .color(theme::TEXT_DIM)
+                    .small(),
+            );
         });
     }
 
@@ -374,7 +456,7 @@ impl eframe::App for HiFiApp {
         let indices = self
             .library
             .filtered(&self.query, self.folder_filter.as_deref());
-        let cover_path = self.current_cover_path();
+        let cover_path = self.ensure_cover_path();
         let cover_tex = cover_path
             .as_ref()
             .and_then(|p| self.cover_texture(ctx, p));
@@ -646,6 +728,12 @@ impl eframe::App for HiFiApp {
                     {
                         self.right_tab = RightTab::Dsp;
                     }
+                    if ui
+                        .selectable_label(self.right_tab == RightTab::Settings, tr.t("settings"))
+                        .clicked()
+                    {
+                        self.right_tab = RightTab::Settings;
+                    }
                 });
                 ui.separator();
                 match self.right_tab {
@@ -708,6 +796,9 @@ impl eframe::App for HiFiApp {
                     }
                     RightTab::Dsp => {
                         self.draw_dsp_panel(ui);
+                    }
+                    RightTab::Settings => {
+                        self.draw_settings_panel(ui, &snap.device_name, snap.sample_rate);
                     }
                 }
             });

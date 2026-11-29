@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -108,54 +108,67 @@ pub struct Library {
 
 impl Library {
     pub fn add_files<I: IntoIterator<Item = PathBuf>>(&mut self, paths: I) -> usize {
+        let mut existing: HashSet<PathBuf> = self.tracks.iter().map(|t| t.path.clone()).collect();
         let mut n = 0;
         let mut new_idxs = Vec::new();
+        let mut parent_roots: HashSet<PathBuf> = HashSet::new();
         for p in paths {
-            if is_audio(&p) && !self.tracks.iter().any(|t| t.path == p) {
-                if let Some(parent) = p.parent() {
-                    self.ensure_root(parent.to_path_buf());
-                }
-                self.tracks.push(Track::from_path(p));
-                new_idxs.push(self.tracks.len() - 1);
-                n += 1;
+            if !is_audio(&p) || existing.contains(&p) {
+                continue;
             }
+            if let Some(parent) = p.parent() {
+                parent_roots.insert(parent.to_path_buf());
+            }
+            existing.insert(p.clone());
+            self.tracks.push(Track::from_path(p));
+            new_idxs.push(self.tracks.len() - 1);
+            n += 1;
         }
-        self.assign_covers_for(&new_idxs);
+        for r in parent_roots {
+            self.ensure_root(r);
+        }
+        self.assign_covers_fast(&new_idxs);
         self.sort_tracks();
         n
     }
 
     pub fn add_folder(&mut self, root: &Path) -> usize {
         self.ensure_root(root.to_path_buf());
-        let paths = WalkDir::new(root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.into_path());
+        let mut existing: HashSet<PathBuf> = self.tracks.iter().map(|t| t.path.clone()).collect();
         let mut n = 0;
         let start = self.tracks.len();
-        for p in paths {
-            if is_audio(&p) && !self.tracks.iter().any(|t| t.path == p) {
-                self.tracks.push(Track::from_path(p));
-                n += 1;
+        for entry in WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
             }
+            let p = entry.into_path();
+            if !is_audio(&p) || existing.contains(&p) {
+                continue;
+            }
+            existing.insert(p.clone());
+            self.tracks.push(Track::from_path(p));
+            n += 1;
         }
         let new_idxs: Vec<usize> = (start..self.tracks.len()).collect();
-        self.assign_covers_for(&new_idxs);
+        // Import: only fast sidecar filenames — no embedded probe (that was the bottleneck).
+        self.assign_covers_fast(&new_idxs);
         self.sort_tracks();
         n
     }
 
-    /// Resolve cover once per folder (sidecar preferred, else embedded from first track).
-    fn assign_covers_for(&mut self, idxs: &[usize]) {
+    /// Fast cover assign: known sidecar names only (`cover.jpg` etc.), once per folder.
+    fn assign_covers_fast(&mut self, idxs: &[usize]) {
         let mut folder_cover: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
         for &i in idxs {
             let folder = self.tracks[i].folder.clone();
             if folder_cover.contains_key(&folder) {
                 continue;
             }
-            let path = self.tracks[i].path.clone();
-            let cover = cover::resolve_cover(&path);
+            let cover = cover::find_sidecar_fast(Path::new(&folder));
             folder_cover.insert(folder, cover);
         }
         for &i in idxs {
@@ -166,8 +179,18 @@ impl Library {
         }
     }
 
+    /// Cache a lazily resolved cover onto all tracks in the same folder.
+    pub fn set_folder_cover(&mut self, folder: &str, cover: PathBuf) {
+        for t in &mut self.tracks {
+            if t.folder == folder {
+                t.cover = Some(cover.clone());
+            }
+        }
+    }
+
     fn ensure_root(&mut self, root: PathBuf) {
-        let root = normalize_path(&root);
+        // Avoid canonicalize during bulk import (can be slow on network / large trees).
+        let root = root;
         if self.roots.iter().any(|r| paths_equal(r, &root)) {
             return;
         }

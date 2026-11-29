@@ -1618,11 +1618,11 @@ impl eframe::App for HiFiApp {
                 let full_w = avail.x.max(1.0);
                 let lyrics_on = self.show_lyrics;
                 let time_row_h = 18.0_f32;
+                // Lyrics off: taller meter stack (wave + spectrogram + VU).
                 let meter_h = if lyrics_on {
                     82.0_f32
                 } else {
-                    // Fill remaining space below cover when lyrics are hidden.
-                    (avail.y - 180.0).clamp(140.0, avail.y * 0.58)
+                    (avail.y - 160.0).clamp(220.0, avail.y * 0.68)
                 };
                 let cover_side = if lyrics_on {
                     full_w
@@ -1630,8 +1630,8 @@ impl eframe::App for HiFiApp {
                         .clamp(140.0, 380.0)
                 } else {
                     full_w
-                        .min((avail.y - meter_h - 12.0).max(140.0))
-                        .clamp(140.0, 420.0)
+                        .min((avail.y - meter_h - 12.0).max(120.0))
+                        .clamp(120.0, 360.0)
                 };
                 let lyrics_h = if lyrics_on {
                     (avail.y - cover_side - meter_h - 12.0).max(120.0)
@@ -1639,12 +1639,16 @@ impl eframe::App for HiFiApp {
                     0.0
                 };
 
-                // Wave 2/3 + VU 1/3 of the meter body (excluding the time labels).
-                let body_h = (meter_h - time_row_h - 4.0).max(40.0);
-                let (wave_h, vu_h) = if lyrics_on {
-                    (48.0_f32, 16.0_f32)
+                // Lyrics off: wave 2/5 + spectrogram 2/5 + VU 1/5 (excl. time labels).
+                let body_h = (meter_h - time_row_h - 6.0).max(40.0);
+                let (wave_h, spec_h, vu_h) = if lyrics_on {
+                    (48.0_f32, 0.0_f32, 16.0_f32)
                 } else {
-                    ((body_h * (2.0 / 3.0)).max(48.0), (body_h * (1.0 / 3.0)).max(24.0))
+                    (
+                        (body_h * 0.4).max(56.0),
+                        (body_h * 0.4).max(56.0),
+                        (body_h * 0.2).max(28.0),
+                    )
                 };
 
                 ui.vertical_centered(|ui| {
@@ -1746,6 +1750,35 @@ impl eframe::App for HiFiApp {
                             }
                         }
 
+                        // Spectrogram only when lyrics are hidden — same time base as the wave.
+                        if !lyrics_on && spec_h > 0.0 {
+                            ui.add_space(2.0);
+                            let (spec_rect, spec_resp) = ui.allocate_exact_size(
+                                egui::vec2(bar_w, spec_h),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let spec = if live && !snap.live_spectrogram.data.is_empty() {
+                                &snap.live_spectrogram
+                            } else {
+                                &snap.spectrogram
+                            };
+                            draw_spectrogram(ui, spec_rect, spec, wave_progress);
+                            if spec_resp.clicked() || spec_resp.dragged() {
+                                if let Some(pos) = spec_resp.interact_pointer_pos() {
+                                    let frac = ((pos.x - spec_rect.left() - 14.0)
+                                        / (spec_rect.width() - 16.0).max(1.0))
+                                    .clamp(0.0, 1.0)
+                                        as f64;
+                                    let seek = if live {
+                                        snap.live_window_start + frac * snap.live_window_secs
+                                    } else {
+                                        frac * dur
+                                    };
+                                    self.engine.send(EngineCommand::Seek(seek.max(0.0)));
+                                }
+                            }
+                        }
+
                         ui.add_space(2.0);
                         let (vu_rect, _) =
                             ui.allocate_exact_size(egui::vec2(bar_w, vu_h), egui::Sense::hover());
@@ -1824,6 +1857,76 @@ fn draw_channel_envelope(
         rect.x_range(),
         mid_y,
         egui::Stroke::new(1.0_f32, pal.border.gamma_multiply(0.55)),
+    );
+}
+
+/// Colorful time–frequency spectrogram with shared playhead (synced to wave).
+fn draw_spectrogram(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    spec: &crate::engine::spectrogram::SpecGram,
+    progress: f32,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, theme::BG_PANEL());
+    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
+
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 14.0, rect.top() + 1.0),
+        egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
+    );
+    painter.text(
+        egui::pos2(rect.left() + 3.0, plot.center().y),
+        egui::Align2::LEFT_CENTER,
+        "Hz",
+        egui::FontId::proportional(9.0),
+        theme::TEXT_DIM(),
+    );
+
+    if spec.cols == 0 || spec.rows == 0 || spec.data.is_empty() {
+        painter.text(
+            plot.center(),
+            egui::Align2::CENTER_CENTER,
+            "spectrogram",
+            egui::FontId::proportional(12.0),
+            theme::TEXT_DIM(),
+        );
+    } else {
+        // Upload as a texture (faster than thousands of rects).
+        let w = spec.cols;
+        let h = spec.rows;
+        let mut pixels = vec![egui::Color32::BLACK; w * h];
+        for c in 0..w {
+            for r in 0..h {
+                let (rr, gg, bb) = crate::engine::spectrogram::mag_to_rgb(spec.at(c, r));
+                // Image row 0 is top → high frequency at top.
+                let img_r = h - 1 - r;
+                pixels[img_r * w + c] = egui::Color32::from_rgb(
+                    (rr * 255.0) as u8,
+                    (gg * 255.0) as u8,
+                    (bb * 255.0) as u8,
+                );
+            }
+        }
+        let image = egui::ColorImage { size: [w, h], pixels };
+        let tex = ui.ctx().load_texture(
+            "spectrogram_heatmap",
+            image,
+            egui::TextureOptions::NEAREST,
+        );
+        painter.image(
+            tex.id(),
+            plot,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+
+    let px = plot.left() + plot.width() * progress.clamp(0.0, 1.0);
+    painter.vline(
+        px,
+        plot.y_range(),
+        egui::Stroke::new(2.0_f32, theme::TEXT_BRIGHT()),
     );
 }
 

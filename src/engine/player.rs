@@ -10,6 +10,7 @@ use super::decoder;
 use super::dsd_out::{self, DopShared, DsdOutputMode};
 use super::dsp::DspSettings;
 use super::output::{OutputDevice, SharedBuffer};
+use super::spectrogram::{self, SpecGram};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,8 +64,12 @@ pub struct PlayerSnapshot {
     pub error: Option<String>,
     /// Full-track stereo waveform overview for the UI (not a live meter).
     pub waveform: Vec<WaveBin>,
+    /// Full-track spectrogram overview (time × frequency).
+    pub spectrogram: SpecGram,
     /// Live multi-second stereo envelope around the playhead (L/R min/max bins).
     pub live_wave: Vec<WaveBin>,
+    /// Live-window spectrogram (same time span as `live_wave`).
+    pub live_spectrogram: SpecGram,
     /// Start of the live window in seconds (for seek mapping).
     pub live_window_start: f64,
     /// Length of the live window in seconds.
@@ -147,6 +152,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut dsd_direct = false;
     let dop_buf = Arc::new(Mutex::new(DopShared::default()));
     let dop_running = Arc::new(AtomicBool::new(false));
+    let mut live_spec_cache = SpecGram::empty();
+    let mut live_spec_tick: u32 = 0;
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
@@ -250,6 +257,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                         s.mode = mode;
                                         // Skip second PCM decode; meters stay quiet in DoP mode.
                                         s.waveform.clear();
+                                        s.spectrogram = SpecGram::empty();
+                                        s.live_spectrogram = SpecGram::empty();
                                         true
                                     }
                                     Err(e) => {
@@ -286,6 +295,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             target_sr = pcm_sr;
                             dsd_direct = false;
                             let wave = build_waveform(&decoded.samples, 512);
+                            let spec = spectrogram::build_from_stereo(&decoded.samples, 384, 72);
                             let mut b = buffer.lock();
                             b.samples = decoded.samples;
                             b.cursor = 0;
@@ -300,12 +310,16 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             s.status = "playing".into();
                             s.mode = mode;
                             s.waveform = wave;
+                            s.spectrogram = spec;
+                            s.live_spectrogram = SpecGram::empty();
                         }
                         Err(e) => {
                             let mut s = snap.lock();
                             s.error = Some(format!("{e:#}"));
                             s.status = "decode error".into();
                             s.waveform.clear();
+                            s.spectrogram = SpecGram::empty();
+                            s.live_spectrogram = SpecGram::empty();
                             s.dsd_direct = false;
                         }
                     }
@@ -330,6 +344,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.mode = mode;
                 s.dsd_direct = true;
                 s.live_wave.clear();
+                s.live_spectrogram = SpecGram::empty();
                 if d.finished {
                     s.status = "finished".into();
                 }
@@ -349,6 +364,23 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 } else {
                     (Vec::new(), 0.0, LIVE_WINDOW_SECS)
                 };
+                // Live spectrogram shares the same time window as the wave overview.
+                // Recompute ~every 80 ms to keep UI smooth.
+                live_spec_tick = live_spec_tick.wrapping_add(1);
+                if b.playing && !b.samples.is_empty() {
+                    if live_spec_tick % 5 == 0 {
+                        let (mono, _, _) = extract_live_mono(
+                            &b.samples,
+                            b.cursor,
+                            target_sr,
+                            LIVE_WINDOW_SECS,
+                        );
+                        live_spec_cache = spectrogram::build_from_mono(&mono, 160, 56);
+                    }
+                } else {
+                    live_spec_cache = SpecGram::empty();
+                }
+                let live_spec = live_spec_cache.clone();
                 let mut s = snap.lock();
                 s.playing = b.playing;
                 s.finished = b.finished;
@@ -362,6 +394,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.mode = mode;
                 s.dsd_direct = false;
                 s.live_wave = live;
+                s.live_spectrogram = live_spec;
                 s.live_window_start = win_start;
                 s.live_window_secs = win_secs;
                 if b.finished {
@@ -372,6 +405,33 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
         thread::sleep(Duration::from_millis(16));
     }
+}
+
+/// Mono slice of the live window (for spectrogram), same framing as `extract_live_window`.
+fn extract_live_mono(
+    samples: &[f32],
+    cursor: usize,
+    sample_rate: u32,
+    window_secs: f64,
+) -> (Vec<f32>, f64, f64) {
+    let frames = samples.len() / 2;
+    let sr = sample_rate.max(1) as f64;
+    let win_frames = ((window_secs * sr).round() as usize).max(64).min(frames.max(1));
+    let win_secs = win_frames as f64 / sr;
+    if frames == 0 {
+        return (Vec::new(), 0.0, win_secs);
+    }
+    let cur_frame = (cursor / 2).min(frames.saturating_sub(1));
+    let half = win_frames / 2;
+    let start = cur_frame.saturating_sub(half);
+    let end = (start + win_frames).min(frames);
+    let start = end.saturating_sub(win_frames);
+    let win_start = start as f64 / sr;
+    let mut mono = Vec::with_capacity(end - start);
+    for f in start..end {
+        mono.push((samples[f * 2] + samples[f * 2 + 1]) * 0.5);
+    }
+    (mono, win_start, win_secs)
 }
 
 /// Multi-second stereo envelope around the play cursor (classic WAV-style columns).

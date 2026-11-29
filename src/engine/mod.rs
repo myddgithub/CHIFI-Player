@@ -4,6 +4,7 @@ pub mod dsd_out;
 pub mod dsp;
 pub mod output;
 pub mod player;
+pub mod spectrogram;
 
 #[cfg(windows)]
 pub mod wasapi;

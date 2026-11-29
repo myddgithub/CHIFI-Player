@@ -150,6 +150,13 @@ impl HiFiApp {
         {
             dsd_mode = crate::engine::dsd_out::DsdOutputMode::Pcm;
         }
+        // DoP / WASAPI Exclusive are Windows-only; macOS/Linux always use PCM → CoreAudio/ALSA.
+        #[cfg(not(windows))]
+        {
+            if dsd_mode != crate::engine::dsd_out::DsdOutputMode::Pcm {
+                dsd_mode = crate::engine::dsd_out::DsdOutputMode::Pcm;
+            }
+        }
         // Re-sort with natural numeric order (older saves used lexicographic title order).
         library.sort_tracks();
         let tr = Tr::new(lang);
@@ -1213,19 +1220,30 @@ impl HiFiApp {
 
             ui.separator();
             ui.label(bright(&tr.t("output")));
-            ui.checkbox(&mut self.prefer_exclusive, bright(&tr.t("prefer_exclusive")));
-            ui.label(bright(&self.exclusive_note()).small());
+            #[cfg(windows)]
+            {
+                ui.checkbox(&mut self.prefer_exclusive, bright(&tr.t("prefer_exclusive")));
+                ui.label(bright(&self.exclusive_note()).small());
+            }
+            #[cfg(not(windows))]
+            {
+                ui.label(bright(&tr.t("exclusive_win_only")).small());
+            }
             ui.label(bright(&format!("{snap_device} · {snap_rate} Hz")).small());
 
             ui.add_space(6.0);
             ui.label(bright(&tr.t("dsd_output")));
             ui.horizontal(|ui| {
                 use crate::engine::dsd_out::DsdOutputMode;
-                for m in [
+                #[cfg(windows)]
+                let modes = [
                     DsdOutputMode::Pcm,
                     DsdOutputMode::Dop,
                     DsdOutputMode::AsioNative,
-                ] {
+                ];
+                #[cfg(not(windows))]
+                let modes = [DsdOutputMode::Pcm];
+                for m in modes {
                     let selected = self.dsd_mode == m;
                     if ui
                         .selectable_label(selected, bright(&tr.t(m.key())))
@@ -1238,46 +1256,53 @@ impl HiFiApp {
                     }
                 }
             });
-            ui.label(bright(&tr.t("dsd_dop_hint")).small());
-            ui.label(bright(&tr.t("dsd_asio_hint")).small());
-            if crate::engine::asio_dsd::native_dsd_available() {
-                ui.label(bright(&tr.t("dsd_asio_ready")).small());
-            } else {
-                ui.label(bright(&tr.t("dsd_asio_stub")).small());
-            }
-            ui.add_space(4.0);
-            ui.label(bright(&tr.t("asio_drivers")));
-            self.ensure_asio_cache();
-            let (cpal_asio, asio) = self.asio_cache.clone().unwrap_or_default();
-            if crate::engine::output::asio_feature_enabled() {
-                ui.label(bright(&tr.t("asio_build_yes")).small());
-                if !cpal_asio.is_empty() {
-                    ui.label(bright(&tr.t("asio_cpal_devs")).small());
-                    for n in &cpal_asio {
-                        ui.label(bright(&format!("· {n}")).small());
+            #[cfg(windows)]
+            {
+                ui.label(bright(&tr.t("dsd_dop_hint")).small());
+                ui.label(bright(&tr.t("dsd_asio_hint")).small());
+                if crate::engine::asio_dsd::native_dsd_available() {
+                    ui.label(bright(&tr.t("dsd_asio_ready")).small());
+                } else {
+                    ui.label(bright(&tr.t("dsd_asio_stub")).small());
+                }
+                ui.add_space(4.0);
+                ui.label(bright(&tr.t("asio_drivers")));
+                self.ensure_asio_cache();
+                let (cpal_asio, asio) = self.asio_cache.clone().unwrap_or_default();
+                if crate::engine::output::asio_feature_enabled() {
+                    ui.label(bright(&tr.t("asio_build_yes")).small());
+                    if !cpal_asio.is_empty() {
+                        ui.label(bright(&tr.t("asio_cpal_devs")).small());
+                        for n in &cpal_asio {
+                            ui.label(bright(&format!("· {n}")).small());
+                        }
+                    }
+                } else {
+                    ui.label(bright(&tr.t("asio_build_no")).small());
+                }
+                if asio.is_empty() {
+                    ui.label(bright(&tr.t("asio_none")).small());
+                } else {
+                    let sonyish = asio.iter().any(|d| {
+                        let n = d.name.to_ascii_lowercase();
+                        n.contains("sony") || n.contains("walkman") || n.contains("nw-")
+                    });
+                    for d in &asio {
+                        let line = if d.clsid.is_empty() {
+                            format!("· {}", d.name)
+                        } else {
+                            format!("· {} ({})", d.name, d.clsid)
+                        };
+                        ui.label(bright(&line).small());
+                    }
+                    if sonyish {
+                        ui.label(bright(&tr.t("asio_sony_ok")).small());
                     }
                 }
-            } else {
-                ui.label(bright(&tr.t("asio_build_no")).small());
             }
-            if asio.is_empty() {
-                ui.label(bright(&tr.t("asio_none")).small());
-            } else {
-                let sonyish = asio.iter().any(|d| {
-                    let n = d.name.to_ascii_lowercase();
-                    n.contains("sony") || n.contains("walkman") || n.contains("nw-")
-                });
-                for d in &asio {
-                    let line = if d.clsid.is_empty() {
-                        format!("· {}", d.name)
-                    } else {
-                        format!("· {} ({})", d.name, d.clsid)
-                    };
-                    ui.label(bright(&line).small());
-                }
-                if sonyish {
-                    ui.label(bright(&tr.t("asio_sony_ok")).small());
-                }
+            #[cfg(not(windows))]
+            {
+                ui.label(bright(&tr.t("dsd_mac_pcm_only")).small());
             }
 
             ui.separator();

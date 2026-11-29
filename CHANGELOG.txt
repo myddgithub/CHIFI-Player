@@ -1,6 +1,12 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.8
+-----
+- macOS 单机版：CoreAudio 共享输出；CI 产出 HiFiPlayer.app（arm64）zip
+- 非 Windows：DSD 仅转 PCM；隐藏 DoP / ASIO 设置项
+- Release 同时附带 Windows + macOS 两个 zip
+
 0.1.7
 -----
 - **根因修复**：引擎空闲循环对 `buffer` 非重入 Mutex 二次加锁 → 首帧死锁，

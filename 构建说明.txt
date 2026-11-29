@@ -1,15 +1,21 @@
-HiFi Player · Windows B 档
-=========================
+HiFi Player · B 档（Windows / macOS）
+====================================
 
 一、普通使用（推荐：不用装任何开发工具）
 ----------------------------------------
-1. 打开仓库 GitHub → Actions →「HiFi Player Windows Build」
-2. 选最新成功的一次运行 → Artifacts → 下载 HiFiPlayer-windows-x64
-3. 解压后双击 HiFiPlayer.exe
+1. 打开仓库 GitHub → Actions →「HiFi Player Build」
+2. 选最新成功的一次运行 → Artifacts：
+   - Windows：HiFiPlayer-windows-x64 → 解压后双击 HiFiPlayer.exe
+   - macOS：HiFiPlayer-macos-arm64（Apple Silicon）→ 解压后打开 HiFiPlayer.app
+3. 若打了形如 hifi-player-v0.1.8 的 tag，也可在 Releases 页直接下载对应 zip。
 
-若打了形如 hifi-player-v0.1.0 的 tag，也可在 Releases 页直接下载 zip。
+Windows 首次运行若出现 SmartScreen：「更多信息」→「仍要运行」。
+macOS 若提示「无法验证开发者」：系统设置 → 隐私与安全性 → 仍要打开。
 
-首次运行若出现 SmartScreen：「更多信息」→「仍要运行」。
+平台差异：
+- Windows：WASAPI 共享；可选 DoP 独占 / ASIO（需本机 SDK 编译）
+- macOS：CoreAudio 共享输出；DSD 一律转 PCM（无 DoP / ASIO）
+- 资料库：Windows → %APPDATA%\HiFiPlayer\ ；macOS → ~/Library/Application Support/HiFiPlayer/
 
 用法：顶部可切换「中文 / EN」；导入文件或文件夹后播放。
 左侧可按文件夹层级展开/点选目录；封面自动读取文件夹内
@@ -27,12 +33,16 @@ EQ 预设选中为高亮色、未选中为面板底色。默认窗口 1440×900�
 
 二、自己从源码编译（仅开发者需要）
 --------------------------------
-需要：Rust (https://rustup.rs) + Visual Studio Build Tools（C++ 桌面开发）
+需要：Rust (https://rustup.rs)
+- Windows：另需 Visual Studio Build Tools（C++ 桌面开发）
+- macOS：Xcode Command Line Tools（xcode-select --install）
 
-  cd 音频播放器\hifi-player-windows
+  cd 音频播放器/hifi-player-windows
   cargo run --release
 
-产物：target\release\hifi_player.exe
+产物：
+- Windows：target/release/hifi_player.exe
+- macOS：target/release/hifi_player（可用 CI 同款脚本打成 .app）
 
 
 二-B、本机 ASIO 编译（可选，CI 不做）
@@ -63,27 +73,27 @@ ASIO 原生 1-bit（设置项「ASIO 原生 1-bit」）：
 
 三、能力说明（B 档）
 --------------------
-本地资料库 + float32 DSP + Windows 共享/独占输出探测。
-DSD：默认 DSF/DFF / SACD→PCM；设置中可选 DoP 直出（WASAPI 独占，适配索尼等 DSD DAC）。
-设置页会列出本机 ASIO 驱动（含索尼）。本地 `--features asio` + SDK 可启用 ASIO PCM 输出。
+本地资料库 + float32 DSP。
+- Windows：共享/独占输出探测；DSD 可选 DoP（WASAPI 独占）或 ASIO（需 SDK）。
+- macOS：CoreAudio 共享；DSD 一律转 PCM。
 无缝播放：PCM 顺序/单曲循环/列表循环预解码下一曲；随机与 DoP 仍曲间切换。
 曲目探测：时长 / 采样率 / 声道 / 位深（含 DSD 1-bit）。
 
 
 四、功能清单（进阶）
 --------------------
-1. ASIO 原生 1-bit：build-asio.ps1 + SDK → 设置选「ASIO 原生」
+1. ASIO 原生 1-bit（仅 Windows）：build-asio.ps1 + SDK → 设置选「ASIO 原生」
 2. AutoEq：设置 → DSP「导入 AutoEq」
 3. UPnP：设置 → 扫描 → MediaServer 浏览 → 缓存播放
-4. 发行：CI zip / tag Release；本机 MSI + 签名见下
+4. 发行：CI Windows + macOS zip / tag Release；本机 MSI + 签名见下
 
 
 五、发版（zip / GitHub Release / MSI / 签名）
 --------------------------------------------
-1. Actions「HiFi Player Windows Build」→ Artifacts zip
-2. Tag：git tag hifi-player-v0.1.3 && git push origin hifi-player-v0.1.3 → 自动 Release
-3. MSI（本机 WiX 3）：.\packaging\build-msi.ps1
-4. 签名（本机 SDK signtool）：.\packaging\sign.ps1 -Path <exe或msi> [-PfxPath …]
+1. Actions「HiFi Player Build」→ Artifacts（Windows + macOS zip）
+2. Tag：git tag hifi-player-v0.1.8 && git push origin hifi-player-v0.1.8 → 自动 Release
+3. MSI（本机 WiX 3，仅 Windows）：.\packaging\build-msi.ps1
+4. 签名（本机 SDK signtool，仅 Windows）：.\packaging\sign.ps1 -Path <exe或msi> [-PfxPath …]
 
 
 六、与网页版关系

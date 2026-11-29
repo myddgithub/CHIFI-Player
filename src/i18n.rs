@@ -182,7 +182,8 @@ fn zh(key: &str) -> &str {
         "font_too_large" => "系统中文字体过大已跳过（避免启动卡顿）；界面可能缺字",
         "exclusive_probing" => "正在检测 WASAPI 独占模式…",
         "favorites_empty" => "暂无加星曲目；在播放列表点星号即可加入最爱",
-        "exclusive_win_only" => "WASAPI 独占仅 Windows 可用；当前为共享输出（cpal）。",
+        "exclusive_win_only" => "WASAPI 独占仅 Windows 可用；macOS 使用 CoreAudio 共享输出。",
+        "dsd_mac_pcm_only" => "macOS / Linux：DSD 一律转 PCM 后经系统音频输出（无 DoP / ASIO）。",
         _ => key,
     }
 }
@@ -322,7 +323,8 @@ fn en(key: &str) -> &str {
         "font_too_large" => "CJK font skipped (too large; would stall startup)",
         "exclusive_probing" => "Probing WASAPI exclusive…",
         "favorites_empty" => "No starred tracks yet; rate tracks in the playlist",
-        "exclusive_win_only" => "WASAPI Exclusive is Windows-only; this build uses shared output (cpal).",
+        "exclusive_win_only" => "WASAPI Exclusive is Windows-only; macOS uses CoreAudio shared output.",
+        "dsd_mac_pcm_only" => "macOS / Linux: DSD is always converted to PCM for system audio (no DoP / ASIO).",
         _ => key,
     }
 }

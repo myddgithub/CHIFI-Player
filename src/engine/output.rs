@@ -49,7 +49,14 @@ impl OutputDevice {
                 Err(e) => eprintln!("ASIO open failed ({e:#}); falling back to default host"),
             }
         }
-        Self::start_host(cpal::default_host(), buffer, "Shared", false)
+        let backend = if cfg!(target_os = "macos") {
+            "CoreAudio"
+        } else if cfg!(target_os = "windows") {
+            "WASAPI Shared"
+        } else {
+            "Shared"
+        };
+        Self::start_host(cpal::default_host(), buffer, backend, false)
     }
 
     #[cfg(all(windows, feature = "asio"))]

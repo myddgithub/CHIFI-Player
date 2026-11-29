@@ -1,10 +1,11 @@
-name: HiFi Player Windows Build
+name: HiFi Player Build
 
 on:
   push:
     branches:
       - main
       - cursor/hifi-player-windows-b-cfd3
+      - cursor/hifi-player-macos-cfd3
     # No `paths` here: tag pushes on an existing SHA can have an empty path diff
     # and would skip the job if filtered — releases need the tag trigger to always run.
     tags:
@@ -37,6 +38,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: 音频播放器/hifi-player-windows
+          key: windows
 
       - name: Build release
         run: cargo build --release
@@ -64,10 +66,8 @@ jobs:
 
           详见 使用说明.txt 与 CHANGELOG.txt。
           打 tag（例：hifi-player-v$ver）会自动发 GitHub Release。
-          代码签名 / MSI 安装包需本机另行完成（CI 仅提供 zip）。
           "@ | Set-Content -Encoding UTF8 "$out/README.txt"
           Compress-Archive -Path $out -DestinationPath "dist/HiFiPlayer-windows-x64.zip" -Force
-          echo "PACKAGED_VERSION=$ver" >> $env:GITHUB_ENV
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -77,11 +77,112 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish GitHub Release (tags only)
-        if: startsWith(github.ref, 'refs/tags/hifi-player-')
+  build-macos:
+    name: Build macOS app
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 音频播放器/hifi-player-windows
+          key: macos
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Stage .app + zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          ver=${ver:-0.0.0}
+          arch=$(uname -m)
+          case "$arch" in
+            arm64) zip_name="HiFiPlayer-macos-arm64" ;;
+            x86_64) zip_name="HiFiPlayer-macos-x64" ;;
+            *) zip_name="HiFiPlayer-macos-$arch" ;;
+          esac
+          app="dist/${zip_name}/HiFiPlayer.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/release/hifi_player "$app/Contents/MacOS/HiFiPlayer"
+          chmod +x "$app/Contents/MacOS/HiFiPlayer"
+          cp 构建说明.txt "dist/${zip_name}/使用说明.txt"
+          if [[ -f CHANGELOG.txt ]]; then cp CHANGELOG.txt "dist/${zip_name}/CHANGELOG.txt"; fi
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key><string>HiFiPlayer</string>
+            <key>CFBundleIdentifier</key><string>com.hifiplayer.app</string>
+            <key>CFBundleName</key><string>HiFi Player</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${ver}</string>
+            <key>CFBundleVersion</key><string>${ver}</string>
+            <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          # Strip accidental leading spaces from plist (heredoc indent)
+          sed -i.bak 's/^          //' "$app/Contents/Info.plist" && rm -f "$app/Contents/Info.plist.bak"
+          cat > "dist/${zip_name}/README.txt" <<EOF
+          HiFi Player v${ver} (macOS ${arch})
+          ==================================
+          打开 HiFiPlayer.app 即可（若提示来自身份不明开发者：
+          系统设置 → 隐私与安全性 → 仍要打开）。
+
+          资料库：~/Library/Application Support/HiFiPlayer/
+          DSD：转 PCM 后经 CoreAudio 播放（无 WASAPI DoP / ASIO）。
+
+          详见 使用说明.txt 与 CHANGELOG.txt。
+          EOF
+          (
+            cd dist
+            ditto -c -k --sequesterRsrc --keepParent "${zip_name}" "${zip_name}.zip"
+          )
+          echo "MAC_ZIP_NAME=${zip_name}" >> "$GITHUB_ENV"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.MAC_ZIP_NAME }}
+          path: 音频播放器/hifi-player-windows/dist/${{ env.MAC_ZIP_NAME }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/hifi-player-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Windows zip
+        uses: actions/download-artifact@v4
+        with:
+          name: HiFiPlayer-windows-x64
+          path: release-assets
+
+      - name: Download macOS zip
+        uses: actions/download-artifact@v4
+        with:
+          pattern: HiFiPlayer-macos-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: 音频播放器/hifi-player-windows/dist/HiFiPlayer-windows-x64.zip
+          files: release-assets/*.zip
           body_path: 音频播放器/hifi-player-windows/CHANGELOG.txt
           generate_release_notes: true
         env:

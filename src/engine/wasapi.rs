@@ -12,11 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use windows::core::Interface;
 use windows::Win32::Media::Audio::{
     eConsole, eRender, AUDCLNT_SHAREMODE_EXCLUSIVE, IAudioClient, IAudioRenderClient,
     IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-    WAVE_FORMAT_EXTENSIBLE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -24,6 +22,8 @@ use windows::Win32::System::Com::{
 
 use super::output::SharedBuffer;
 
+/// WAVE_FORMAT_EXTENSIBLE (mmreg.h) — not always re-exported by the `windows` crate.
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: windows::core::GUID =
     windows::core::GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
 

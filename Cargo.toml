@@ -17,7 +17,6 @@ rfd = "0.15"
 rubato = "0.15"
 serde = { version = "1", features = ["derive"] }
 symphonia = { version = "0.5", features = ["all"] }
-thiserror = "1"
 walkdir = "2"
 
 [target.'cfg(windows)'.dependencies]

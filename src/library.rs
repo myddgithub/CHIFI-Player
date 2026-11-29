@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
+
+use crate::cover;
 
 const AUDIO_EXT: &[&str] = &[
     "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "aif", "wma", "wv",
@@ -15,6 +18,8 @@ pub struct Track {
     pub album: String,
     pub genre: String,
     pub folder: String,
+    /// Absolute path to cover image (sidecar or extracted cache).
+    pub cover: Option<PathBuf>,
 }
 
 impl Track {
@@ -33,6 +38,7 @@ impl Track {
             album: String::new(),
             genre: String::new(),
             folder,
+            cover: None,
         }
     }
 
@@ -54,7 +60,6 @@ impl Track {
 }
 
 fn split_artist_title(file_name: &str) -> (String, String) {
-    // Support both " - " and fullwidth dash variants common in Chinese filenames.
     for sep in [" - ", " – ", " — ", "-", "－"] {
         if let Some((a, t)) = file_name.split_once(sep) {
             let a = a.trim();
@@ -73,44 +78,131 @@ fn os_to_string(s: Option<&OsStr>) -> String {
         .unwrap_or_else(|| "Unknown".into())
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct FolderNode {
+    pub name: String,
+    pub path: PathBuf,
+    pub children: BTreeMap<String, FolderNode>,
+    pub track_count: usize,
+}
+
+impl FolderNode {
+    fn ensure_child(&mut self, name: &str, path: PathBuf) -> &mut FolderNode {
+        self.children
+            .entry(name.to_string())
+            .or_insert_with(|| FolderNode {
+                name: name.to_string(),
+                path,
+                children: BTreeMap::new(),
+                track_count: 0,
+            })
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Library {
     pub tracks: Vec<Track>,
+    /// Import roots used to build relative folder trees.
+    pub roots: Vec<PathBuf>,
 }
 
 impl Library {
     pub fn add_files<I: IntoIterator<Item = PathBuf>>(&mut self, paths: I) -> usize {
         let mut n = 0;
+        let mut new_idxs = Vec::new();
+        for p in paths {
+            if is_audio(&p) && !self.tracks.iter().any(|t| t.path == p) {
+                if let Some(parent) = p.parent() {
+                    self.ensure_root(parent.to_path_buf());
+                }
+                self.tracks.push(Track::from_path(p));
+                new_idxs.push(self.tracks.len() - 1);
+                n += 1;
+            }
+        }
+        self.assign_covers_for(&new_idxs);
+        self.sort_tracks();
+        n
+    }
+
+    pub fn add_folder(&mut self, root: &Path) -> usize {
+        self.ensure_root(root.to_path_buf());
+        let paths = WalkDir::new(root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path());
+        let mut n = 0;
+        let start = self.tracks.len();
         for p in paths {
             if is_audio(&p) && !self.tracks.iter().any(|t| t.path == p) {
                 self.tracks.push(Track::from_path(p));
                 n += 1;
             }
         }
-        self.tracks.sort_by(|a, b| {
-            a.artist
-                .cmp(&b.artist)
-                .then(a.album.cmp(&b.album))
-                .then(a.title.cmp(&b.title))
-        });
+        let new_idxs: Vec<usize> = (start..self.tracks.len()).collect();
+        self.assign_covers_for(&new_idxs);
+        self.sort_tracks();
         n
     }
 
-    pub fn add_folder(&mut self, root: &Path) -> usize {
-        let paths = WalkDir::new(root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.into_path());
-        self.add_files(paths)
+    /// Resolve cover once per folder (sidecar preferred, else embedded from first track).
+    fn assign_covers_for(&mut self, idxs: &[usize]) {
+        let mut folder_cover: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
+        for &i in idxs {
+            let folder = self.tracks[i].folder.clone();
+            if folder_cover.contains_key(&folder) {
+                continue;
+            }
+            let path = self.tracks[i].path.clone();
+            let cover = cover::resolve_cover(&path);
+            folder_cover.insert(folder, cover);
+        }
+        for &i in idxs {
+            let folder = self.tracks[i].folder.clone();
+            if let Some(c) = folder_cover.get(&folder).cloned().flatten() {
+                self.tracks[i].cover = Some(c);
+            }
+        }
     }
 
-    pub fn filtered(&self, query: &str) -> Vec<usize> {
+    fn ensure_root(&mut self, root: PathBuf) {
+        let root = normalize_path(&root);
+        if self.roots.iter().any(|r| paths_equal(r, &root)) {
+            return;
+        }
+        // Drop roots that are children of the new root
+        self.roots
+            .retain(|r| !is_subpath(r, &root) || paths_equal(r, &root));
+        // Skip if new root is under an existing root
+        if self.roots.iter().any(|r| is_subpath(&root, r)) {
+            return;
+        }
+        self.roots.push(root);
+        self.roots.sort();
+    }
+
+    fn sort_tracks(&mut self) {
+        self.tracks.sort_by(|a, b| {
+            a.folder
+                .cmp(&b.folder)
+                .then(a.artist.cmp(&b.artist))
+                .then(a.title.cmp(&b.title))
+        });
+    }
+
+    pub fn filtered(&self, query: &str, folder_filter: Option<&Path>) -> Vec<usize> {
         let q = query.trim().to_lowercase();
         self.tracks
             .iter()
             .enumerate()
             .filter(|(_, t)| {
+                if let Some(folder) = folder_filter {
+                    let tp = Path::new(&t.folder);
+                    if !paths_equal(tp, folder) && !is_subpath(tp, folder) {
+                        return false;
+                    }
+                }
                 if q.is_empty() {
                     true
                 } else {
@@ -122,6 +214,67 @@ impl Library {
             .map(|(i, _)| i)
             .collect()
     }
+
+    /// Build a folder tree under import roots.
+    pub fn folder_tree(&self) -> Vec<FolderNode> {
+        let mut roots_out: Vec<FolderNode> = self
+            .roots
+            .iter()
+            .map(|r| FolderNode {
+                name: r
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| r.to_string_lossy().into_owned()),
+                path: r.clone(),
+                children: BTreeMap::new(),
+                track_count: 0,
+            })
+            .collect();
+
+        // Orphan folders (no matching root) get their own top nodes
+        for (idx, track) in self.tracks.iter().enumerate() {
+            let folder = PathBuf::from(&track.folder);
+            let root_idx = self
+                .roots
+                .iter()
+                .position(|r| paths_equal(r, &folder) || is_subpath(&folder, r));
+
+            if let Some(ri) = root_idx {
+                let root = &self.roots[ri];
+                let rel = relative_components(&folder, root);
+                let node = &mut roots_out[ri];
+                node.track_count += 1;
+                let mut cur = node;
+                let mut acc = root.clone();
+                for comp in rel {
+                    acc = acc.join(&comp);
+                    cur = cur.ensure_child(&comp, acc.clone());
+                    cur.track_count += 1;
+                }
+                let _ = idx;
+            } else {
+                // Attach under a synthetic path node
+                let name = folder
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| folder.to_string_lossy().into_owned());
+                if let Some(existing) = roots_out.iter_mut().find(|n| paths_equal(&n.path, &folder))
+                {
+                    existing.track_count += 1;
+                } else {
+                    roots_out.push(FolderNode {
+                        name,
+                        path: folder,
+                        children: BTreeMap::new(),
+                        track_count: 1,
+                    });
+                }
+            }
+        }
+
+        roots_out.retain(|n| n.track_count > 0 || !n.children.is_empty());
+        roots_out
+    }
 }
 
 fn is_audio(path: &Path) -> bool {
@@ -129,4 +282,72 @@ fn is_audio(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| AUDIO_EXT.iter().any(|x| x.eq_ignore_ascii_case(e)))
         .unwrap_or(false)
+}
+
+fn normalize_path(p: &Path) -> PathBuf {
+    // Best-effort; keep absolute when possible
+    fs_canonicalize(p).unwrap_or_else(|| p.to_path_buf())
+}
+
+fn fs_canonicalize(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p).ok()
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs_canonicalize(a), fs_canonicalize(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+    }
+}
+
+fn is_subpath(child: &Path, parent: &Path) -> bool {
+    let child_s = child.to_string_lossy();
+    let parent_s = parent.to_string_lossy();
+    if child_s == parent_s {
+        return true;
+    }
+    let prefix = if parent_s.ends_with(['/', '\\']) {
+        parent_s.to_string()
+    } else {
+        format!("{parent_s}{}", std::path::MAIN_SEPARATOR)
+    };
+    child_s.starts_with(&prefix)
+        || child_s.to_lowercase().starts_with(&prefix.to_lowercase())
+}
+
+fn relative_components(folder: &Path, root: &Path) -> Vec<String> {
+    let folder_s = folder.to_string_lossy();
+    let root_s = root.to_string_lossy();
+    if folder_s == root_s {
+        return Vec::new();
+    }
+    let rest = if let Ok(r) = folder.strip_prefix(root) {
+        r.to_path_buf()
+    } else {
+        // fallback string strip
+        let prefix = if root_s.ends_with(['/', '\\']) {
+            root_s.to_string()
+        } else {
+            format!("{root_s}{}", std::path::MAIN_SEPARATOR)
+        };
+        let s = folder_s
+            .strip_prefix(&prefix)
+            .or_else(|| {
+                folder_s
+                    .to_lowercase()
+                    .strip_prefix(&prefix.to_lowercase())
+                    .map(|_| &folder_s[prefix.len()..])
+            })
+            .unwrap_or("");
+        PathBuf::from(s)
+    };
+    rest.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
 }

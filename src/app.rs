@@ -1,10 +1,12 @@
 use eframe::egui;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
+use crate::cover;
 use crate::engine::dsp::{DspSettings, EQ_BANDS, EQ_FREQS};
 use crate::engine::{EngineCommand, PlaybackEngine, PlaybackMode};
 use crate::i18n::{Lang, Tr};
-use crate::library::Library;
+use crate::library::{FolderNode, Library};
 
 pub struct HiFiApp {
     engine: PlaybackEngine,
@@ -23,6 +25,9 @@ pub struct HiFiApp {
     advance_armed: bool,
     lang: Lang,
     font_status: String,
+    /// Currently selected folder in the tree (`None` = all tracks).
+    folder_filter: Option<PathBuf>,
+    cover_textures: HashMap<PathBuf, egui::TextureHandle>,
 }
 
 impl HiFiApp {
@@ -62,6 +67,8 @@ impl HiFiApp {
             advance_armed: true,
             lang,
             font_status,
+            folder_filter: None,
+            cover_textures: HashMap::new(),
         }
     }
 
@@ -90,16 +97,22 @@ impl HiFiApp {
     }
 
     fn play_next(&mut self, dir: i32) {
-        if self.library.tracks.is_empty() {
+        let indices = self
+            .library
+            .filtered(&self.query, self.folder_filter.as_deref());
+        if indices.is_empty() {
             return;
         }
-        let n = self.library.tracks.len();
-        let cur = self.selected.unwrap_or(0);
-        let next = if self.shuffle {
+        let cur_pos = self
+            .selected
+            .and_then(|s| indices.iter().position(|&i| i == s))
+            .unwrap_or(0);
+        let n = indices.len();
+        let next_pos = if self.shuffle {
             use std::collections::hash_map::DefaultHasher;
             use std::hash::{Hash, Hasher};
             let mut h = DefaultHasher::new();
-            cur.hash(&mut h);
+            cur_pos.hash(&mut h);
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -107,9 +120,9 @@ impl HiFiApp {
                 .hash(&mut h);
             (h.finish() as usize) % n
         } else if self.mode == PlaybackMode::RepeatOne && dir > 0 {
-            cur
+            cur_pos
         } else {
-            let i = cur as isize + dir as isize;
+            let i = cur_pos as isize + dir as isize;
             if i < 0 {
                 if self.mode == PlaybackMode::RepeatAll {
                     n - 1
@@ -126,7 +139,7 @@ impl HiFiApp {
                 i as usize
             }
         };
-        self.play_index(next);
+        self.play_index(indices[next_pos]);
     }
 
     fn import_files(&mut self) {
@@ -145,7 +158,9 @@ impl HiFiApp {
 
     fn import_folder(&mut self) {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+            self.status_line = self.tr().t("import_folder");
             let n = self.library.add_folder(&folder);
+            self.folder_filter = Some(folder);
             self.status_line = self.tr().tf("imported_folder", n);
         }
     }
@@ -157,29 +172,94 @@ impl HiFiApp {
     fn set_lang(&mut self, lang: Lang) {
         self.lang = lang;
         let tr = self.tr();
-        // Refresh status if it was the idle hint
         if self.library.tracks.is_empty() {
             self.status_line = tr.t("ready");
         }
-        if self.font_status.contains('□')
-            || self.font_status.contains("CJK")
-            || self.font_status.contains("中文")
-            || self.font_status.contains("font")
+        if let Some(name) = self
+            .font_status
+            .split([':', '：'])
+            .nth(1)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('□'))
         {
-            // keep previous font name if present after colon / 中文冒号
-            if let Some(name) = self
-                .font_status
-                .split([':', '：'])
-                .nth(1)
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.contains('□'))
-            {
-                self.font_status = tr.tf("font_ok", name);
-            } else if self.font_status.contains('□')
-                || self.font_status.contains("未找到")
-                || self.font_status.contains("No system")
-            {
-                self.font_status = tr.t("font_missing");
+            self.font_status = tr.tf("font_ok", name);
+        } else if self.font_status.contains('□')
+            || self.font_status.contains("未找到")
+            || self.font_status.contains("No system")
+        {
+            self.font_status = tr.t("font_missing");
+        }
+    }
+
+    fn cover_texture(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(tex) = self.cover_textures.get(path) {
+            return Some(tex.clone());
+        }
+        match cover::load_color_image(path) {
+            Ok(img) => {
+                // Downscale very large art for UI
+                let img = if img.width() > 512 || img.height() > 512 {
+                    resize_color_image(&img, 512)
+                } else {
+                    img
+                };
+                let tex = ctx.load_texture(
+                    format!("cover-{}", path.to_string_lossy()),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.cover_textures.insert(path.to_path_buf(), tex.clone());
+                Some(tex)
+            }
+            Err(e) => {
+                eprintln!("cover load failed {}: {e:#}", path.display());
+                None
+            }
+        }
+    }
+
+    fn current_cover_path(&self) -> Option<PathBuf> {
+        self.selected
+            .and_then(|i| self.library.tracks.get(i))
+            .and_then(|t| t.cover.clone())
+            .or_else(|| {
+                self.folder_filter.as_ref().and_then(|folder| {
+                    self.library
+                        .tracks
+                        .iter()
+                        .find(|t| Path::new(&t.folder) == folder || t.folder.starts_with(&format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR)))
+                        .and_then(|t| t.cover.clone())
+                })
+            })
+    }
+
+    fn show_folder_tree(ui: &mut egui::Ui, nodes: &[FolderNode], selected: &mut Option<PathBuf>) {
+        for node in nodes {
+            let label = format!("{} ({})", node.name, node.track_count);
+            let is_sel = selected
+                .as_ref()
+                .map(|p| paths_eq(p, &node.path))
+                .unwrap_or(false);
+            if node.children.is_empty() {
+                if ui.selectable_label(is_sel, label).clicked() {
+                    *selected = Some(node.path.clone());
+                }
+            } else {
+                let id = ui.make_persistent_id(("folder", node.path.to_string_lossy().to_string()));
+                egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+                    .show_header(ui, |ui| {
+                        if ui.selectable_label(is_sel, label).clicked() {
+                            *selected = Some(node.path.clone());
+                        }
+                    })
+                    .body(|ui| {
+                        let children: Vec<_> = node.children.values().cloned().collect();
+                        Self::show_folder_tree(ui, &children, selected);
+                    });
             }
         }
     }
@@ -247,8 +327,14 @@ impl eframe::App for HiFiApp {
             });
         });
 
+        // Cover for now-playing (load before panels that need it)
+        let cover_path = self.current_cover_path();
+        let cover_tex = cover_path
+            .as_ref()
+            .and_then(|p| self.cover_texture(ctx, p));
+
         egui::TopBottomPanel::bottom("bottom")
-            .exact_height(120.0)
+            .exact_height(132.0)
             .show(ctx, |ui| {
                 let title = self
                     .selected
@@ -268,6 +354,26 @@ impl eframe::App for HiFiApp {
                     tr.t("shared")
                 };
                 ui.horizontal(|ui| {
+                    // Cover art
+                    let cover_size = egui::vec2(108.0, 108.0);
+                    if let Some(tex) = cover_tex {
+                        ui.add(egui::Image::new(&tex).fit_to_exact_size(cover_size));
+                    } else {
+                        let (rect, _) = ui.allocate_exact_size(cover_size, egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            rect,
+                            4.0,
+                            egui::Color32::from_rgb(30, 36, 42),
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            tr.t("no_cover"),
+                            egui::FontId::proportional(12.0),
+                            egui::Color32::from_rgb(140, 150, 160),
+                        );
+                    }
+                    ui.add_space(10.0);
                     ui.vertical(|ui| {
                         ui.strong(title);
                         ui.label(&snap.status);
@@ -291,8 +397,14 @@ impl eframe::App for HiFiApp {
                                     self.engine.send(EngineCommand::Resume);
                                 } else if let Some(i) = self.selected {
                                     self.play_index(i);
-                                } else if !self.library.tracks.is_empty() {
-                                    self.play_index(0);
+                                } else {
+                                    let idxs = self.library.filtered(
+                                        &self.query,
+                                        self.folder_filter.as_deref(),
+                                    );
+                                    if let Some(&i) = idxs.first() {
+                                        self.play_index(i);
+                                    }
                                 }
                             }
                             if ui.button("⏭").clicked() {
@@ -379,6 +491,25 @@ impl eframe::App for HiFiApp {
                             );
                         });
                     });
+                });
+            });
+
+        egui::SidePanel::left("folders")
+            .default_width(240.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                let tr = self.tr();
+                ui.heading(tr.t("folders"));
+                if ui
+                    .selectable_label(self.folder_filter.is_none(), tr.t("all_tracks"))
+                    .clicked()
+                {
+                    self.folder_filter = None;
+                }
+                ui.separator();
+                let tree = self.library.folder_tree();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    Self::show_folder_tree(ui, &tree, &mut self.folder_filter);
                 });
             });
 
@@ -483,9 +614,17 @@ impl eframe::App for HiFiApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let tr = self.tr();
-            ui.heading(tr.tf("library", self.library.tracks.len()));
+            let indices = self
+                .library
+                .filtered(&self.query, self.folder_filter.as_deref());
+            ui.horizontal(|ui| {
+                ui.heading(tr.tf("library", self.library.tracks.len()));
+                ui.label(egui::RichText::new(tr.tf("tracks_in_folder", indices.len())).weak());
+            });
+            if let Some(ref folder) = self.folder_filter {
+                ui.label(egui::RichText::new(folder.to_string_lossy()).small().weak());
+            }
             let unknown_artist = tr.t("unknown_artist");
-            let indices = self.library.filtered(&self.query);
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Grid::new("tracks")
                     .striped(true)
@@ -504,7 +643,7 @@ impl eframe::App for HiFiApp {
                                 if f.is_empty() {
                                     tr.t("local")
                                 } else {
-                                    shorten(f, 40)
+                                    shorten(f, 48)
                                 }
                             };
                             let selected = self.selected == Some(idx);
@@ -550,7 +689,29 @@ fn shorten(s: &str, n: usize) -> String {
     }
 }
 
-#[allow(dead_code)]
-fn _path_hint(p: PathBuf) -> PathBuf {
-    p
+fn paths_eq(a: &Path, b: &Path) -> bool {
+    a == b || a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+fn resize_color_image(img: &egui::ColorImage, max_side: usize) -> egui::ColorImage {
+    let w = img.width();
+    let h = img.height();
+    let scale = (max_side as f32 / w.max(h) as f32).min(1.0);
+    if scale >= 0.999 {
+        return img.clone();
+    }
+    let nw = ((w as f32) * scale).round().max(1.0) as usize;
+    let nh = ((h as f32) * scale).round().max(1.0) as usize;
+    let mut out = vec![egui::Color32::TRANSPARENT; nw * nh];
+    for y in 0..nh {
+        for x in 0..nw {
+            let sx = x * w / nw;
+            let sy = y * h / nh;
+            out[y * nw + x] = img.pixels[sy * w + sx];
+        }
+    }
+    egui::ColorImage {
+        size: [nw, nh],
+        pixels: out,
+    }
 }

@@ -3,10 +3,15 @@
 //! Heavy work (reading multi‑MB TTC/TTF) is done off the UI thread so the window
 //! can appear immediately. Prefer smaller fonts first — Microsoft YaHei TTC is
 //! ~17 MB and, combined with Defender scanning, can stall startup for a minute+.
+//!
+//! On modern macOS, PingFang moved out of `/System/Library/Fonts/` (and
+//! `PingFangUI.ttc` uses a private `hvgl` format egui cannot parse). Prefer
+//! always-present faces such as STHeiti / Songti / Hiragino Sans GB, and allow
+//! larger files than the old Windows-oriented 10–12 MB caps.
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;
@@ -32,7 +37,7 @@ pub fn start_cjk_font_load() -> FontLoadRx {
                 Some((bytes, name, index, path)) => {
                     let read_ms = t0.elapsed().as_millis();
                     eprintln!(
-                        "CJK font read {} in {read_ms} ms ({} bytes)",
+                        "CJK font read {} in {read_ms} ms ({} bytes, face {index})",
                         path.display(),
                         bytes.len()
                     );
@@ -81,8 +86,33 @@ pub fn apply_cjk_font(ctx: &egui::Context, loaded: FontLoadResult) -> String {
     name
 }
 
+/// Max bytes we will still `set_fonts` with on the UI thread.
+/// Windows keeps a tighter cap (Defender + huge YaHei). macOS/Linux need room
+/// for Songti / STHeiti / Arial Unicode (~15–40 MB).
+pub fn apply_size_limit_bytes() -> usize {
+    #[cfg(windows)]
+    {
+        12 * 1024 * 1024
+    }
+    #[cfg(not(windows))]
+    {
+        48 * 1024 * 1024
+    }
+}
+
+fn soft_max_bytes() -> u64 {
+    #[cfg(windows)]
+    {
+        10 * 1024 * 1024
+    }
+    #[cfg(not(windows))]
+    {
+        // Prefer lighter faces when several exist; still allow typical Mac CJK TTCs.
+        28 * 1024 * 1024
+    }
+}
+
 fn load_cjk_font_bytes() -> Option<(Vec<u8>, String, u32, PathBuf)> {
-    // Prefer smaller files first. YaHei TTC is last-resort because it is huge.
     let mut found: Vec<(PathBuf, String, u32, u64)> = Vec::new();
     for (path, name, index) in candidate_fonts() {
         if let Ok(meta) = fs::metadata(&path) {
@@ -94,11 +124,10 @@ fn load_cjk_font_bytes() -> Option<(Vec<u8>, String, u32, PathBuf)> {
     if found.is_empty() {
         return None;
     }
-    // Soft cap: skip fonts > 10 MB when a smaller candidate exists (YaHei TTC is ~17 MB).
-    const SOFT_MAX: u64 = 10 * 1024 * 1024;
-    let has_small = found.iter().any(|(_, _, _, len)| *len <= SOFT_MAX);
+    let soft = soft_max_bytes();
+    let has_small = found.iter().any(|(_, _, _, len)| *len <= soft);
     if has_small {
-        found.retain(|(_, _, _, len)| *len <= SOFT_MAX);
+        found.retain(|(_, _, _, len)| *len <= soft);
     }
     found.sort_by_key(|(_, _, _, len)| *len);
 
@@ -109,6 +138,10 @@ fn load_cjk_font_bytes() -> Option<(Vec<u8>, String, u32, PathBuf)> {
     } else {
         None
     }
+}
+
+fn push_font(list: &mut Vec<(PathBuf, String, u32)>, path: PathBuf, name: &str, index: u32) {
+    list.push((path, name.into(), index));
 }
 
 fn candidate_fonts() -> Vec<(PathBuf, String, u32)> {
@@ -128,7 +161,7 @@ fn candidate_fonts() -> Vec<(PathBuf, String, u32)> {
             (fonts.join("simkai.ttf"), "simkai".into(), 0),
             (fonts.join("NotoSansSC-Regular.otf"), "noto_sans_sc".into(), 0),
             (fonts.join("SourceHanSansSC-Regular.otf"), "source_han_sans".into(), 0),
-            // Large — only used if nothing ≤ 12 MB exists.
+            // Large — only used if nothing ≤ soft max exists.
             (fonts.join("msyh.ttc"), "microsoft_yahei".into(), 0),
             (fonts.join("simsun.ttc"), "simsun".into(), 0),
         ]);
@@ -136,23 +169,42 @@ fn candidate_fonts() -> Vec<(PathBuf, String, u32)> {
 
     #[cfg(target_os = "macos")]
     {
-        list.extend([
+        // Prefer always-present, FreeType-friendly collections. Do NOT use
+        // PingFangUI.ttc (Apple private `hvgl` — egui cannot parse it).
+        // Order ≈ preference for smaller / more reliable SC faces.
+        let fixed: &[(&str, &str, u32)] = &[
+            ("/System/Library/Fonts/STHeiti Light.ttc", "stheiti_light", 0),
+            ("/System/Library/Fonts/STHeiti Medium.ttc", "stheiti_medium", 0),
+            ("/System/Library/Fonts/Hiragino Sans GB.ttc", "hiragino_sans_gb", 0),
             (
-                PathBuf::from("/System/Library/Fonts/PingFang.ttc"),
-                "pingfang".into(),
+                "/System/Library/Fonts/Supplemental/Songti.ttc",
+                "songti_sc",
                 0,
             ),
+            ("/System/Library/Fonts/Supplemental/Kaiti.ttc", "kaiti_sc", 0),
             (
-                PathBuf::from("/System/Library/Fonts/STHeiti Light.ttc"),
-                "stheiti".into(),
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "arial_unicode",
                 0,
             ),
+            ("/Library/Fonts/Arial Unicode.ttf", "arial_unicode", 0),
+            ("/Library/Fonts/Songti.ttc", "songti_sc", 0),
+            ("/Library/Fonts/Kaiti.ttc", "kaiti_sc", 0),
+            // Older macOS still ships PingFang here.
+            ("/System/Library/Fonts/PingFang.ttc", "pingfang", 0),
             (
-                PathBuf::from("/Library/Fonts/Arial Unicode.ttf"),
-                "arial_unicode".into(),
+                "/System/Library/Fonts/Supplemental/PingFang.ttc",
+                "pingfang",
                 0,
             ),
-        ]);
+        ];
+        for (path, name, index) in fixed {
+            push_font(&mut list, PathBuf::from(path), name, *index);
+        }
+        // Sequoia+: classic PingFang.ttc may live under AssetsV2 (hash varies).
+        for path in discover_assetsv2_pingfang() {
+            push_font(&mut list, path, "pingfang", 0);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -183,8 +235,50 @@ fn candidate_fonts() -> Vec<(PathBuf, String, u32)> {
                 "noto_cjk".into(),
                 0,
             ),
+            (
+                PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf"),
+                "noto_cjk_sc".into(),
+                0,
+            ),
         ]);
     }
 
     list
+}
+
+#[cfg(target_os = "macos")]
+fn discover_assetsv2_pingfang() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let root = Path::new("/System/Library/AssetsV2");
+    let Ok(entries) = fs::read_dir(root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Font7 on Sequoia, Font8 on later; match any MobileAsset_Font*.
+        if !name.starts_with("com_apple_MobileAsset_Font") {
+            continue;
+        }
+        let Ok(assets) = fs::read_dir(entry.path()) else {
+            continue;
+        };
+        for asset in assets.flatten() {
+            let data = asset.path().join("AssetData");
+            if let Ok(files) = fs::read_dir(&data) {
+                for f in files.flatten() {
+                    let p = f.path();
+                    let fname = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default();
+                    // Classic OpenType PingFang only — never PingFangUI (hvgl).
+                    if fname.eq_ignore_ascii_case("PingFang.ttc") {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
 }

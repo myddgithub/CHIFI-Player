@@ -1,6 +1,11 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.9
+-----
+- 修复 macOS 中文乱码/缺字：放宽字体体积上限，优先 STHeiti / Songti / Hiragino；
+  适配 Sequoia+ PingFang 路径；忽略无法解析的 PingFangUI（hvgl）
+
 0.1.8
 -----
 - macOS 单机版：CoreAudio 共享输出；CI 产出 HiFiPlayer.app（arm64）zip

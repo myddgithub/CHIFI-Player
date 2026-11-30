@@ -1638,10 +1638,17 @@ impl eframe::App for HiFiApp {
         if let Some(rx) = self.font_load_rx.take() {
             match rx.try_recv() {
                 Ok(loaded) => {
-                    // Huge TTC + set_fonts on the UI thread can freeze for a minute.
-                    if loaded.bytes.len() > 12 * 1024 * 1024 {
+                    // Windows: huge YaHei + Defender can freeze set_fonts; macOS
+                    // needs ~15–40 MB Songti/STHeiti so the limit is higher there.
+                    if loaded.bytes.len() > fonts::apply_size_limit_bytes() {
                         let tr = self.tr();
                         self.font_status = tr.t("font_too_large");
+                        eprintln!(
+                            "CJK font skipped ({} bytes > limit {}): {}",
+                            loaded.bytes.len(),
+                            fonts::apply_size_limit_bytes(),
+                            loaded.path.display()
+                        );
                     } else {
                         let name = fonts::apply_cjk_font(ctx, loaded);
                         let tr = self.tr();

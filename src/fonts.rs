@@ -11,7 +11,9 @@
 
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(target_os = "macos")]
+use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Instant;

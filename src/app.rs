@@ -1074,7 +1074,11 @@ impl HiFiApp {
                     changed = true;
                 }
             }
-            if ui.add(eq_btn(&tr.t("autoeq_import"), false)).clicked() {
+            if ui
+                .add(eq_btn(&tr.t("autoeq_import"), false))
+                .on_hover_text(tr.t("autoeq_hint"))
+                .clicked()
+            {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("AutoEq / EQ", &["txt", "csv", "tsv"])
                     .pick_file()
@@ -1097,7 +1101,6 @@ impl HiFiApp {
                 }
             }
         });
-        ui.label(bright(&tr.t("autoeq_hint")).small());
         for i in 0..EQ_BANDS {
             let label = if EQ_FREQS[i] >= 1000.0 {
                 format!("{:.0}k", EQ_FREQS[i] / 1000.0)
@@ -1220,35 +1223,33 @@ impl HiFiApp {
 
             ui.separator();
             ui.label(bright(&tr.t("output")));
+            ui.label(bright(&format!("{snap_device} · {snap_rate} Hz")).small());
             #[cfg(windows)]
             {
-                ui.checkbox(&mut self.prefer_exclusive, bright(&tr.t("prefer_exclusive")));
-                ui.label(bright(&self.exclusive_note()).small());
+                let exclusive_tip = self.exclusive_note();
+                ui.checkbox(&mut self.prefer_exclusive, bright(&tr.t("prefer_exclusive")))
+                    .on_hover_text(exclusive_tip);
             }
-            #[cfg(not(windows))]
-            {
-                ui.label(bright(&tr.t("exclusive_win_only")).small());
-            }
-            ui.label(bright(&format!("{snap_device} · {snap_rate} Hz")).small());
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.label(bright(&tr.t("dsd_output")));
             ui.horizontal(|ui| {
                 use crate::engine::dsd_out::DsdOutputMode;
                 #[cfg(windows)]
-                let modes = [
-                    DsdOutputMode::Pcm,
-                    DsdOutputMode::Dop,
-                    DsdOutputMode::AsioNative,
+                let modes: &[(DsdOutputMode, &str)] = &[
+                    (DsdOutputMode::Pcm, ""),
+                    (DsdOutputMode::Dop, "dsd_dop_hint"),
+                    (DsdOutputMode::AsioNative, "dsd_asio_hint"),
                 ];
                 #[cfg(not(windows))]
-                let modes = [DsdOutputMode::Pcm];
-                for m in modes {
+                let modes: &[(DsdOutputMode, &str)] = &[(DsdOutputMode::Pcm, "dsd_mac_pcm_only")];
+                for &(m, tip_key) in modes {
                     let selected = self.dsd_mode == m;
-                    if ui
-                        .selectable_label(selected, bright(&tr.t(m.key())))
-                        .clicked()
-                    {
+                    let mut resp = ui.selectable_label(selected, bright(&tr.t(m.key())));
+                    if !tip_key.is_empty() {
+                        resp = resp.on_hover_text(tr.t(tip_key));
+                    }
+                    if resp.clicked() {
                         self.dsd_mode = m;
                         self.engine
                             .send(EngineCommand::SetDsdMode(m));
@@ -1258,56 +1259,38 @@ impl HiFiApp {
             });
             #[cfg(windows)]
             {
-                ui.label(bright(&tr.t("dsd_dop_hint")).small());
-                ui.label(bright(&tr.t("dsd_asio_hint")).small());
-                if crate::engine::asio_dsd::native_dsd_available() {
-                    ui.label(bright(&tr.t("dsd_asio_ready")).small());
-                } else {
-                    ui.label(bright(&tr.t("dsd_asio_stub")).small());
-                }
-                ui.add_space(4.0);
-                ui.label(bright(&tr.t("asio_drivers")));
-                self.ensure_asio_cache();
-                let (cpal_asio, asio) = self.asio_cache.clone().unwrap_or_default();
-                if crate::engine::output::asio_feature_enabled() {
-                    ui.label(bright(&tr.t("asio_build_yes")).small());
-                    if !cpal_asio.is_empty() {
-                        ui.label(bright(&tr.t("asio_cpal_devs")).small());
-                        for n in &cpal_asio {
-                            ui.label(bright(&format!("· {n}")).small());
-                        }
-                    }
-                } else {
-                    ui.label(bright(&tr.t("asio_build_no")).small());
-                }
-                if asio.is_empty() {
-                    ui.label(bright(&tr.t("asio_none")).small());
-                } else {
-                    let sonyish = asio.iter().any(|d| {
-                        let n = d.name.to_ascii_lowercase();
-                        n.contains("sony") || n.contains("walkman") || n.contains("nw-")
-                    });
-                    for d in &asio {
-                        let line = if d.clsid.is_empty() {
-                            format!("· {}", d.name)
+                egui::CollapsingHeader::new(bright(&tr.t("asio_drivers")))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        self.ensure_asio_cache();
+                        let (cpal_asio, asio) = self.asio_cache.clone().unwrap_or_default();
+                        if crate::engine::output::asio_feature_enabled() {
+                            ui.label(bright(&tr.t("asio_build_yes")).small());
+                            if crate::engine::asio_dsd::native_dsd_available() {
+                                ui.label(bright(&tr.t("dsd_asio_ready")).small());
+                            } else {
+                                ui.label(bright(&tr.t("dsd_asio_stub")).small());
+                            }
+                            if !cpal_asio.is_empty() {
+                                for n in &cpal_asio {
+                                    ui.label(bright(&format!("· {n}")).small());
+                                }
+                            }
                         } else {
-                            format!("· {} ({})", d.name, d.clsid)
-                        };
-                        ui.label(bright(&line).small());
-                    }
-                    if sonyish {
-                        ui.label(bright(&tr.t("asio_sony_ok")).small());
-                    }
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                ui.label(bright(&tr.t("dsd_mac_pcm_only")).small());
+                            ui.label(bright(&tr.t("asio_build_no")).small());
+                        }
+                        if asio.is_empty() {
+                            ui.label(bright(&tr.t("asio_none")).small());
+                        } else {
+                            for d in &asio {
+                                ui.label(bright(&format!("· {}", d.name)).small());
+                            }
+                        }
+                    });
             }
 
             ui.separator();
             ui.label(bright(&tr.t("network")).strong());
-            ui.label(bright(&tr.t("network_hint")).small());
             ui.horizontal(|ui| {
                 let label = if self.upnp_scanning {
                     tr.t("upnp_scanning")
@@ -1316,6 +1299,7 @@ impl HiFiApp {
                 };
                 if ui
                     .add_enabled(!self.upnp_scanning, egui::Button::new(bright(&label)))
+                    .on_hover_text(tr.t("network_hint"))
                     .clicked()
                 {
                     self.start_upnp_scan();
@@ -1324,12 +1308,10 @@ impl HiFiApp {
             if !self.upnp_status.is_empty() {
                 ui.label(bright(&self.upnp_status).small());
             }
-            if self.upnp_devices.is_empty() && !self.upnp_scanning {
-                ui.label(bright(&tr.t("upnp_none")).small());
-            } else {
+            if !self.upnp_devices.is_empty() {
                 let mut open_loc: Option<String> = None;
                 for d in &self.upnp_devices {
-                    let line = format!("[{}] {} — {}", d.kind, d.name, d.location);
+                    let line = format!("[{}] {}", d.kind, d.name);
                     let can_browse = d.kind == "MediaServer" || d.kind == "RootDevice";
                     if can_browse {
                         if ui
@@ -1337,13 +1319,14 @@ impl HiFiApp {
                                 !self.upnp_browse_busy,
                                 egui::Button::new(bright(&format!("· {line}"))),
                             )
-                            .on_hover_text(tr.t("upnp_open_hint"))
+                            .on_hover_text(format!("{}\n{}", tr.t("upnp_open_hint"), d.location))
                             .clicked()
                         {
                             open_loc = Some(d.location.clone());
                         }
                     } else {
-                        ui.label(bright(&format!("· {line}")).small());
+                        ui.label(bright(&format!("· {line}")).small())
+                            .on_hover_text(&d.location);
                     }
                 }
                 if let Some(loc) = open_loc {
@@ -1405,65 +1388,61 @@ impl HiFiApp {
             }
 
             ui.separator();
-            ui.label(bright(&tr.t("font_section")));
-            ui.label(bright(&self.font_status).small());
-
-            ui.separator();
             ui.label(bright(&tr.t("folders")));
             ui.label(bright(&tr.tf("library", self.library.tracks.len())).small());
-            if ui.button(bright(&tr.t("clear_library"))).clicked() {
-                self.library = Library::default();
-                self.selected = None;
-                self.lib_filter = LibFilter::All;
-                self.cover_textures.clear();
-                self.cover_decoded.clear();
-                self.cover_miss.clear();
-                self.cover_decode_miss.clear();
-                self.cover_resolve_inflight.clear();
-                self.cover_decode_inflight.clear();
-                self.status_line = self.tr().t("ready");
-                self.mark_persist();
-                self.flush_persist_if_dirty();
-            }
-            if ui.button(bright(&tr.t("clear_upnp_cache"))).clicked() {
-                let dir = crate::persist::data_dir().join("upnp-cache");
-                let mut n = 0usize;
-                if dir.is_dir() {
-                    if let Ok(rd) = std::fs::read_dir(&dir) {
-                        for e in rd.flatten() {
-                            if e.path().is_file() && std::fs::remove_file(e.path()).is_ok() {
-                                n += 1;
+            ui.horizontal(|ui| {
+                if ui.button(bright(&tr.t("clear_library"))).clicked() {
+                    self.library = Library::default();
+                    self.selected = None;
+                    self.lib_filter = LibFilter::All;
+                    self.cover_textures.clear();
+                    self.cover_decoded.clear();
+                    self.cover_miss.clear();
+                    self.cover_decode_miss.clear();
+                    self.cover_resolve_inflight.clear();
+                    self.cover_decode_inflight.clear();
+                    self.status_line = self.tr().t("ready");
+                    self.mark_persist();
+                    self.flush_persist_if_dirty();
+                }
+                if ui.button(bright(&tr.t("clear_upnp_cache"))).clicked() {
+                    let dir = crate::persist::data_dir().join("upnp-cache");
+                    let mut n = 0usize;
+                    if dir.is_dir() {
+                        if let Ok(rd) = std::fs::read_dir(&dir) {
+                            for e in rd.flatten() {
+                                if e.path().is_file() && std::fs::remove_file(e.path()).is_ok() {
+                                    n += 1;
+                                }
                             }
                         }
                     }
+                    self.status_line = self.tr().tf("clear_upnp_ok", n);
                 }
-                self.status_line = self.tr().tf("clear_upnp_ok", n);
-            }
+            });
 
             ui.separator();
-            ui.label(bright(&tr.t("about")).strong());
-            ui.label(
-                bright(&format!(
-                    "HiFi Player v{} · {}",
-                    env!("CARGO_PKG_VERSION"),
-                    env!("CARGO_PKG_DESCRIPTION")
-                ))
-                .small(),
-            );
-            ui.label(
-                bright(&format!(
-                    "{}: {}",
-                    tr.t("data_dir"),
-                    crate::persist::data_dir().display()
-                ))
-                .small(),
-            );
-            ui.label(bright(&tr.t("about_gapless")).small());
-            ui.label(bright(&tr.t("about_roadmap")).small());
-            ui.label(bright(&tr.t("about_release")).small());
-            ui.add_space(4.0);
-            ui.label(bright(&tr.t("b_note")).small());
-            ui.label(bright(&tr.t("settings_hint")).small());
+            egui::CollapsingHeader::new(bright(&tr.t("about")))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(
+                        bright(&format!("HiFi Player v{}", env!("CARGO_PKG_VERSION"))).small(),
+                    );
+                    ui.label(
+                        bright(&format!(
+                            "{}: {}",
+                            tr.t("data_dir"),
+                            crate::persist::data_dir().display()
+                        ))
+                        .small(),
+                    );
+                    // Only surface font status when still loading or failed.
+                    let font_ok = self.font_status.contains("已加载")
+                        || self.font_status.contains("CJK font loaded");
+                    if !font_ok {
+                        ui.label(bright(&self.font_status).small());
+                    }
+                });
         });
     }
 

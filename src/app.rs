@@ -2262,7 +2262,6 @@ impl eframe::App for HiFiApp {
                         let num_w = 32.0_f32;
                         let star_w = 92.0_f32;
                         let dur_w = 48.0_f32;
-                        let artist_w = (ui.available_width() * 0.24).clamp(64.0, 110.0);
                         let gap = 6.0_f32;
                         let header_h = 18.0_f32;
                         let row_h = 26.0_f32;
@@ -2271,19 +2270,22 @@ impl eframe::App for HiFiApp {
                         let artist_hdr = tr.t("artist");
                         let rating_hdr = tr.t("rating");
                         let duration_hdr = tr.t("duration");
+                        // Split flexible width between title / artist; never let fixed
+                        // columns force title_w into overlapping the artist cell.
+                        let col_widths = |total: f32| -> (f32, f32) {
+                            let fixed = num_w + star_w + dur_w + gap * 4.0;
+                            let rest = (total - fixed).max(0.0);
+                            let artist_w = (rest * 0.28).clamp(0.0, 110.0).min(rest * 0.45);
+                            let title_w = (rest - artist_w).max(0.0);
+                            (title_w, artist_w)
+                        };
 
                         let paint_header = |ui: &mut egui::Ui| {
                             let (rect, _) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), header_h),
                                 egui::Sense::hover(),
                             );
-                            let title_w = (rect.width()
-                                - num_w
-                                - artist_w
-                                - star_w
-                                - dur_w
-                                - gap * 4.0)
-                                .max(40.0);
+                            let (title_w, artist_w) = col_widths(rect.width());
                             let cells = [
                                 (num_w, "#"),
                                 (title_w, title_hdr.as_str()),
@@ -2307,7 +2309,7 @@ impl eframe::App for HiFiApp {
                                 } else {
                                     egui::pos2(cell.left() + 2.0, cell.center().y)
                                 };
-                                ui.painter().text(
+                                ui.painter().with_clip_rect(cell).text(
                                     pos,
                                     align,
                                     *label,
@@ -2381,13 +2383,7 @@ impl eframe::App for HiFiApp {
                                             ui.close_menu();
                                         }
                                     });
-                                    let title_w = (row_rect.width()
-                                        - num_w
-                                        - artist_w
-                                        - star_w
-                                        - dur_w
-                                        - gap * 4.0)
-                                        .max(40.0);
+                                    let (title_w, artist_w) = col_widths(row_rect.width());
                                     let mut x = row_rect.left();
                                     let cell = |x0: f32, w: f32| {
                                         egui::Rect::from_min_size(
@@ -2396,6 +2392,7 @@ impl eframe::App for HiFiApp {
                                         )
                                     };
 
+                                    // Clip to cell so long titles never paint over artist.
                                     let paint_left = |ui: &mut egui::Ui,
                                                      rect: egui::Rect,
                                                      text: &str,
@@ -2407,7 +2404,7 @@ impl eframe::App for HiFiApp {
                                         } else {
                                             egui::FontId::proportional(size)
                                         };
-                                        ui.painter().text(
+                                        ui.painter().with_clip_rect(rect).text(
                                             egui::pos2(rect.left() + 2.0, rect.center().y),
                                             egui::Align2::LEFT_CENTER,
                                             text,
@@ -2433,14 +2430,21 @@ impl eframe::App for HiFiApp {
                                     );
 
                                     // Title
+                                    let title_rect = cell(x, title_w);
                                     paint_left(
                                         ui,
-                                        cell(x, title_w),
+                                        title_rect,
                                         &title,
                                         theme::TEXT_BRIGHT(),
                                         13.0,
                                         false,
                                     );
+                                    ui.interact(
+                                        title_rect,
+                                        row_id.with("title"),
+                                        egui::Sense::hover(),
+                                    )
+                                    .on_hover_text(&title);
                                     x += title_w + gap;
                                     ui.painter().vline(
                                         x - gap * 0.5,
@@ -2449,14 +2453,21 @@ impl eframe::App for HiFiApp {
                                     );
 
                                     // Artist
+                                    let artist_rect = cell(x, artist_w);
                                     paint_left(
                                         ui,
-                                        cell(x, artist_w),
+                                        artist_rect,
                                         &artist,
                                         theme::TEXT(),
                                         12.0,
                                         false,
                                     );
+                                    ui.interact(
+                                        artist_rect,
+                                        row_id.with("artist"),
+                                        egui::Sense::hover(),
+                                    )
+                                    .on_hover_text(&artist);
                                     x += artist_w + gap;
                                     ui.painter().vline(
                                         x - gap * 0.5,

@@ -328,15 +328,23 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     dop_buf.lock().playing = false;
                 }
                 EngineCommand::Resume => {
+                    // After a track finishes, cursor sits at EOF — restart from 0
+                    // instead of no-op (UI play button sends Resume when path is set).
                     if dsd_direct {
                         let mut d = dop_buf.lock();
-                        if !d.samples.is_empty() && d.cursor < d.samples.len() {
+                        if !d.samples.is_empty() {
+                            if d.finished || d.cursor >= d.samples.len() {
+                                d.cursor = 0;
+                            }
                             d.playing = true;
                             d.finished = false;
                         }
                     } else {
                         let mut b = buffer.lock();
-                        if !b.samples.is_empty() && b.cursor < b.samples.len() {
+                        if !b.samples.is_empty() {
+                            if b.finished || b.cursor >= b.samples.len() {
+                                b.cursor = 0;
+                            }
                             b.playing = true;
                             b.finished = false;
                         }

@@ -1992,6 +1992,15 @@ impl eframe::App for HiFiApp {
                             {
                                 if snap.playing {
                                     self.engine.send(EngineCommand::Pause);
+                                } else if snap.finished {
+                                    // Prefer reload so decode/output path is fresh after EOF.
+                                    if let Some(i) = self.selected {
+                                        self.play_index(i);
+                                    } else if let Some(&i) = indices.first() {
+                                        self.play_index(i);
+                                    } else {
+                                        self.engine.send(EngineCommand::Resume);
+                                    }
                                 } else if snap.path.is_some() {
                                     self.engine.send(EngineCommand::Resume);
                                 } else if let Some(i) = self.selected {
@@ -2614,8 +2623,11 @@ impl eframe::App for HiFiApp {
                 let lyrics_on = self.show_lyrics;
                 let gap = 4.0_f32;
 
-                // Lyrics off: top 1/2 cover fills area; bottom 1/2 = wave:语图:频谱:能量 = 2:2:2:1.
+                // Lyrics off: top 1/2 cover; bottom 1/2 = wave:语图:频谱:能量 = 2:2:2:1.
                 // Lyrics on: compact square cover + wave/VU + lyrics panel.
+                // Inter-row gaps MUST be subtracted from the budget — otherwise the
+                // last row (VU / wave R lane) is clipped by the region below.
+                const ROW_GAP: f32 = 1.0;
                 let (cover_side, meter_h, wave_h, gram_h, spectrum_h, vu_h, lyrics_h, time_in_wave) =
                     if lyrics_on {
                         let meter_h = 82.0_f32;
@@ -2623,19 +2635,25 @@ impl eframe::App for HiFiApp {
                             .min((avail.y - meter_h - 140.0).max(140.0))
                             .clamp(140.0, 380.0);
                         let lyrics_h = (avail.y - cover_side - meter_h - 12.0).max(120.0);
-                        (cover_side, meter_h, 48.0, 0.0, 0.0, 16.0, lyrics_h, false)
+                        // time row ≈16 + gap + wave + gap + vu
+                        let time_h = 16.0_f32;
+                        let inner = (meter_h - time_h - ROW_GAP * 2.0).max(20.0);
+                        let wave = (inner * 0.72).floor().max(28.0);
+                        let vu = (inner - wave).max(12.0);
+                        (cover_side, meter_h, wave, 0.0, 0.0, vu, lyrics_h, false)
                     } else {
                         let top_h = avail.y * 0.5;
                         let lower_h = (avail.y - top_h - gap).max(1.0);
-                        // 2+2+2+1 = 7 parts
-                        let unit = lower_h / 7.0;
+                        // three ROW_GAPs between wave|gram|spectrum|vu
+                        let inner = (lower_h - ROW_GAP * 3.0).max(7.0);
+                        let unit = inner / 7.0;
                         (
                             0.0,
                             lower_h,
-                            unit * 2.0,
-                            unit * 2.0,
-                            unit * 2.0,
-                            unit * 1.0,
+                            (unit * 2.0).floor(),
+                            (unit * 2.0).floor(),
+                            (unit * 2.0).floor(),
+                            (unit * 1.0).floor().max(12.0),
                             0.0,
                             true,
                         )
@@ -2746,7 +2764,7 @@ impl eframe::App for HiFiApp {
 
                         // 语图 (spectrogram) + 频谱图 (live spectrum bars) when lyrics hidden.
                         if !lyrics_on && gram_h > 0.0 {
-                            ui.add_space(1.0);
+                            ui.add_space(ROW_GAP);
                             let (gram_rect, gram_resp) = ui.allocate_exact_size(
                                 egui::vec2(bar_w, gram_h),
                                 egui::Sense::click_and_drag(),
@@ -2772,7 +2790,7 @@ impl eframe::App for HiFiApp {
                                 }
                             }
 
-                            ui.add_space(1.0);
+                            ui.add_space(ROW_GAP);
                             let (spectrum_rect, _) = ui.allocate_exact_size(
                                 egui::vec2(bar_w, spectrum_h),
                                 egui::Sense::hover(),
@@ -2780,9 +2798,11 @@ impl eframe::App for HiFiApp {
                             draw_spectrum_bars(ui, spectrum_rect, &snap.live_spectrum);
                         }
 
-                        ui.add_space(1.0);
+                        ui.add_space(ROW_GAP);
+                        // Use remaining height so VU R is never clipped by overflow.
+                        let vu_alloc = ui.available_height().min(vu_h).max(10.0);
                         let (vu_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(bar_w, vu_h), egui::Sense::hover());
+                            ui.allocate_exact_size(egui::vec2(bar_w, vu_alloc), egui::Sense::hover());
                         draw_vu_stacked(ui, vu_rect, snap.peak_l, snap.peak_r);
                     },
                 );
@@ -3042,19 +3062,22 @@ fn draw_waveform_stereo(
     bins: &[crate::engine::player::WaveBin],
     progress: f32,
 ) {
-    let painter = ui.painter();
+    // Clip so R lane cannot be painted under / over the next panel.
+    let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, theme::BG_PANEL());
     painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
 
     let gap = 2.0_f32;
-    let half = (rect.height() - gap) * 0.5;
+    let half = ((rect.height() - gap) * 0.5).floor().max(1.0);
+    let plot_left = rect.left() + 14.0;
+    let plot_right = rect.right() - 2.0;
     let l_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 14.0, rect.top() + 1.0),
-        egui::pos2(rect.right() - 2.0, rect.top() + half),
+        egui::pos2(plot_left, rect.top()),
+        egui::pos2(plot_right, rect.top() + half),
     );
     let r_rect = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 14.0, rect.bottom() - half),
-        egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
+        egui::pos2(plot_left, rect.top() + half + gap),
+        egui::pos2(plot_right, rect.top() + half + gap + half),
     );
 
     painter.text(
@@ -3081,8 +3104,8 @@ fn draw_waveform_stereo(
             theme::palette().text_dim,
         );
     } else {
-        draw_channel_envelope(painter, l_rect, bins, progress, true);
-        draw_channel_envelope(painter, r_rect, bins, progress, false);
+        draw_channel_envelope(&painter, l_rect, bins, progress, true);
+        draw_channel_envelope(&painter, r_rect, bins, progress, false);
     }
 
     painter.hline(
@@ -3101,20 +3124,20 @@ fn draw_waveform_stereo(
 
 /// Stacked L/R energy bars (top = L, bottom = R), fill left → right.
 fn draw_vu_stacked(ui: &mut egui::Ui, rect: egui::Rect, peak_l: f32, peak_r: f32) {
-    let painter = ui.painter();
+    let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 1.0, theme::BG_PANEL());
     painter.rect_stroke(rect, 1.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
 
     let gap = 2.0_f32;
-    let bar_h = ((rect.height() - gap) * 0.5).max(4.0);
-    // Linear level (not sqrt) so L/R stay proportional to true peaks.
+    // Both lanes use the same height and must fit entirely inside `rect`.
+    let bar_h = ((rect.height() - gap) * 0.5).floor().max(4.0);
     let l = peak_l.clamp(0.0, 1.0);
     let r = peak_r.clamp(0.0, 1.0);
     let label_w = 12.0_f32;
     let fill_left = rect.left() + label_w;
     let fill_w = (rect.width() - label_w - 4.0).max(1.0);
 
-    let l_top = rect.top() + 1.0;
+    let l_top = rect.top();
     let r_top = rect.top() + bar_h + gap;
     painter.text(
         egui::pos2(rect.left() + 2.0, l_top + bar_h * 0.5),
@@ -3131,12 +3154,12 @@ fn draw_vu_stacked(ui: &mut egui::Ui, rect: egui::Rect, peak_l: f32, peak_r: f32
         theme::TEXT_BRIGHT(),
     );
     painter.rect_filled(
-        egui::Rect::from_min_size(egui::pos2(fill_left, l_top), egui::vec2(fill_w * l, bar_h - 1.0)),
+        egui::Rect::from_min_size(egui::pos2(fill_left, l_top), egui::vec2(fill_w * l, bar_h)),
         0.0,
         vu_color(l),
     );
     painter.rect_filled(
-        egui::Rect::from_min_size(egui::pos2(fill_left, r_top), egui::vec2(fill_w * r, bar_h - 1.0)),
+        egui::Rect::from_min_size(egui::pos2(fill_left, r_top), egui::vec2(fill_w * r, bar_h)),
         0.0,
         vu_color(r),
     );

@@ -114,35 +114,54 @@ jobs:
           chmod +x "$app/Contents/MacOS/HiFiPlayer"
           cp 构建说明.txt "dist/${zip_name}/使用说明.txt"
           if [[ -f CHANGELOG.txt ]]; then cp CHANGELOG.txt "dist/${zip_name}/CHANGELOG.txt"; fi
+          # Unindented heredoc — leading spaces break Info.plist / confuse Gatekeeper.
           cat > "$app/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
           <dict>
+            <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
             <key>CFBundleExecutable</key><string>HiFiPlayer</string>
             <key>CFBundleIdentifier</key><string>com.hifiplayer.app</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleName</key><string>HiFi Player</string>
+            <key>CFBundleDisplayName</key><string>HiFi Player</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>${ver}</string>
             <key>CFBundleVersion</key><string>${ver}</string>
             <key>LSMinimumSystemVersion</key><string>11.0</string>
+            <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
             <key>NSHighResolutionCapable</key><true/>
+            <key>NSHumanReadableCopyright</key><string>Copyright © HiFi Player</string>
           </dict>
           </plist>
           PLIST
           # Strip accidental leading spaces from plist (heredoc indent)
           sed -i.bak 's/^          //' "$app/Contents/Info.plist" && rm -f "$app/Contents/Info.plist.bak"
+          plutil -lint "$app/Contents/Info.plist"
+          # Ad-hoc sign: unsigned downloads often show「已损坏」under Gatekeeper.
+          codesign --force --deep --sign - "$app"
+          codesign --verify --verbose=2 "$app" || true
+          # Clear any quarantine attrs before zipping (CI usually has none).
+          xattr -cr "$app" || true
           cat > "dist/${zip_name}/README.txt" <<EOF
           HiFi Player v${ver} (macOS ${arch})
           ==================================
-          打开 HiFiPlayer.app 即可（若提示来自身份不明开发者：
-          系统设置 → 隐私与安全性 → 仍要打开）。
+          1. 解压后打开 HiFiPlayer.app
+          2. 若提示「已损坏，无法打开」——这是未公证软件的隔离属性，不是真坏：
+             打开「终端」，执行（把路径改成你的解压目录）：
+               xattr -cr ~/Downloads/HiFiPlayer-macos-arm64/HiFiPlayer.app
+             然后再双击打开。
+          3. 若提示来自身份不明开发者：
+             系统设置 → 隐私与安全性 → 仍要打开
 
           资料库：~/Library/Application Support/HiFiPlayer/
           DSD：转 PCM 后经 CoreAudio 播放（无 WASAPI DoP / ASIO）。
 
           详见 使用说明.txt 与 CHANGELOG.txt。
           EOF
+          # Strip leading spaces from README heredoc indent
+          sed -i.bak 's/^          //' "dist/${zip_name}/README.txt" && rm -f "dist/${zip_name}/README.txt.bak"
           (
             cd dist
             ditto -c -k --sequesterRsrc --keepParent "${zip_name}" "${zip_name}.zip"

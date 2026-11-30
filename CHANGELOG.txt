@@ -1,6 +1,11 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.10
+------
+- 修复 macOS「已损坏，无法打开」：CI 对 .app 做 ad-hoc codesign，并写明
+  `xattr -cr HiFiPlayer.app` 去除下载隔离属性的方法
+
 0.1.9
 -----
 - 修复 macOS 中文乱码/缺字：放宽字体体积上限，优先 STHeiti / Songti / Hiragino；

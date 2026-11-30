@@ -10,7 +10,11 @@ HiFi Player · B 档（Windows / macOS）
 3. 若打了形如 hifi-player-v0.1.8 的 tag，也可在 Releases 页直接下载对应 zip。
 
 Windows 首次运行若出现 SmartScreen：「更多信息」→「仍要运行」。
-macOS 若提示「无法验证开发者」：系统设置 → 隐私与安全性 → 仍要打开。
+macOS：
+- 若提示「已损坏，无法打开」：不是真坏，是隔离属性。终端执行：
+    xattr -cr /你的解压路径/HiFiPlayer.app
+  然后再双击打开（v0.1.10+ 已做 ad-hoc 签名，多数情况可直接开）。
+- 若提示「无法验证开发者」：系统设置 → 隐私与安全性 → 仍要打开。
 
 平台差异：
 - Windows：WASAPI 共享；可选 DoP 独占 / ASIO（需本机 SDK 编译）

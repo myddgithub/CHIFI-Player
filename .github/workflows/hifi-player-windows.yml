@@ -79,7 +79,9 @@ jobs:
 
   build-macos:
     name: Build macOS universal app
-    runs-on: macos-latest
+    runs-on: macos-14
+    # Dual-target build can sit in queue when many macOS jobs start together.
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v4

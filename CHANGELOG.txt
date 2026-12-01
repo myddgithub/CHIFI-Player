@@ -1,10 +1,14 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.18
+------
+- macOS：通用二进制正式发版（arm64 + x86_64 → HiFiPlayer-macos-universal）
+- CI：通用包仅在 tag / 手动触发时构建，避免与 PR 抢 Mac runner 被取消
+
 0.1.17
 ------
-- macOS：CI 产出通用二进制（arm64 + x86_64），M 系列与 Intel 均可使用
-  （制品名 HiFiPlayer-macos-universal）
+- macOS：CI 改为产出通用二进制（arm64 + x86_64）；发版曾因 runner 取消未出包
 
 0.1.16
 ------

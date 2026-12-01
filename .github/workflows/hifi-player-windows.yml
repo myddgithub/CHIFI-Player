@@ -79,8 +79,10 @@ jobs:
 
   build-macos:
     name: Build macOS universal app
-    runs-on: macos-14
-    # Dual-target build can sit in queue when many macOS jobs start together.
+    # Only on tags / manual dispatch — avoid branch+PR+tag all fighting for scarce macOS runners
+    # (previous attempts cancelled the macOS job before it got a runner).
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/hifi-player-')
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - name: Checkout

@@ -238,6 +238,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut native_dsd: Option<super::asio_dsd::NativeDsdSession> = None;
     let mut asio_driver_cache: Option<Vec<dsd_out::AsioDriverInfo>> = None;
     let mut pending_overview_spec = false;
+    let mut pending_waveform = false;
     let mut live_spec_cache = SpecGram::empty();
     let mut live_spectrum_cache: Vec<f32> = Vec::new();
     let mut live_spec_tick: u32 = 0;
@@ -313,14 +314,17 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     if already {
                         continue;
                     }
-                    // DSD/DoP path cannot swap into the PCM buffer gaplessly yet.
-                    if dsd_direct {
+                    // DSD convert on this thread freezes meters and contends with the
+                    // audio callback — skip gapless prime for DSF/DFF/SACD.
+                    if dsd_direct
+                        || super::dsd::is_dsd_file(&path)
+                        || super::dsd::parse_sacd_path(&path).is_some()
+                    {
                         primed_next = None;
                         continue;
                     }
                     match decoder::decode_file(&path, pcm_sr) {
                         Ok(decoded) => {
-                            // Waveform only — full spectrogram is expensive; build on swap / idle.
                             let wave = build_waveform(&decoded.samples, 512);
                             primed_next = Some((path, decoded, wave, SpecGram::empty()));
                         }
@@ -408,6 +412,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     dsd_direct = false;
                     primed_next = None;
                     pending_overview_spec = false;
+                    pending_waveform = false;
 
                     let name = path
                         .file_name()
@@ -442,6 +447,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
                     let is_dsd = super::dsd::is_dsd_file(&path)
                         || super::dsd::parse_sacd_path(&path).is_some();
+                    if is_dsd {
+                        snap.lock().status = format!("DSD→PCM 转换中… ({name})");
+                    }
 
                     // ASIO native / DoP only for real DSD — never run `reg query` on MP3/FLAC.
                     if dsd_mode == DsdOutputMode::AsioNative && is_dsd {
@@ -590,8 +598,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             current_path = Some(path.clone());
                             target_sr = pcm_sr;
                             dsd_direct = false;
-                            // Start audio ASAP — do not wait on the full-track spectrogram.
-                            let wave = build_waveform(&decoded.samples, 512);
+                            // Start audio immediately — defer full-track waveform/spectrogram
+                            // (O(n) over DSD→PCM buffers can take seconds on Mac).
                             {
                                 let mut b = buffer.lock();
                                 b.samples = decoded.samples;
@@ -599,7 +607,6 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 b.playing = true;
                                 b.finished = false;
                                 b.rate_frac = 0.0;
-                                // Keep user-chosen rate across tracks.
                             }
                             {
                                 let mut s = snap.lock();
@@ -612,12 +619,13 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 s.playing = true;
                                 s.status = "playing".into();
                                 s.mode = mode;
-                                s.waveform = wave;
+                                s.waveform.clear();
                                 s.spectrogram = SpecGram::empty();
                                 s.live_spectrogram = SpecGram::empty();
+                                s.live_wave.clear();
                             }
                             elog(&format!("playing ok dur={duration:.2}s sr={pcm_sr}"));
-                            // Overview spectrogram after audible start (cheaper grid than before).
+                            pending_waveform = true;
                             pending_overview_spec = true;
                         }
                         Err(e) => {
@@ -721,57 +729,95 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         continue;
                     }
                 }
-                let b = buffer.lock();
-                let pos = (b.cursor as f64 / 2.0) / target_sr as f64;
+                // Snapshot meter inputs under a short lock, then run FFT outside it so
+                // the CoreAudio/WASAPI callback is not stalled (Mac DSF stutter root cause).
                 const LIVE_WINDOW_SECS: f64 = 4.0;
                 const LIVE_BINS: usize = 384;
-                let (live, win_start, win_secs) = if b.playing && !b.samples.is_empty() {
-                    extract_live_window(
-                        &b.samples,
-                        b.cursor,
-                        target_sr,
-                        LIVE_WINDOW_SECS,
-                        LIVE_BINS,
-                    )
-                } else {
-                    (Vec::new(), 0.0, LIVE_WINDOW_SECS)
-                };
-                // Live spectrogram + spectrum analyzer near the playhead.
-                live_spec_tick = live_spec_tick.wrapping_add(1);
-                if b.playing && !b.samples.is_empty() {
-                    if live_spec_tick % 5 == 0 {
-                        let (mono, _, _) = extract_live_mono(
+                let (
+                    playing_now,
+                    finished_ui,
+                    pos,
+                    rate_now,
+                    peak_l,
+                    peak_r,
+                    rms_l,
+                    rms_r,
+                    live,
+                    win_start,
+                    win_secs,
+                    mono_long,
+                    mono_short,
+                ) = {
+                    let b = buffer.lock();
+                    let pos = (b.cursor as f64 / 2.0) / target_sr as f64;
+                    let (live, win_start, win_secs) = if b.playing && !b.samples.is_empty() {
+                        extract_live_window(
                             &b.samples,
                             b.cursor,
                             target_sr,
                             LIVE_WINDOW_SECS,
-                        );
-                        live_spec_cache = spectrogram::build_from_mono(&mono, 320, 128);
-                    }
-                    // Spectrum bars every tick (~16 ms) from a short window at the cursor.
-                    let (mono_now, _, _) =
-                        extract_live_mono(&b.samples, b.cursor, target_sr, 0.046);
-                    live_spectrum_cache = spectrogram::spectrum_bars_from_mono(&mono_now, 96);
+                            LIVE_BINS,
+                        )
+                    } else {
+                        (Vec::new(), 0.0, LIVE_WINDOW_SECS)
+                    };
+                    live_spec_tick = live_spec_tick.wrapping_add(1);
+                    let need_long = b.playing && !b.samples.is_empty() && live_spec_tick % 5 == 0;
+                    let need_short = b.playing && !b.samples.is_empty();
+                    let mono_long = if need_long {
+                        Some(extract_live_mono(
+                            &b.samples,
+                            b.cursor,
+                            target_sr,
+                            LIVE_WINDOW_SECS,
+                        ).0)
+                    } else {
+                        None
+                    };
+                    let mono_short = if need_short {
+                        Some(extract_live_mono(&b.samples, b.cursor, target_sr, 0.046).0)
+                    } else {
+                        None
+                    };
+                    (
+                        b.playing,
+                        b.finished,
+                        pos,
+                        b.playback_rate,
+                        b.dsp.peak_l,
+                        b.dsp.peak_r,
+                        b.dsp.rms_l,
+                        b.dsp.rms_r,
+                        live,
+                        win_start,
+                        win_secs,
+                        mono_long,
+                        mono_short,
+                    )
+                };
+                if let Some(mono) = mono_long {
+                    live_spec_cache = spectrogram::build_from_mono(&mono, 320, 128);
+                }
+                if let Some(mono) = mono_short {
+                    live_spectrum_cache = spectrogram::spectrum_bars_from_mono(&mono, 96);
                 } else {
                     live_spec_cache = SpecGram::empty();
                     live_spectrum_cache.clear();
                 }
                 let live_spec = live_spec_cache.clone();
                 let live_spectrum = live_spectrum_cache.clone();
-                let rate_now = b.playback_rate;
                 let mut s = snap.lock();
-                s.playing = b.playing;
-                s.finished = b.finished;
+                s.playing = playing_now;
+                s.finished = finished_ui;
                 s.position_secs = pos;
                 s.duration_secs = duration;
                 s.path = current_path.clone();
                 s.playback_rate = rate_now;
-                // When idle, force meters to zero so L/R never stick at unequal leftovers.
-                if b.playing {
-                    s.peak_l = b.dsp.peak_l;
-                    s.peak_r = b.dsp.peak_r;
-                    s.rms_l = b.dsp.rms_l;
-                    s.rms_r = b.dsp.rms_r;
+                if playing_now {
+                    s.peak_l = peak_l;
+                    s.peak_r = peak_r;
+                    s.rms_l = rms_l;
+                    s.rms_r = rms_r;
                 } else {
                     s.peak_l = 0.0;
                     s.peak_r = 0.0;
@@ -786,8 +832,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.live_window_start = win_start;
                 s.live_window_secs = win_secs;
                 s.gapless_armed = primed_next.is_some();
-                if b.finished {
-                    // Keep UI from racing LoadAndPlay while a primed track is about to swap.
+                if finished_ui {
                     if primed_next.is_some() {
                         s.finished = false;
                         s.status = "gapless…".into();
@@ -803,10 +848,21 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             snap.lock().gapless_armed = false;
         }
 
+        // Deferred full-track waveform — subsample under a short lock, build outside.
+        if pending_waveform && !dsd_direct {
+            pending_waveform = false;
+            let slim = {
+                let b = buffer.lock();
+                subsample_stereo_for_wave(&b.samples, 256_000)
+            };
+            if !slim.is_empty() {
+                snap.lock().waveform = build_waveform(&slim, 512);
+            }
+        }
+
         // Build overview spectrogram only after playback has already started.
         if pending_overview_spec && !dsd_direct {
             pending_overview_spec = false;
-            // Subsample under the lock into a small mono buffer — never clone the full PCM.
             let mono = {
                 let b = buffer.lock();
                 subsample_mono_overview(&b.samples, 48_000)
@@ -817,6 +873,26 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             }
         }
     }
+}
+
+/// Keep stereo interleaved but cap frame count so waveform build stays off the audio lock.
+fn subsample_stereo_for_wave(samples: &[f32], max_frames: usize) -> Vec<f32> {
+    let frames = samples.len() / 2;
+    if frames == 0 || max_frames == 0 {
+        return Vec::new();
+    }
+    if frames <= max_frames {
+        return samples.to_vec();
+    }
+    let step = (frames / max_frames).max(1);
+    let mut out = Vec::with_capacity((frames / step) * 2 + 2);
+    let mut i = 0usize;
+    while i < frames {
+        out.push(samples[i * 2]);
+        out.push(samples[i * 2 + 1]);
+        i += step;
+    }
+    out
 }
 
 /// Down-mix stereo PCM to ≤`max_frames` mono samples for a cheap overview spectrogram.

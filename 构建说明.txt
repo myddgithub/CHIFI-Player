@@ -6,7 +6,7 @@ HiFi Player · B 档（Windows / macOS）
 1. 打开仓库 GitHub → Actions →「HiFi Player Build」
 2. 选最新成功的一次运行 → Artifacts：
    - Windows：HiFiPlayer-windows-x64 → 解压后双击 HiFiPlayer.exe
-   - macOS：HiFiPlayer-macos-arm64（Apple Silicon）→ 解压后打开 HiFiPlayer.app
+   - macOS：HiFiPlayer-macos-universal（Apple Silicon + Intel 通用）→ 解压后打开 HiFiPlayer.app
 3. 若打了形如 hifi-player-v0.1.8 的 tag，也可在 Releases 页直接下载对应 zip。
 
 Windows 首次运行若出现 SmartScreen：「更多信息」→「仍要运行」。
@@ -15,6 +15,7 @@ macOS：
     xattr -cr /你的解压路径/HiFiPlayer.app
   然后再双击打开（v0.1.10+ 已做 ad-hoc 签名，多数情况可直接开）。
 - 若提示「无法验证开发者」：系统设置 → 隐私与安全性 → 仍要打开。
+- v0.1.17+ 为通用二进制：M 系列与 Intel 均可直接运行。
 
 平台差异：
 - Windows：WASAPI 共享；可选 DoP 独占 / ASIO（需本机 SDK 编译）
@@ -96,8 +97,8 @@ ASIO 原生 1-bit（设置项「ASIO 原生 1-bit」）：
 
 五、发版（zip / GitHub Release / MSI / 签名）
 --------------------------------------------
-1. Actions「HiFi Player Build」→ Artifacts（Windows + macOS zip）
-2. Tag：git tag hifi-player-v0.1.8 && git push origin hifi-player-v0.1.8 → 自动 Release
+1. Actions「HiFi Player Build」→ Artifacts（Windows + macOS universal zip）
+2. Tag：git tag hifi-player-v0.1.17 && git push origin hifi-player-v0.1.17 → 自动 Release
 3. MSI（本机 WiX 3，仅 Windows）：.\packaging\build-msi.ps1
 4. 签名（本机 SDK signtool，仅 Windows）：.\packaging\sign.ps1 -Path <exe或msi> [-PfxPath …]
 

@@ -78,39 +78,50 @@ jobs:
           retention-days: 30
 
   build-macos:
-    name: Build macOS app
+    name: Build macOS universal app
     runs-on: macos-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Rust stable
+      - name: Install Rust stable (arm64 + x86_64)
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: 音频播放器/hifi-player-windows
-          key: macos
+          key: macos-universal
 
-      - name: Build release
-        run: cargo build --release
+      - name: Build release (arm64 + x86_64)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
 
-      - name: Stage .app + zip
+      - name: Stage universal .app + zip
         shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         run: |
           set -euo pipefail
           ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
           ver=${ver:-0.0.0}
-          arch=$(uname -m)
-          case "$arch" in
-            arm64) zip_name="HiFiPlayer-macos-arm64" ;;
-            x86_64) zip_name="HiFiPlayer-macos-x64" ;;
-            *) zip_name="HiFiPlayer-macos-$arch" ;;
-          esac
+          zip_name="HiFiPlayer-macos-universal"
+          arm=target/aarch64-apple-darwin/release/hifi_player
+          intel=target/x86_64-apple-darwin/release/hifi_player
+          test -f "$arm"
+          test -f "$intel"
+          mkdir -p dist/universal-bin
+          lipo -create -output dist/universal-bin/hifi_player "$arm" "$intel"
+          lipo -info dist/universal-bin/hifi_player
           app="dist/${zip_name}/HiFiPlayer.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          cp target/release/hifi_player "$app/Contents/MacOS/HiFiPlayer"
+          cp dist/universal-bin/hifi_player "$app/Contents/MacOS/HiFiPlayer"
           chmod +x "$app/Contents/MacOS/HiFiPlayer"
           cp 构建说明.txt "dist/${zip_name}/使用说明.txt"
           if [[ -f CHANGELOG.txt ]]; then cp CHANGELOG.txt "dist/${zip_name}/CHANGELOG.txt"; fi
@@ -145,12 +156,12 @@ jobs:
           # Clear any quarantine attrs before zipping (CI usually has none).
           xattr -cr "$app" || true
           cat > "dist/${zip_name}/README.txt" <<EOF
-          HiFi Player v${ver} (macOS ${arch})
-          ==================================
-          1. 解压后打开 HiFiPlayer.app
+          HiFi Player v${ver} (macOS universal: Apple Silicon + Intel)
+          ===========================================================
+          1. 解压后打开 HiFiPlayer.app（M 系列与 Intel 均可）
           2. 若提示「已损坏，无法打开」——这是未公证软件的隔离属性，不是真坏：
              打开「终端」，执行（把路径改成你的解压目录）：
-               xattr -cr ~/Downloads/HiFiPlayer-macos-arm64/HiFiPlayer.app
+               xattr -cr ~/Downloads/HiFiPlayer-macos-universal/HiFiPlayer.app
              然后再双击打开。
           3. 若提示来自身份不明开发者：
              系统设置 → 隐私与安全性 → 仍要打开
@@ -166,13 +177,12 @@ jobs:
             cd dist
             ditto -c -k --sequesterRsrc --keepParent "${zip_name}" "${zip_name}.zip"
           )
-          echo "MAC_ZIP_NAME=${zip_name}" >> "$GITHUB_ENV"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.MAC_ZIP_NAME }}
-          path: 音频播放器/hifi-player-windows/dist/${{ env.MAC_ZIP_NAME }}.zip
+          name: HiFiPlayer-macos-universal
+          path: 音频播放器/hifi-player-windows/dist/HiFiPlayer-macos-universal.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -194,9 +204,8 @@ jobs:
       - name: Download macOS zip
         uses: actions/download-artifact@v4
         with:
-          pattern: HiFiPlayer-macos-*
+          name: HiFiPlayer-macos-universal
           path: release-assets
-          merge-multiple: true
 
       - name: Publish release
         uses: softprops/action-gh-release@v2

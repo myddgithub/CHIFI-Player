@@ -1,6 +1,11 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.17
+------
+- macOS：CI 产出通用二进制（arm64 + x86_64），M 系列与 Intel 均可使用
+  （制品名 HiFiPlayer-macos-universal）
+
 0.1.16
 ------
 - Mac DSF：恢复下一曲后台预转换（曲间不再断流）；去掉首次播放整轨 PCM clone；

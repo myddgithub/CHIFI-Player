@@ -32,6 +32,8 @@ pub enum EngineCommand {
     Resume,
     Stop,
     Seek(f64),
+    /// Tape-style playback speed (0.25..=3.0). Affects PCM shared path.
+    SetRate(f32),
     SetDsp(DspSettings),
     SetMode(PlaybackMode),
     SetDsdMode(DsdOutputMode),
@@ -63,6 +65,8 @@ pub struct PlayerSnapshot {
     pub peak_r: f32,
     pub rms_l: f32,
     pub rms_r: f32,
+    /// Current tape-style playback rate (1.0 = normal).
+    pub playback_rate: f32,
     pub mode: PlaybackMode,
     pub status: String,
     pub error: Option<String>,
@@ -104,6 +108,7 @@ impl PlaybackEngine {
         let (cmd_tx, cmd_rx) = unbounded();
         let snap = Arc::new(Mutex::new(PlayerSnapshot {
             status: "starting…".into(),
+            playback_rate: 1.0,
             ..Default::default()
         }));
         let snap_t = snap.clone();
@@ -268,6 +273,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::Resume => "Resume".into(),
                 EngineCommand::Stop => "Stop".into(),
                 EngineCommand::Seek(_) => "Seek".into(),
+                EngineCommand::SetRate(r) => format!("SetRate {r:.2}"),
                 EngineCommand::SetDsp(_) => "SetDsp".into(),
                 EngineCommand::SetMode(_) => "SetMode".into(),
                 EngineCommand::SetDsdMode(_) => "SetDsdMode".into(),
@@ -353,14 +359,31 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::Stop => {
                     primed_next = None;
                     native_dsd = None;
+                    dop_running.store(false, Ordering::SeqCst);
+                    dsd_direct = false;
                     let mut b = buffer.lock();
                     b.playing = false;
                     b.cursor = 0;
                     b.finished = false;
+                    b.rate_frac = 0.0;
                     let mut d = dop_buf.lock();
                     d.playing = false;
                     d.cursor = 0;
                     d.finished = false;
+                    {
+                        let mut s = snap.lock();
+                        s.playing = false;
+                        s.finished = false;
+                        s.position_secs = 0.0;
+                        s.status = "stopped".into();
+                    }
+                }
+                EngineCommand::SetRate(rate) => {
+                    let rate = rate.clamp(0.25, 3.0);
+                    let mut b = buffer.lock();
+                    b.playback_rate = rate;
+                    b.rate_frac = 0.0;
+                    snap.lock().playback_rate = rate;
                 }
                 EngineCommand::Seek(secs) => {
                     if dsd_direct {
@@ -373,6 +396,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         let frame = (secs.max(0.0) * target_sr as f64) as usize;
                         b.cursor = (frame * 2).min(b.samples.len().saturating_sub(2));
                         b.finished = false;
+                        b.rate_frac = 0.0;
                     }
                 }
                 EngineCommand::LoadAndPlay(path) => {
@@ -574,6 +598,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 b.cursor = 0;
                                 b.playing = true;
                                 b.finished = false;
+                                b.rate_frac = 0.0;
+                                // Keep user-chosen rate across tracks.
                             }
                             {
                                 let mut s = snap.lock();
@@ -732,12 +758,14 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
                 let live_spec = live_spec_cache.clone();
                 let live_spectrum = live_spectrum_cache.clone();
+                let rate_now = b.playback_rate;
                 let mut s = snap.lock();
                 s.playing = b.playing;
                 s.finished = b.finished;
                 s.position_secs = pos;
                 s.duration_secs = duration;
                 s.path = current_path.clone();
+                s.playback_rate = rate_now;
                 // When idle, force meters to zero so L/R never stick at unequal leftovers.
                 if b.playing {
                     s.peak_l = b.dsp.peak_l;

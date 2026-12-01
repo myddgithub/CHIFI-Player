@@ -14,6 +14,10 @@ pub struct SharedBuffer {
     pub playing: bool,
     pub finished: bool,
     pub dsp: DspChain,
+    /// Tape-style speed (changes pitch). 1.0 = normal.
+    pub playback_rate: f32,
+    /// Sub-frame accumulator for non-integer rates.
+    pub rate_frac: f32,
 }
 
 impl SharedBuffer {
@@ -24,6 +28,8 @@ impl SharedBuffer {
             playing: false,
             finished: false,
             dsp: DspChain::new(sample_rate),
+            playback_rate: 1.0,
+            rate_frac: 0.0,
         }
     }
 }
@@ -132,11 +138,28 @@ where
             }
             let frames = data.len() / channels;
             let mut tmp = vec![0.0f32; frames * 2];
+            let rate = guard.playback_rate.clamp(0.25, 3.0);
             for i in 0..frames {
                 if guard.cursor + 1 < guard.samples.len() {
                     tmp[i * 2] = guard.samples[guard.cursor];
                     tmp[i * 2 + 1] = guard.samples[guard.cursor + 1];
-                    guard.cursor += 2;
+                    // Advance source by `rate` frames (0.5 = hold, 2.0 = skip).
+                    guard.rate_frac += rate;
+                    while guard.rate_frac >= 1.0 {
+                        guard.rate_frac -= 1.0;
+                        if guard.cursor + 3 < guard.samples.len() {
+                            guard.cursor += 2;
+                        } else {
+                            guard.cursor = guard.samples.len().saturating_sub(2);
+                            guard.playing = false;
+                            guard.finished = true;
+                            guard.rate_frac = 0.0;
+                            break;
+                        }
+                    }
+                    if guard.finished {
+                        break;
+                    }
                 } else {
                     guard.playing = false;
                     guard.finished = true;

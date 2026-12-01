@@ -1956,44 +1956,58 @@ impl eframe::App for HiFiApp {
                         .max_rect(mid_r)
                         .layout(egui::Layout::top_down(egui::Align::Center)),
                     |ui| {
-                        // Equal-size transport + lyrics toggle, centered as one group.
-                        let btn = 44.0_f32;
-                        let lyrics_label = if self.show_lyrics {
-                            tr.t("lyrics_hide")
+                        // Equal-size transport: prev / play / stop / next / slow / fast / lyrics.
+                        let btn = 40.0_f32;
+                        let n_btns = 7.0_f32;
+                        let gap_x = 6.0_f32;
+                        let transport_w = btn * n_btns + gap_x * (n_btns - 1.0);
+                        let rate = if snap.playback_rate > 0.01 {
+                            snap.playback_rate
                         } else {
-                            tr.t("lyrics_show")
+                            1.0
                         };
-                        // Approx lyrics chip width for centering the whole row.
-                        let lyrics_w = (lyrics_label.chars().count() as f32 * 13.0 + 16.0)
-                            .clamp(72.0, 110.0);
-                        let transport_w = btn * 3.0 + 24.0 + 8.0 + lyrics_w;
+                        let rate_tip = tr.tf("rate_tip", format!("{rate:.2}"));
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
+                            ui.spacing_mut().item_spacing.x = gap_x;
                             let pad = ((col_w - transport_w) * 0.5).max(0.0);
                             ui.add_space(pad);
-                            if ui
-                                .add_sized(
-                                    [btn, btn],
-                                    egui::Button::new(egui::RichText::new("⏮").size(18.0)),
+
+                            let icon_btn = |label: &str| {
+                                egui::Button::new(egui::RichText::new(label).size(16.0))
+                            };
+                            let text_btn = |label: &str, selected: bool| {
+                                let pal = theme::palette();
+                                let (fill, stroke, color) = if selected {
+                                    (
+                                        pal.accent,
+                                        egui::Stroke::new(1.5_f32, pal.text_bright),
+                                        egui::Color32::WHITE,
+                                    )
+                                } else {
+                                    (
+                                        pal.bg_raised,
+                                        egui::Stroke::new(1.0_f32, pal.border),
+                                        pal.text_bright,
+                                    )
+                                };
+                                egui::Button::new(
+                                    egui::RichText::new(label).size(13.0).color(color),
                                 )
-                                .clicked()
-                            {
+                                .fill(fill)
+                                .stroke(stroke)
+                            };
+
+                            if ui.add_sized([btn, btn], icon_btn("⏮")).clicked() {
                                 self.play_next(-1);
                             }
                             let play_label = if snap.playing { "⏸" } else { "▶" };
                             if ui
-                                .add_sized(
-                                    [btn, btn],
-                                    egui::Button::new(
-                                        egui::RichText::new(play_label).size(18.0),
-                                    ),
-                                )
+                                .add_sized([btn, btn], icon_btn(play_label))
                                 .clicked()
                             {
                                 if snap.playing {
                                     self.engine.send(EngineCommand::Pause);
                                 } else if snap.finished {
-                                    // Prefer reload so decode/output path is fresh after EOF.
                                     if let Some(i) = self.selected {
                                         self.play_index(i);
                                     } else if let Some(&i) = indices.first() {
@@ -2010,21 +2024,43 @@ impl eframe::App for HiFiApp {
                                 }
                             }
                             if ui
-                                .add_sized(
-                                    [btn, btn],
-                                    egui::Button::new(egui::RichText::new("⏭").size(18.0)),
-                                )
+                                .add_sized([btn, btn], icon_btn("⏹"))
+                                .on_hover_text(tr.t("stop"))
+                                .clicked()
+                            {
+                                self.advance_armed = false;
+                                self.engine.send(EngineCommand::Stop);
+                            }
+                            if ui
+                                .add_sized([btn, btn], icon_btn("⏭"))
                                 .clicked()
                             {
                                 self.play_next(1);
                             }
-                            ui.add_space(4.0);
+                            let slow_r = ui
+                                .add_sized([btn, btn], text_btn(&tr.t("slow"), rate < 0.99))
+                                .on_hover_text(format!("{} · {}", rate_tip, tr.t("rate_reset")));
+                            if slow_r.clicked() {
+                                let next = ((rate * 4.0).round() / 4.0 - 0.25).clamp(0.5, 2.0);
+                                self.engine.send(EngineCommand::SetRate(next));
+                            }
+                            if slow_r.secondary_clicked() {
+                                self.engine.send(EngineCommand::SetRate(1.0));
+                            }
+                            let fast_r = ui
+                                .add_sized([btn, btn], text_btn(&tr.t("fast"), rate > 1.01))
+                                .on_hover_text(format!("{} · {}", rate_tip, tr.t("rate_reset")));
+                            if fast_r.clicked() {
+                                let next = ((rate * 4.0).round() / 4.0 + 0.25).clamp(0.5, 2.0);
+                                self.engine.send(EngineCommand::SetRate(next));
+                            }
+                            if fast_r.secondary_clicked() {
+                                self.engine.send(EngineCommand::SetRate(1.0));
+                            }
                             if ui
                                 .add_sized(
-                                    [lyrics_w, btn * 0.72],
-                                    egui::Button::new(
-                                        egui::RichText::new(&lyrics_label).size(12.0),
-                                    ),
+                                    [btn, btn],
+                                    text_btn(&tr.t("lyrics"), self.show_lyrics),
                                 )
                                 .clicked()
                             {

@@ -590,7 +590,17 @@ impl HiFiApp {
                         self.lyrics_need_duration_retry = false;
                         self.lyrics_status = match self.lyrics.source {
                             LyricsSource::Local => self.tr().t("lyrics_local"),
-                            LyricsSource::Network => self.tr().t("lyrics_network"),
+                            LyricsSource::Network => {
+                                if self.lyrics.provider.is_empty() {
+                                    self.tr().t("lyrics_network")
+                                } else {
+                                    format!(
+                                        "{} · {}",
+                                        self.tr().t("lyrics_network"),
+                                        self.lyrics.provider
+                                    )
+                                }
+                            }
                             LyricsSource::None => String::new(),
                         };
                     }
@@ -1582,27 +1592,45 @@ impl HiFiApp {
                     ui.set_min_width(ui.available_width());
                     for (i, line) in self.lyrics.lines.iter().enumerate() {
                         let is_active = active == Some(i);
-                        let color = if is_active {
-                            theme::ACCENT()
-                        } else {
-                            theme::TEXT()
-                        };
-                        let text = if line.text.is_empty() {
-                            " "
-                        } else {
-                            line.text.as_str()
-                        };
-                        let mut rt = egui::RichText::new(text)
-                            .color(color)
-                            .size(if is_active { 15.0 } else { 13.0 });
-                        if is_active {
-                            rt = rt.strong();
-                        }
-                        // Center each lyric line across the panel width.
                         ui.vertical_centered(|ui| {
-                            let resp = ui.label(rt);
-                            if is_active {
-                                resp.scroll_to_me(Some(egui::Align::Center));
+                            if is_active && !line.words.is_empty() {
+                                // Karaoke-style: highlight the current word by timestamp.
+                                let wi = lyrics::active_word_index(line, pos);
+                                let resp = ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    for (j, w) in line.words.iter().enumerate() {
+                                        let on = wi == Some(j);
+                                        let mut rt = egui::RichText::new(&w.text).size(15.0);
+                                        if on {
+                                            rt = rt.color(theme::ACCENT()).strong();
+                                        } else {
+                                            rt = rt.color(theme::TEXT());
+                                        }
+                                        ui.label(rt);
+                                    }
+                                });
+                                resp.response.scroll_to_me(Some(egui::Align::Center));
+                            } else {
+                                let color = if is_active {
+                                    theme::ACCENT()
+                                } else {
+                                    theme::TEXT()
+                                };
+                                let text = if line.text.is_empty() {
+                                    " "
+                                } else {
+                                    line.text.as_str()
+                                };
+                                let mut rt = egui::RichText::new(text)
+                                    .color(color)
+                                    .size(if is_active { 15.0 } else { 13.0 });
+                                if is_active {
+                                    rt = rt.strong();
+                                }
+                                let resp = ui.label(rt);
+                                if is_active {
+                                    resp.scroll_to_me(Some(egui::Align::Center));
+                                }
                             }
                         });
                     }

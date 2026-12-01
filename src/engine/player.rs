@@ -243,6 +243,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut live_spectrum_cache: Vec<f32> = Vec::new();
     let mut live_spec_tick: u32 = 0;
     let mut tick: u64 = 0;
+    // Background DSD/PCM prime — keeps the engine loop free for meters while next track converts.
+    let mut prime_rx: Option<(
+        PathBuf,
+        Receiver<Result<(PathBuf, decoder::DecodedTrack), String>>,
+    )> = None;
 
     loop {
         // Block briefly so we are not a pure spin loop, but wake as soon as a cmd arrives.
@@ -294,6 +299,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     mode = m;
                     if matches!(m, PlaybackMode::Shuffle) {
                         primed_next = None;
+                        prime_rx = None;
                     }
                 }
                 EngineCommand::SetDsdMode(m) => {
@@ -310,26 +316,48 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     let already = primed_next
                         .as_ref()
                         .map(|(p, _, _, _)| p == &path)
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || prime_rx
+                            .as_ref()
+                            .map(|(p, _)| p == &path)
+                            .unwrap_or(false);
                     if already {
                         continue;
                     }
-                    // DSD convert on this thread freezes meters and contends with the
-                    // audio callback — skip gapless prime for DSF/DFF/SACD.
-                    if dsd_direct
-                        || super::dsd::is_dsd_file(&path)
-                        || super::dsd::parse_sacd_path(&path).is_some()
-                    {
+                    if dsd_direct {
                         primed_next = None;
+                        prime_rx = None;
                         continue;
                     }
-                    match decoder::decode_file(&path, pcm_sr) {
-                        Ok(decoded) => {
-                            let wave = build_waveform(&decoded.samples, 512);
-                            primed_next = Some((path, decoded, wave, SpecGram::empty()));
-                        }
-                        Err(_) => {
-                            primed_next = None;
+                    primed_next = None;
+                    let heavy = super::dsd::is_dsd_file(&path)
+                        || super::dsd::parse_sacd_path(&path).is_some();
+                    if heavy {
+                        // DSD convert off the engine thread so meters stay live and
+                        // the next track is ready before the current one ends.
+                        let (tx, rx) = unbounded();
+                        let path_bg = path.clone();
+                        let sr = pcm_sr;
+                        thread::Builder::new()
+                            .name("hifi-prime".into())
+                            .spawn(move || {
+                                let r = decoder::decode_file(&path_bg, sr)
+                                    .map(|decoded| (path_bg, decoded))
+                                    .map_err(|e| format!("{e:#}"));
+                                let _ = tx.send(r);
+                            })
+                            .ok();
+                        prime_rx = Some((path, rx));
+                    } else {
+                        prime_rx = None;
+                        match decoder::decode_file(&path, pcm_sr) {
+                            Ok(decoded) => {
+                                let wave = build_waveform(&decoded.samples, 512);
+                                primed_next = Some((path, decoded, wave, SpecGram::empty()));
+                            }
+                            Err(_) => {
+                                primed_next = None;
+                            }
                         }
                     }
                 }
@@ -410,9 +438,22 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     native_dsd = None;
                     buffer.lock().playing = false;
                     dsd_direct = false;
-                    primed_next = None;
                     pending_overview_spec = false;
                     pending_waveform = false;
+
+                    // Reuse a completed prime for this path (avoids a second DSD convert).
+                    let reused = if let Some((p, decoded, _wave, _spec)) = primed_next.take() {
+                        if p == path {
+                            Some(decoded)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    // Stop waiting on in-flight prime; the worker may still finish and
+                    // populate the 88.2 kHz mid cache for a later decode.
+                    prime_rx = None;
 
                     let name = path
                         .file_name()
@@ -424,6 +465,40 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         s.status = format!("准备播放 {name}…");
                     }
                     elog(&format!("LoadAndPlay begin {name}"));
+
+                    if let Some(decoded) = reused {
+                        duration = decoded.duration_secs;
+                        current_path = Some(path.clone());
+                        target_sr = pcm_sr;
+                        dsd_direct = false;
+                        {
+                            let mut b = buffer.lock();
+                            b.samples = decoded.samples;
+                            b.cursor = 0;
+                            b.playing = true;
+                            b.finished = false;
+                            b.rate_frac = 0.0;
+                        }
+                        {
+                            let mut s = snap.lock();
+                            s.path = Some(path);
+                            s.duration_secs = duration;
+                            s.sample_rate = pcm_sr;
+                            s.error = None;
+                            s.dsd_direct = false;
+                            s.finished = false;
+                            s.playing = true;
+                            s.status = "playing · primed".into();
+                            s.mode = mode;
+                            s.waveform.clear();
+                            s.spectrogram = SpecGram::empty();
+                            s.live_spectrogram = SpecGram::empty();
+                            s.live_wave.clear();
+                        }
+                        pending_waveform = true;
+                        pending_overview_spec = true;
+                        continue;
+                    }
 
                     // Open (or reopen) shared output before decode. Runs on the
                     // output worker thread so a sticky DAC cannot freeze this loop.
@@ -694,6 +769,31 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     s.status = "finished".into();
                 }
             } else {
+                // Collect finished background primes without blocking the meter tick.
+                if let Some((path_pending, rx)) = prime_rx.take() {
+                    match rx.try_recv() {
+                        Ok(Ok((path, decoded))) => {
+                            let wave = {
+                                let slim = subsample_stereo_for_wave(&decoded.samples, 256_000);
+                                build_waveform(&slim, 512)
+                            };
+                            primed_next = Some((path, decoded, wave, SpecGram::empty()));
+                            elog("prime ready");
+                        }
+                        Ok(Err(e)) => {
+                            elog(&format!("prime failed: {e}"));
+                            primed_next = None;
+                        }
+                        Err(crossbeam_channel::TryRecvError::Empty) => {
+                            prime_rx = Some((path_pending, rx));
+                        }
+                        Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                            elog("prime worker disconnected");
+                            primed_next = None;
+                        }
+                    }
+                }
+
                 // IMPORTANT: parking_lot::Mutex is not reentrant. Never lock `buffer`
                 // twice in the same scope — that deadlocks the engine on the first
                 // idle tick (finished == false), so LoadAndPlay sits forever in the queue.
@@ -726,6 +826,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         s.live_spectrogram = SpecGram::empty();
                         s.live_spectrum.clear();
                         pending_overview_spec = true;
+                        pending_waveform = s.waveform.is_empty();
                         continue;
                     }
                 }
@@ -824,6 +925,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     s.rms_l = 0.0;
                     s.rms_r = 0.0;
                 }
+                let prime_pending = prime_rx.is_some();
                 s.mode = mode;
                 s.dsd_direct = false;
                 s.live_wave = live;
@@ -831,13 +933,22 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.live_spectrum = live_spectrum;
                 s.live_window_start = win_start;
                 s.live_window_secs = win_secs;
-                s.gapless_armed = primed_next.is_some();
+                // Armed when ready OR still converting — UI must not LoadAndPlay over it.
+                s.gapless_armed = primed_next.is_some() || prime_pending;
                 if finished_ui {
                     if primed_next.is_some() {
                         s.finished = false;
                         s.status = "gapless…".into();
+                    } else if prime_pending {
+                        s.finished = false;
+                        s.status = "下一曲转换中…".into();
                     } else {
                         s.status = "finished".into();
+                    }
+                } else if prime_pending && playing_now {
+                    // Soft status while pre-converting the next DSF during playback.
+                    if s.status == "playing" || s.status.starts_with("playing ·") {
+                        s.status = "playing · 预转换下一曲…".into();
                     }
                 }
             }
@@ -846,6 +957,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
         // Keep gapless flag accurate on DoP path too (always false there for now).
         if dsd_direct {
             snap.lock().gapless_armed = false;
+            prime_rx = None;
         }
 
         // Deferred full-track waveform — subsample under a short lock, build outside.

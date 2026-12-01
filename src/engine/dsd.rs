@@ -12,6 +12,11 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Serialize DSD→WAV converts so a background prime and LoadAndPlay cannot
+/// race-write the same mid cache file.
+static CONVERT_LOCK: Mutex<()> = Mutex::new(());
 
 use super::decoder::{self, DecodedTrack};
 
@@ -138,12 +143,20 @@ pub fn decode_dsd_or_sacd(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
     decode_dsd_file(path, target_sr)
 }
 
+fn convert_threads() -> Threads {
+    // Leave one core for the audio callback / UI while DSD convert runs (esp. background prime).
+    let n = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(4);
+    let w = n.saturating_sub(1).max(1);
+    Threads::Count(std::num::NonZeroUsize::new(w).unwrap())
+}
+
 fn decode_dsd_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
     let root = cache_root();
     fs::create_dir_all(&root)?;
     let key = path_key(path);
-    // Final cache at device rate — avoids re-reading a huge 88.2 kHz WAV + resampling
-    // on every play (was a major Mac DSF start delay).
+    // Prefer a previously written device-rate cache (from older builds) if present.
     let cached = root.join(format!("{:016x}_{target_sr}.wav", key));
     if cached.is_file() {
         return decoder::decode_pcm_file(&cached, target_sr);
@@ -151,52 +164,19 @@ fn decode_dsd_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
 
     let mid = root.join(format!("{:016x}_88200.wav", key));
     if !mid.is_file() {
-        // Use all cores — Single-thread convert of a full album track can take tens of seconds.
-        let opts = PcmOptions::new(PcmRate::Hz88200)
-            .with_threads(Threads::All)
-            .with_filter(Filter::Fast);
-        dsd2pcm::convert_file(path, &mid, &opts)
-            .map_err(|e| anyhow!("DSD→PCM: {e}"))
-            .with_context(|| format!("convert {}", path.display()))?;
+        let _guard = CONVERT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if !mid.is_file() {
+            let opts = PcmOptions::new(PcmRate::Hz88200)
+                .with_threads(convert_threads())
+                .with_filter(Filter::Fast);
+            dsd2pcm::convert_file(path, &mid, &opts)
+                .map_err(|e| anyhow!("DSD→PCM: {e}"))
+                .with_context(|| format!("convert {}", path.display()))?;
+        }
     }
 
-    let decoded = decoder::decode_pcm_file(&mid, target_sr)?;
-    // Persist device-rate PCM off the hot path so first play is not blocked on disk I/O.
-    let cache_path = cached.clone();
-    let sr = target_sr;
-    let pcm = decoded.samples.clone();
-    std::thread::Builder::new()
-        .name("dsd-cache".into())
-        .spawn(move || {
-            if let Err(e) = write_wav_f32_interleaved(&cache_path, sr, &pcm) {
-                eprintln!("DSD cache write {}: {e:#}", cache_path.display());
-            }
-        })
-        .ok();
-    Ok(decoded)
-}
-
-fn write_wav_f32_interleaved(path: &Path, sr: u32, interleaved: &[f32]) -> Result<()> {
-    let frames = interleaved.len() / 2;
-    let data_bytes = frames * 2 * 4;
-    let mut out = Vec::with_capacity(44 + data_bytes);
-    out.extend_from_slice(b"RIFF");
-    out.extend_from_slice(&(36 + data_bytes as u32).to_le_bytes());
-    out.extend_from_slice(b"WAVEfmt ");
-    out.extend_from_slice(&16u32.to_le_bytes());
-    out.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
-    out.extend_from_slice(&2u16.to_le_bytes());
-    out.extend_from_slice(&sr.to_le_bytes());
-    out.extend_from_slice(&(sr * 2 * 4).to_le_bytes());
-    out.extend_from_slice(&(2u16 * 4).to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    out.extend_from_slice(b"data");
-    out.extend_from_slice(&(data_bytes as u32).to_le_bytes());
-    for s in interleaved.iter().take(frames * 2) {
-        out.extend_from_slice(&s.to_le_bytes());
-    }
-    fs::write(path, out).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+    // Mid WAV only — cloning full PCM for a second device-rate cache made first play worse.
+    decoder::decode_pcm_file(&mid, target_sr)
 }
 
 fn slot_from_u8(v: u8) -> Slot {

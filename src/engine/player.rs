@@ -398,6 +398,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     b.cursor = 0;
                     b.finished = false;
                     b.rate_frac = 0.0;
+                    b.stretch.reset();
                     let mut d = dop_buf.lock();
                     d.playing = false;
                     d.cursor = 0;
@@ -415,6 +416,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     let mut b = buffer.lock();
                     b.playback_rate = rate;
                     b.rate_frac = 0.0;
+                    b.stretch.set_rate(rate);
                     snap.lock().playback_rate = rate;
                 }
                 EngineCommand::Seek(secs) => {
@@ -429,6 +431,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         b.cursor = (frame * 2).min(b.samples.len().saturating_sub(2));
                         b.finished = false;
                         b.rate_frac = 0.0;
+                        b.stretch.reset();
                     }
                 }
                 EngineCommand::LoadAndPlay(path) => {
@@ -478,6 +481,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             b.playing = true;
                             b.finished = false;
                             b.rate_frac = 0.0;
+                            b.stretch.reset();
                         }
                         {
                             let mut s = snap.lock();
@@ -682,6 +686,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 b.playing = true;
                                 b.finished = false;
                                 b.rate_frac = 0.0;
+                                b.stretch.reset();
                             }
                             {
                                 let mut s = snap.lock();
@@ -810,6 +815,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             b.cursor = 0;
                             b.playing = true;
                             b.finished = false;
+                            b.stretch.reset();
                         }
                         let mut s = snap.lock();
                         s.path = Some(path);

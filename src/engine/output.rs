@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 
 use super::dsp::DspChain;
+use super::timestretch::WsolaStretch;
 
 pub struct SharedBuffer {
     pub samples: Vec<f32>,
@@ -14,14 +15,17 @@ pub struct SharedBuffer {
     pub playing: bool,
     pub finished: bool,
     pub dsp: DspChain,
-    /// Tape-style speed (changes pitch). 1.0 = normal.
+    /// Tempo multiplier with pitch preserved (WSOLA). 1.0 = normal.
     pub playback_rate: f32,
-    /// Sub-frame accumulator for non-integer rates.
+    /// Legacy sub-frame accumulator (unused when stretch path is active).
     pub rate_frac: f32,
+    /// Pitch-preserving time stretcher for rate ≠ 1.
+    pub stretch: WsolaStretch,
 }
 
 impl SharedBuffer {
     pub fn new(sample_rate: f32) -> Self {
+        let _ = sample_rate;
         Self {
             samples: Vec::new(),
             cursor: 0,
@@ -30,6 +34,7 @@ impl SharedBuffer {
             dsp: DspChain::new(sample_rate),
             playback_rate: 1.0,
             rate_frac: 0.0,
+            stretch: WsolaStretch::new(1.0),
         }
     }
 }
@@ -139,31 +144,43 @@ where
             let frames = data.len() / channels;
             let mut tmp = vec![0.0f32; frames * 2];
             let rate = guard.playback_rate.clamp(0.25, 3.0);
-            for i in 0..frames {
-                if guard.cursor + 1 < guard.samples.len() {
-                    tmp[i * 2] = guard.samples[guard.cursor];
-                    tmp[i * 2 + 1] = guard.samples[guard.cursor + 1];
-                    // Advance source by `rate` frames (0.5 = hold, 2.0 = skip).
-                    guard.rate_frac += rate;
-                    while guard.rate_frac >= 1.0 {
-                        guard.rate_frac -= 1.0;
+            if (rate - 1.0).abs() < 0.001 {
+                // Unity rate: direct copy (no stretch latency / artifacts).
+                guard.stretch.reset();
+                for i in 0..frames {
+                    if guard.cursor + 1 < guard.samples.len() {
+                        tmp[i * 2] = guard.samples[guard.cursor];
+                        tmp[i * 2 + 1] = guard.samples[guard.cursor + 1];
                         if guard.cursor + 3 < guard.samples.len() {
                             guard.cursor += 2;
                         } else {
                             guard.cursor = guard.samples.len().saturating_sub(2);
                             guard.playing = false;
                             guard.finished = true;
-                            guard.rate_frac = 0.0;
                             break;
                         }
-                    }
-                    if guard.finished {
+                    } else {
+                        guard.playing = false;
+                        guard.finished = true;
                         break;
                     }
-                } else {
+                }
+            } else {
+                // Tempo change with pitch preserved (WSOLA).
+                let done = {
+                    let SharedBuffer {
+                        samples,
+                        cursor,
+                        stretch,
+                        ..
+                    } = &mut *guard;
+                    stretch.set_rate(rate);
+                    stretch.fill(samples, cursor, &mut tmp)
+                };
+                if done {
                     guard.playing = false;
                     guard.finished = true;
-                    break;
+                    guard.rate_frac = 0.0;
                 }
             }
             guard.dsp.process_interleaved(&mut tmp);

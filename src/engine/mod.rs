@@ -7,6 +7,7 @@ pub mod output;
 pub mod output_worker;
 pub mod player;
 pub mod spectrogram;
+pub mod timestretch;
 
 #[cfg(windows)]
 pub mod wasapi;

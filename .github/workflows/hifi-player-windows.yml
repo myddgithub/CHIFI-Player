@@ -77,103 +77,42 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Native single-arch builds on separate runner pools — dual-target on one
-  # macos-latest kept sitting in queue ~15m then got cancelled without a runner.
-  build-macos-arm:
-    name: Build macOS arm64
+  # Single macos-14 job (same path that shipped v0.1.19). Splitting onto
+  # macos-13 left an Intel job queued for hours and cancelled the arm64 job.
+  build-macos:
+    name: Build macOS universal app
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/hifi-player-')
     runs-on: macos-14
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: 音频播放器/hifi-player-windows
-          key: macos-arm64
-      - name: Build arm64
+          key: macos-universal-m14
+      - name: Build arm64 + x86_64
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo build --release --target aarch64-apple-darwin
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hifi-bin-macos-arm64
-          path: 音频播放器/hifi-player-windows/target/aarch64-apple-darwin/release/hifi_player
-          if-no-files-found: error
-          retention-days: 5
-
-  build-macos-intel:
-    name: Build macOS x86_64
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/hifi-player-')
-    runs-on: macos-13
-    timeout-minutes: 60
-    # Don't block the release if the Intel pool is exhausted.
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: 音频播放器/hifi-player-windows
-          key: macos-x64
-      - name: Build x86_64
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo build --release --target x86_64-apple-darwin
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hifi-bin-macos-x64
-          path: 音频播放器/hifi-player-windows/target/x86_64-apple-darwin/release/hifi_player
-          if-no-files-found: error
-          retention-days: 5
-
-  package-macos:
-    name: Package macOS app
-    needs: [build-macos-arm, build-macos-intel]
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/hifi-player-')
-    runs-on: macos-14
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - name: Download arm64 binary
-        uses: actions/download-artifact@v4
-        with:
-          name: hifi-bin-macos-arm64
-          path: bins/arm64
-      - name: Download x86_64 binary (optional)
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: hifi-bin-macos-x64
-          path: bins/x64
+        run: |
+          set -euo pipefail
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
       - name: Stage .app + zip
         shell: bash
         run: |
           set -euo pipefail
           ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
           ver=${ver:-0.0.0}
-          arm="bins/arm64/hifi_player"
-          intel="bins/x64/hifi_player"
-          test -f "$arm"
-          chmod +x "$arm" || true
+          zip_name="HiFiPlayer-macos-universal"
+          arm=target/aarch64-apple-darwin/release/hifi_player
+          intel=target/x86_64-apple-darwin/release/hifi_player
+          test -f "$arm" && test -f "$intel"
           mkdir -p dist/bin
-          if [[ -f "$intel" ]]; then
-            chmod +x "$intel" || true
-            lipo -create -output dist/bin/hifi_player "$arm" "$intel"
-            zip_name="HiFiPlayer-macos-universal"
-            arch_label="universal: Apple Silicon + Intel"
-            lipo -info dist/bin/hifi_player
-          else
-            cp "$arm" dist/bin/hifi_player
-            zip_name="HiFiPlayer-macos-arm64"
-            arch_label="arm64 (Apple Silicon)"
-            echo "Intel binary missing — shipping arm64-only"
-          fi
-          echo "MAC_ZIP_NAME=${zip_name}" >> "$GITHUB_ENV"
+          lipo -create -output dist/bin/hifi_player "$arm" "$intel"
+          lipo -info dist/bin/hifi_player
           app="dist/${zip_name}/HiFiPlayer.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp dist/bin/hifi_player "$app/Contents/MacOS/HiFiPlayer"
@@ -207,53 +146,40 @@ jobs:
           codesign --verify --verbose=2 "$app" || true
           xattr -cr "$app" || true
           cat > "dist/${zip_name}/README.txt" <<EOF
-          HiFi Player v${ver} (macOS ${arch_label})
-          ==========================================
+          HiFi Player v${ver} (macOS universal: Apple Silicon + Intel)
+          ===========================================================
           1. 解压后打开 HiFiPlayer.app
-          2. 若提示「已损坏，无法打开」：
-               xattr -cr ~/Downloads/${zip_name}/HiFiPlayer.app
-          3. 若提示来自身份不明开发者：系统设置 → 隐私与安全性 → 仍要打开
+          2. 若提示「已损坏」：xattr -cr ~/Downloads/${zip_name}/HiFiPlayer.app
+          3. 若提示身份不明：系统设置 → 隐私与安全性 → 仍要打开
 
           资料库：~/Library/Application Support/HiFiPlayer/
           详见 使用说明.txt 与 CHANGELOG.txt。
           EOF
           sed -i.bak 's/^          //' "dist/${zip_name}/README.txt" && rm -f "dist/${zip_name}/README.txt.bak"
-          (
-            cd dist
-            ditto -c -k --sequesterRsrc --keepParent "${zip_name}" "${zip_name}.zip"
-          )
-      - name: Upload macOS zip
-        uses: actions/upload-artifact@v4
+          ( cd dist && ditto -c -k --sequesterRsrc --keepParent "${zip_name}" "${zip_name}.zip" )
+      - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.MAC_ZIP_NAME }}
-          path: 音频播放器/hifi-player-windows/dist/${{ env.MAC_ZIP_NAME }}.zip
+          name: HiFiPlayer-macos-universal
+          path: 音频播放器/hifi-player-windows/dist/HiFiPlayer-macos-universal.zip
           if-no-files-found: error
           retention-days: 30
 
   release:
     name: Publish GitHub Release
-    needs: [build-windows, package-macos]
+    needs: [build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/hifi-player-')
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download Windows zip
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
         with:
           name: HiFiPlayer-windows-x64
           path: release-assets
-
-      - name: Download macOS zip(s)
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          pattern: HiFiPlayer-macos-*
+          name: HiFiPlayer-macos-universal
           path: release-assets
-          merge-multiple: true
-
-      - name: Publish release
-        uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*.zip
           body_path: 音频播放器/hifi-player-windows/CHANGELOG.txt

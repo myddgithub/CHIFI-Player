@@ -160,6 +160,22 @@ pub fn parse_lrc(text: &str) -> LyricsDoc {
     }
 }
 
+fn is_latin_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '\'' | '\u{2019}' | '-')
+}
+
+/// True when two adjacent lyric pieces should be separated by a space
+/// (Latin words). CJK characters stay glued with no inserted space.
+fn needs_space_between(left: &str, right: &str) -> bool {
+    let Some(lc) = left.chars().rev().find(|c| !c.is_whitespace()) else {
+        return false;
+    };
+    let Some(rc) = right.chars().find(|c| !c.is_whitespace()) else {
+        return false;
+    };
+    is_latin_word_char(lc) && is_latin_word_char(rc)
+}
+
 /// Split enhanced LRC body into clean text + word timings.
 /// Recognizes `<mm:ss.xx>word` and inline `[mm:ss.xx]word`.
 fn split_enhanced_words(body: &str, fallback_line_time: f64) -> (String, Vec<LyricWord>) {
@@ -175,7 +191,7 @@ fn split_enhanced_words(body: &str, fallback_line_time: f64) -> (String, Vec<Lyr
 
     let bytes = body.as_bytes();
     let mut i = 0usize;
-    let mut words = Vec::new();
+    let mut words: Vec<LyricWord> = Vec::new();
     let mut clean = String::new();
     let mut current_time = fallback_line_time;
     let mut has_word_times = false;
@@ -212,8 +228,18 @@ fn split_enhanced_words(body: &str, fallback_line_time: f64) -> (String, Vec<Lyr
             }
             i += 1;
         }
+        // Trim tag-adjacent whitespace from the token; re-insert a single
+        // space between Latin words so "Hello""World" → "Hello World".
         let piece = body[start..i].trim();
         if !piece.is_empty() {
+            if needs_space_between(&clean, piece) {
+                clean.push(' ');
+                if let Some(prev) = words.last_mut() {
+                    if !prev.text.ends_with(|c: char| c.is_whitespace()) {
+                        prev.text.push(' ');
+                    }
+                }
+            }
             clean.push_str(piece);
             words.push(LyricWord {
                 time: current_time,
@@ -227,7 +253,7 @@ fn split_enhanced_words(body: &str, fallback_line_time: f64) -> (String, Vec<Lyr
         return (clean, Vec::new());
     }
     // Drop empty word tokens.
-    words.retain(|w| !w.text.is_empty());
+    words.retain(|w| !w.text.trim().is_empty());
     (clean, words)
 }
 
@@ -731,7 +757,15 @@ mod tests {
     #[test]
     fn strips_inline_bracket_word_tags() {
         let doc = parse_lrc("[00:01.00]Hello[00:01.50]World\n");
-        assert_eq!(doc.lines[0].text, "HelloWorld");
+        assert_eq!(doc.lines[0].text, "Hello World");
         assert!(doc.lines[0].words.len() >= 2);
+        assert!(doc.lines[0].words[0].text.ends_with(' '));
+    }
+
+    #[test]
+    fn keeps_spaces_when_source_already_has_them() {
+        let doc = parse_lrc("[00:02.00]<00:02.00>Hello <00:02.50>World\n");
+        assert_eq!(doc.lines[0].text, "Hello World");
+        assert_eq!(doc.lines[0].words.len(), 2);
     }
 }

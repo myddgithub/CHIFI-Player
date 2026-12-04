@@ -83,12 +83,13 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Use macos-latest (worked for v0.1.19). macos-14 currently maps to
-  # unsupported macos-14-arm64-us-xl and cancels immediately.
+  # Prefer macos-13 (Intel): macos-latest/arm64 often sits in queue then cancels with
+  # "not acquired by Runner… capacity constraints". macos-14 maps to unsupported
+  # macos-14-arm64-us-xl. Cross-compile + lipo still produces a universal binary.
   build-macos:
     name: Build macOS universal app
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/hifi-player-')
-    runs-on: macos-latest
+    runs-on: macos-13
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4

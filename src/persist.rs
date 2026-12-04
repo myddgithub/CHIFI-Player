@@ -19,6 +19,9 @@ pub struct AppState {
     pub theme: ThemePersist,
     #[serde(default = "default_true")]
     pub show_lyrics: bool,
+    /// When lyrics are hidden: spectrogram vs melody pitch contour in that slot.
+    #[serde(default)]
+    pub viz_mode: VizModePersist,
     /// Active lyric line font size (points). Inactive lines use size − 2.
     #[serde(default = "default_lyrics_font_size")]
     pub lyrics_font_size: f32,
@@ -38,6 +41,15 @@ fn default_true() -> bool {
 
 fn default_lyrics_font_size() -> f32 {
     15.0
+}
+
+/// Center-meter visualization when lyrics are off.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VizModePersist {
+    #[default]
+    Spectrogram,
+    Pitch,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]

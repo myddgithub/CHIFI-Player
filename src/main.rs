@@ -32,7 +32,7 @@ fn startup_log(msg: &str) {
     eprintln!("{msg}");
 }
 
-/// Window / dock icon (SoundSpace-derived HiFi mark). Falls back to default if decode fails.
+/// Window / dock icon (option E · HiFi fidelity mark). Falls back to default if decode fails.
 fn load_app_icon() -> Option<eframe::egui::IconData> {
     const PNG: &[u8] = include_bytes!("../assets/icon.png");
     let img = image::load_from_memory(PNG).ok()?.into_rgba8();

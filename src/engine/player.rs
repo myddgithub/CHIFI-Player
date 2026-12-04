@@ -13,6 +13,7 @@ use super::dsd_out::{self, DopShared, DsdOutputMode};
 use super::dsp::DspSettings;
 use super::output::SharedBuffer;
 use super::output_worker::OutputWorker;
+use super::pitch::{self, PitchContour};
 use super::spectrogram::{self, SpecGram};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -74,10 +75,14 @@ pub struct PlayerSnapshot {
     pub waveform: Vec<WaveBin>,
     /// Full-track spectrogram overview (time × frequency).
     pub spectrogram: SpecGram,
+    /// Full-track melody / vocal-ish F0 contour (Hz).
+    pub pitch: PitchContour,
     /// Live multi-second stereo envelope around the playhead (L/R min/max bins).
     pub live_wave: Vec<WaveBin>,
     /// Live-window spectrogram (same time span as `live_wave`).
     pub live_spectrogram: SpecGram,
+    /// Live-window pitch contour (same time span as `live_wave`).
+    pub live_pitch: PitchContour,
     /// Live 2D spectrum analyzer bars (log-frequency magnitudes, ~playhead).
     pub live_spectrum: Vec<f32>,
     /// Start of the live window in seconds (for seek mapping).
@@ -240,6 +245,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut pending_overview_spec = false;
     let mut pending_waveform = false;
     let mut live_spec_cache = SpecGram::empty();
+    let mut live_pitch_cache = PitchContour::empty();
     let mut live_spectrum_cache: Vec<f32> = Vec::new();
     let mut live_spec_tick: u32 = 0;
     let mut tick: u64 = 0;
@@ -496,7 +502,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             s.mode = mode;
                             s.waveform.clear();
                             s.spectrogram = SpecGram::empty();
+                            s.pitch = PitchContour::empty();
                             s.live_spectrogram = SpecGram::empty();
+                            s.live_pitch = PitchContour::empty();
                             s.live_wave.clear();
                         }
                         pending_waveform = true;
@@ -566,7 +574,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 );
                                 s.waveform.clear();
                                 s.spectrogram = SpecGram::empty();
+                            s.pitch = PitchContour::empty();
                                 s.live_spectrogram = SpecGram::empty();
+                            s.live_pitch = PitchContour::empty();
                                 native_dsd = Some(session);
                                 continue;
                             }
@@ -624,7 +634,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                         s.mode = mode;
                                         s.waveform.clear();
                                         s.spectrogram = SpecGram::empty();
+                            s.pitch = PitchContour::empty();
                                         s.live_spectrogram = SpecGram::empty();
+                            s.live_pitch = PitchContour::empty();
                                         true
                                     }
                                     Err(e) => {
@@ -701,7 +713,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 s.mode = mode;
                                 s.waveform.clear();
                                 s.spectrogram = SpecGram::empty();
+                            s.pitch = PitchContour::empty();
                                 s.live_spectrogram = SpecGram::empty();
+                            s.live_pitch = PitchContour::empty();
                                 s.live_wave.clear();
                             }
                             elog(&format!("playing ok dur={duration:.2}s sr={pcm_sr}"));
@@ -715,7 +729,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             s.status = "decode error".into();
                             s.waveform.clear();
                             s.spectrogram = SpecGram::empty();
+                            s.pitch = PitchContour::empty();
                             s.live_spectrogram = SpecGram::empty();
+                            s.live_pitch = PitchContour::empty();
                             s.dsd_direct = false;
                         }
                     }
@@ -743,6 +759,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.gapless_armed = false;
                 s.live_wave.clear();
                 s.live_spectrogram = SpecGram::empty();
+                            s.live_pitch = PitchContour::empty();
                 s.live_spectrum.clear();
                 if done {
                     s.status = "finished".into();
@@ -769,6 +786,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.dsd_direct = true;
                 s.live_wave.clear();
                 s.live_spectrogram = SpecGram::empty();
+                            s.live_pitch = PitchContour::empty();
                 s.live_spectrum.clear();
                 if d.finished {
                     s.status = "finished".into();
@@ -829,7 +847,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         s.mode = mode;
                         s.waveform = wave;
                         s.spectrogram = spec;
+                        s.pitch = PitchContour::empty();
                         s.live_spectrogram = SpecGram::empty();
+                        s.live_pitch = PitchContour::empty();
                         s.live_spectrum.clear();
                         pending_overview_spec = true;
                         pending_waveform = s.waveform.is_empty();
@@ -904,14 +924,17 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 };
                 if let Some(mono) = mono_long {
                     live_spec_cache = spectrogram::build_from_mono(&mono, 320, 128);
+                    live_pitch_cache = pitch::contour_from_mono(&mono, target_sr, 256);
                 }
                 if let Some(mono) = mono_short {
                     live_spectrum_cache = spectrogram::spectrum_bars_from_mono(&mono, 96);
                 } else {
                     live_spec_cache = SpecGram::empty();
+                    live_pitch_cache = PitchContour::empty();
                     live_spectrum_cache.clear();
                 }
                 let live_spec = live_spec_cache.clone();
+                let live_pitch = live_pitch_cache.clone();
                 let live_spectrum = live_spectrum_cache.clone();
                 let mut s = snap.lock();
                 s.playing = playing_now;
@@ -936,6 +959,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.dsd_direct = false;
                 s.live_wave = live;
                 s.live_spectrogram = live_spec;
+                s.live_pitch = live_pitch;
                 s.live_spectrum = live_spectrum;
                 s.live_window_start = win_start;
                 s.live_window_secs = win_secs;
@@ -978,16 +1002,24 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             }
         }
 
-        // Build overview spectrogram only after playback has already started.
+        // Build overview spectrogram / pitch only after playback has already started.
         if pending_overview_spec && !dsd_direct {
             pending_overview_spec = false;
-            let mono = {
+            let (mono, pitch_stereo, pitch_sr) = {
                 let b = buffer.lock();
-                subsample_mono_overview(&b.samples, 48_000)
+                let mono = subsample_mono_overview(&b.samples, 48_000);
+                // Decimate toward ~16 kHz so F0 windows stay valid without cloning
+                // the full hi-res buffer under the audio lock.
+                let (stereo, sr) = decimate_stereo_for_pitch(&b.samples, target_sr.max(1), 16_000);
+                (mono, stereo, sr)
             };
             if mono.len() > 32 {
                 let spec = spectrogram::build_from_mono(&mono, 320, 96);
                 snap.lock().spectrogram = spec;
+            }
+            if pitch_stereo.len() > 128 {
+                let contour = pitch::contour_from_stereo_overview(&pitch_stereo, pitch_sr, 320);
+                snap.lock().pitch = contour;
             }
         }
     }
@@ -1011,6 +1043,24 @@ fn subsample_stereo_for_wave(samples: &[f32], max_frames: usize) -> Vec<f32> {
         i += step;
     }
     out
+}
+
+/// Decimate interleaved stereo toward `target_sr` (keeps pitch analysis tractable).
+fn decimate_stereo_for_pitch(samples: &[f32], src_sr: u32, target_sr: u32) -> (Vec<f32>, u32) {
+    let frames = samples.len() / 2;
+    if frames == 0 || src_sr == 0 {
+        return (Vec::new(), target_sr.max(1));
+    }
+    let step = (src_sr / target_sr.max(1)).max(1) as usize;
+    let out_sr = (src_sr / step as u32).max(1);
+    let mut out = Vec::with_capacity((frames / step + 1) * 2);
+    let mut i = 0usize;
+    while i < frames {
+        out.push(samples[i * 2]);
+        out.push(samples[i * 2 + 1]);
+        i += step;
+    }
+    (out, out_sr)
 }
 
 /// Down-mix stereo PCM to ≤`max_frames` mono samples for a cheap overview spectrogram.

@@ -1,24 +1,24 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="HiFi Player">
+  <!-- Option E · fidelity mark: SoundSpace DNA colors, distinct HiFi “E” + timing grid -->
   <rect width="1024" height="1024" rx="224" fill="#071019"/>
   <!-- coral folded card -->
   <path d="M160 144h608l112 112v512H272l-112-112V256z" fill="none" stroke="#d85b54" stroke-width="36" stroke-linejoin="round"/>
-  <!-- left: vertical meter / staff (fidelity read) -->
-  <g fill="none" stroke="#f5fffb" stroke-width="42" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M272 288v400c0 48 32 80 80 96"/>
-    <path d="M272 432h160"/>
-    <path d="M272 576h144"/>
-    <path d="M304 752c32 16 64 16 96 0"/>
+  <!-- left: bold capital E (primary HiFi mark) -->
+  <g fill="none" stroke="#f5fffb" stroke-width="56" stroke-linecap="square" stroke-linejoin="miter">
+    <path d="M268 292v440"/>
+    <path d="M268 292h268"/>
+    <path d="M268 512h220"/>
+    <path d="M268 732h268"/>
   </g>
-  <!-- right: timing/EQ grid (TextGrid-like → hi-fi reference) -->
-  <g fill="none" stroke="#f5fffb" stroke-width="42" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M464 304h304"/>
-    <path d="M624 256v480"/>
-    <path d="M464 464h304"/>
-    <path d="M480 464l272 272"/>
-    <path d="M752 464L480 736"/>
+  <!-- right: timing / TextGrid cross (secondary fidelity cue) -->
+  <g fill="none" stroke="#f5fffb" stroke-width="40" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M620 280v420"/>
+    <path d="M540 360h240"/>
+    <path d="M560 480l220 220"/>
+    <path d="M780 480L560 700"/>
   </g>
-  <!-- coral waveform -->
-  <path d="M240 704c112-64 192 32 288-16s160 16 256-48" fill="none" stroke="#e87568" stroke-width="24" stroke-linecap="round"/>
-  <!-- mint status dot -->
+  <!-- coral pitch / waveform -->
+  <path d="M220 700c96-56 160 28 248-14s148 20 240-40" fill="none" stroke="#e87568" stroke-width="26" stroke-linecap="round"/>
+  <!-- mint status -->
   <circle cx="784" cy="240" r="36" fill="#8df7d1"/>
 </svg>

@@ -10,7 +10,7 @@ use crate::fonts::{self, FontLoadRx};
 use crate::i18n::{Lang, Tr};
 use crate::library::{FolderNode, Library};
 use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
-use crate::persist::{self, AppState};
+use crate::persist::{self, AppState, VizModePersist};
 use crate::theme::{self, ThemeId};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,8 @@ pub struct HiFiApp {
     prefer_exclusive: bool,
     /// When false, hide lyrics panel so wave/VU can expand.
     show_lyrics: bool,
+    /// Spectrogram vs pitch contour in the lyrics-off meter slot.
+    viz_mode: VizModePersist,
     /// Active lyric line font size in points (inactive ≈ size − 2).
     lyrics_font_size: f32,
     /// Last track path (kept for persist / resume).
@@ -80,8 +82,6 @@ pub struct HiFiApp {
     /// Library sidebar filter: all / favorites / folder.
     lib_filter: LibFilter,
     cover_textures: HashMap<PathBuf, egui::TextureHandle>,
-    /// App brand mark (SoundSpace-derived HiFi icon) for the top chrome.
-    brand_tex: Option<egui::TextureHandle>,
     /// Tracks (audio paths) already probed with no art found.
     cover_miss: HashSet<PathBuf>,
     /// Image paths that failed to decode.
@@ -143,11 +143,12 @@ impl HiFiApp {
             .as_ref()
             .map(|s| ThemeId::from(s.theme))
             .unwrap_or(ThemeId::Black);
-        let (mut library, show_lyrics, lyrics_font_size, last_track_path, last_position_secs, mut dsd_mode) =
+        let (mut library, show_lyrics, viz_mode, lyrics_font_size, last_track_path, last_position_secs, mut dsd_mode) =
             match saved {
                 Some(s) => (
                     s.library,
                     s.show_lyrics,
+                    s.viz_mode,
                     s.lyrics_font_size.clamp(12.0, 36.0),
                     s.last_track_path.map(PathBuf::from),
                     s.last_position_secs.max(0.0),
@@ -156,6 +157,7 @@ impl HiFiApp {
                 None => (
                     Library::default(),
                     true,
+                    VizModePersist::Spectrogram,
                     15.0,
                     None,
                     0.0,
@@ -278,6 +280,7 @@ impl HiFiApp {
             status_line,
             prefer_exclusive: false,
             show_lyrics,
+            viz_mode,
             lyrics_font_size,
             last_track_path,
             last_position_secs,
@@ -297,7 +300,6 @@ impl HiFiApp {
             duration_probe_inflight: HashSet::new(),
             lib_filter,
             cover_textures: HashMap::new(),
-            brand_tex: None,
             cover_miss: HashSet::new(),
             cover_decode_miss: HashSet::new(),
             cover_resolve_inflight: HashSet::new(),
@@ -346,6 +348,7 @@ impl HiFiApp {
             lang: self.lang.into(),
             theme: self.theme_id.into(),
             show_lyrics: self.show_lyrics,
+            viz_mode: self.viz_mode,
             lyrics_font_size: self.lyrics_font_size,
             last_track_path: self
                 .last_track_path
@@ -920,28 +923,6 @@ impl HiFiApp {
         }
     }
 
-    fn brand_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
-        if let Some(tex) = &self.brand_tex {
-            return tex.clone();
-        }
-        const PNG: &[u8] = include_bytes!("../assets/icon.png");
-        let tex = match image::load_from_memory(PNG) {
-            Ok(img) => {
-                let rgba = img.into_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color = egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
-                ctx.load_texture("hifi-brand", color, egui::TextureOptions::LINEAR)
-            }
-            Err(_) => {
-                // Tiny solid fallback so layout still has a mark.
-                let color = egui::ColorImage::new([2, 2], theme::ACCENT());
-                ctx.load_texture("hifi-brand-fallback", color, Default::default())
-            }
-        };
-        self.brand_tex = Some(tex.clone());
-        tex
-    }
-
     fn cover_texture(
         &mut self,
         ctx: &egui::Context,
@@ -1331,6 +1312,31 @@ impl HiFiApp {
                         theme::apply(ctx, id);
                         self.mark_persist();
                     }
+                }
+            });
+
+            ui.separator();
+            ui.label(bright(&tr.t("viz_section")));
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(
+                        self.viz_mode == VizModePersist::Spectrogram,
+                        bright(&tr.t("viz_spectrogram")),
+                    )
+                    .clicked()
+                {
+                    self.viz_mode = VizModePersist::Spectrogram;
+                    self.mark_persist();
+                }
+                let pitch = ui
+                    .selectable_label(
+                        self.viz_mode == VizModePersist::Pitch,
+                        bright(&tr.t("viz_pitch")),
+                    )
+                    .on_hover_text(tr.t("viz_pitch_hint"));
+                if pitch.clicked() {
+                    self.viz_mode = VizModePersist::Pitch;
+                    self.mark_persist();
                 }
             });
 
@@ -1949,13 +1955,7 @@ impl eframe::App for HiFiApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let brand = self.brand_texture(ctx);
-                    ui.add(
-                        egui::Image::new(&brand)
-                            .fit_to_exact_size(egui::vec2(22.0, 22.0))
-                            .rounding(4.0),
-                    );
-                    ui.add_space(4.0);
+                    // Window/taskbar already carries the E icon — skip a second mark here.
                     ui.label(
                         egui::RichText::new("HiFi Player")
                             .color(theme::TEXT_BRIGHT())
@@ -3038,19 +3038,32 @@ impl eframe::App for HiFiApp {
                             }
                         }
 
-                        // 语图 (spectrogram) + 频谱图 (live spectrum bars) when lyrics hidden.
+                        // 语图 / 音高连续图 + 频谱图 when lyrics hidden.
                         if !lyrics_on && gram_h > 0.0 {
                             ui.add_space(ROW_GAP);
                             let (gram_rect, gram_resp) = ui.allocate_exact_size(
                                 egui::vec2(bar_w, gram_h),
                                 egui::Sense::click_and_drag(),
                             );
-                            let spec = if live && !snap.live_spectrogram.data.is_empty() {
-                                &snap.live_spectrogram
-                            } else {
-                                &snap.spectrogram
-                            };
-                            draw_spectrogram(ui, gram_rect, spec, wave_progress);
+                            match self.viz_mode {
+                                VizModePersist::Spectrogram => {
+                                    let spec = if live && !snap.live_spectrogram.data.is_empty()
+                                    {
+                                        &snap.live_spectrogram
+                                    } else {
+                                        &snap.spectrogram
+                                    };
+                                    draw_spectrogram(ui, gram_rect, spec, wave_progress);
+                                }
+                                VizModePersist::Pitch => {
+                                    let contour = if live && !snap.live_pitch.hz.is_empty() {
+                                        &snap.live_pitch
+                                    } else {
+                                        &snap.pitch
+                                    };
+                                    draw_pitch_contour(ui, gram_rect, contour, wave_progress);
+                                }
+                            }
                             if gram_resp.clicked() || gram_resp.dragged() {
                                 if let Some(pos) = gram_resp.interact_pointer_pos() {
                                     let frac = ((pos.x - gram_rect.left() - 14.0)
@@ -3321,6 +3334,87 @@ fn draw_spectrogram(
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
+    }
+
+    let px = plot.left() + plot.width() * progress.clamp(0.0, 1.0);
+    painter.vline(
+        px,
+        plot.y_range(),
+        egui::Stroke::new(2.0_f32, theme::TEXT_BRIGHT()),
+    );
+}
+
+/// Continuous F0 / melody pitch contour (Hz), log-ish vertical scale.
+fn draw_pitch_contour(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    contour: &crate::engine::pitch::PitchContour,
+    progress: f32,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, theme::BG_PANEL());
+    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
+
+    let plot = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 14.0, rect.top() + 1.0),
+        egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
+    );
+    painter.text(
+        egui::pos2(rect.left() + 3.0, plot.center().y),
+        egui::Align2::LEFT_CENTER,
+        "F0",
+        egui::FontId::proportional(9.0),
+        theme::TEXT_DIM(),
+    );
+
+    const F_MIN: f32 = 80.0;
+    const F_MAX: f32 = 800.0;
+    let y_for_hz = |hz: f32| -> f32 {
+        let t = ((hz.max(F_MIN).ln() - F_MIN.ln()) / (F_MAX.ln() - F_MIN.ln())).clamp(0.0, 1.0);
+        plot.bottom() - t * plot.height()
+    };
+
+    // Reference note guides (A2 / A3 / A4 / A5).
+    for hz in [110.0_f32, 220.0, 440.0, 880.0] {
+        if hz < F_MIN || hz > F_MAX {
+            continue;
+        }
+        let y = y_for_hz(hz);
+        painter.hline(
+            plot.x_range(),
+            y,
+            egui::Stroke::new(1.0_f32, theme::BORDER().gamma_multiply(0.55)),
+        );
+    }
+
+    if contour.cols == 0 || contour.hz.is_empty() {
+        painter.text(
+            plot.center(),
+            egui::Align2::CENTER_CENTER,
+            "pitch",
+            egui::FontId::proportional(12.0),
+            theme::TEXT_DIM(),
+        );
+    } else {
+        let n = contour.cols.max(1) as f32;
+        let stroke = egui::Stroke::new(2.0_f32, theme::ACCENT());
+        let mut prev: Option<egui::Pos2> = None;
+        for (i, &hz) in contour.hz.iter().enumerate() {
+            let conf = contour.conf.get(i).copied().unwrap_or(0.0);
+            if hz <= 0.0 || conf < 0.25 {
+                prev = None;
+                continue;
+            }
+            let x = plot.left() + (i as f32 + 0.5) / n * plot.width();
+            let y = y_for_hz(hz);
+            let p = egui::pos2(x, y);
+            if let Some(q) = prev {
+                painter.line_segment([q, p], stroke);
+            } else {
+                painter.circle_filled(p, 1.6, theme::ACCENT());
+            }
+            prev = Some(p);
+        }
     }
 
     let px = plot.left() + plot.width() * progress.clamp(0.0, 1.0);

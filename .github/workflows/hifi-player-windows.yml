@@ -83,12 +83,13 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Separate arm64 / Intel packages (no lipo universal). macos-13 often never
-  # acquires a runner; macos-14 maps to unsupported macos-14-arm64-us-xl.
-  # One macos-latest job cross-builds both targets and zips each .app alone.
+  # macOS packaging kept ready (separate arm64 / Intel zips, no lipo), but the job
+  # is OFF for now: GitHub macOS runners keep queueing out / cancelling. Flip `if`
+  # back to the tag/dispatch condition and add macos artifacts to `release` when
+  # the pool recovers.
   build-macos:
     name: Build macOS arm64 + Intel apps
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/hifi-player-')
+    if: false
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -201,7 +202,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-windows, build-macos]
+    # Windows-only until macOS runners are usable again.
+    needs: [build-windows]
     if: startsWith(github.ref, 'refs/tags/hifi-player-')
     runs-on: ubuntu-latest
     steps:
@@ -209,14 +211,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: HiFiPlayer-windows-x64
-          path: release-assets
-      - uses: actions/download-artifact@v4
-        with:
-          name: HiFiPlayer-macos-arm64
-          path: release-assets
-      - uses: actions/download-artifact@v4
-        with:
-          name: HiFiPlayer-macos-x86_64
           path: release-assets
       - uses: softprops/action-gh-release@v2
         with:

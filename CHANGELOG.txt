@@ -1,10 +1,15 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.31
+------
+- 本次仅发布 Windows（GitHub macOS runner 拥堵，macOS 包稍后补发）
+- 含 E 方案应用图标、在线封面、恢复播放位置等 0.1.28–0.1.30 已合入改动
+
 0.1.30
 ------
-- macOS：取消 universal，分别打包 arm64（Apple Silicon）与 x86_64（Intel）
-- CI：改回 macos-latest（macos-13 长时间无 runner）
+- macOS：取消 universal，分别打包 arm64 / x86_64（因 runner 未发版）
+- CI：曾改回 macos-latest
 
 0.1.29
 ------

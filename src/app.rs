@@ -896,6 +896,7 @@ impl HiFiApp {
                 if let Some(t) = self.library.tracks.iter().find(|t| t.path == track) {
                     let folder = t.folder.clone();
                     self.library.set_folder_cover(&folder, cover);
+                    self.mark_persist();
                 }
             } else {
                 self.cover_miss.insert(track);
@@ -972,16 +973,23 @@ impl HiFiApp {
         if let Some(c) = self.library.tracks.get(idx).and_then(|t| t.cover.clone()) {
             return Some(c);
         }
-        let path = self.library.tracks.get(idx)?.path.clone();
+        let track = self.library.tracks.get(idx)?;
+        let path = track.path.clone();
+        let folder = PathBuf::from(&track.folder);
+        let artist = track.artist.clone();
+        let album = track.album.clone();
         if self.cover_miss.contains(&path) || self.cover_resolve_inflight.contains(&path) {
             return None;
         }
         self.cover_resolve_inflight.insert(path.clone());
         let tx = self.cover_resolve_tx.clone();
-        std::thread::spawn(move || {
-            let cover = cover::resolve_cover_lazy(&path);
-            let _ = tx.send((path, cover));
-        });
+        std::thread::Builder::new()
+            .name("cover-resolve".into())
+            .spawn(move || {
+                let cover = cover::resolve_cover_lazy(&path, &folder, &artist, &album);
+                let _ = tx.send((path, cover));
+            })
+            .ok();
         None
     }
 

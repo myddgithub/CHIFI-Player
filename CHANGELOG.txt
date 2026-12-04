@@ -1,9 +1,14 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.30
+------
+- macOS：取消 universal，分别打包 arm64（Apple Silicon）与 x86_64（Intel）
+- CI：改回 macos-latest（macos-13 长时间无 runner）
+
 0.1.29
 ------
-- CI：macOS 构建改用 macos-13，避开 arm64 runner 容量不足导致排队后取消
+- CI：曾改 macos-13；该镜像排队过久未能发版
 
 0.1.28
 ------

@@ -83,13 +83,13 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Prefer macos-13 (Intel): macos-latest/arm64 often sits in queue then cancels with
-  # "not acquired by Runner… capacity constraints". macos-14 maps to unsupported
-  # macos-14-arm64-us-xl. Cross-compile + lipo still produces a universal binary.
+  # Separate arm64 / Intel packages (no lipo universal). macos-13 often never
+  # acquires a runner; macos-14 maps to unsupported macos-14-arm64-us-xl.
+  # One macos-latest job cross-builds both targets and zips each .app alone.
   build-macos:
-    name: Build macOS universal app
+    name: Build macOS arm64 + Intel apps
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/hifi-player-')
-    runs-on: macos-13
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -99,7 +99,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: 音频播放器/hifi-player-windows
-          key: macos-universal
+          key: macos-split-arch
       - name: Build arm64 + x86_64
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -107,37 +107,42 @@ jobs:
           set -euo pipefail
           cargo build --release --target aarch64-apple-darwin
           cargo build --release --target x86_64-apple-darwin
-      - name: Stage .app + zip
+      - name: Stage separate .app zips
         shell: bash
         run: |
           set -euo pipefail
           ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
           ver=${ver:-0.0.0}
-          zip_name="HiFiPlayer-macos-universal"
-          arm=target/aarch64-apple-darwin/release/hifi_player
-          intel=target/x86_64-apple-darwin/release/hifi_player
-          test -f "$arm" && test -f "$intel"
-          mkdir -p dist/bin
-          lipo -create -output dist/bin/hifi_player "$arm" "$intel"
-          lipo -info dist/bin/hifi_player
-          app="dist/${zip_name}/HiFiPlayer.app"
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          cp dist/bin/hifi_player "$app/Contents/MacOS/HiFiPlayer"
-          chmod +x "$app/Contents/MacOS/HiFiPlayer"
-          if [[ -d assets/icon.iconset ]]; then
-            iconutil -c icns assets/icon.iconset -o "$app/Contents/Resources/AppIcon.icns"
-          elif [[ -f assets/icon-512.png ]]; then
-            # Fallback: single-size icns via sips + iconutil
-            tmpicon=$(mktemp -d)
-            mkdir -p "$tmpicon/AppIcon.iconset"
-            sips -z 512 512 assets/icon-512.png --out "$tmpicon/AppIcon.iconset/icon_512x512.png" >/dev/null
-            sips -z 256 256 assets/icon-512.png --out "$tmpicon/AppIcon.iconset/icon_256x256.png" >/dev/null
-            iconutil -c icns "$tmpicon/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
-            rm -rf "$tmpicon"
-          fi
-          cp 构建说明.txt "dist/${zip_name}/使用说明.txt"
-          if [[ -f CHANGELOG.txt ]]; then cp CHANGELOG.txt "dist/${zip_name}/CHANGELOG.txt"; fi
-          cat > "$app/Contents/Info.plist" <<PLIST
+
+          make_icns() {
+            local dest="$1"
+            mkdir -p "$dest"
+            if [[ -d assets/icon.iconset ]]; then
+              iconutil -c icns assets/icon.iconset -o "$dest/AppIcon.icns"
+            elif [[ -f assets/icon-512.png ]]; then
+              tmpicon=$(mktemp -d)
+              mkdir -p "$tmpicon/AppIcon.iconset"
+              sips -z 512 512 assets/icon-512.png --out "$tmpicon/AppIcon.iconset/icon_512x512.png" >/dev/null
+              sips -z 256 256 assets/icon-512.png --out "$tmpicon/AppIcon.iconset/icon_256x256.png" >/dev/null
+              iconutil -c icns "$tmpicon/AppIcon.iconset" -o "$dest/AppIcon.icns"
+              rm -rf "$tmpicon"
+            fi
+          }
+
+          package_one() {
+            local target="$1" zip_name="$2" arch_label="$3"
+            local bin="target/${target}/release/hifi_player"
+            test -f "$bin"
+            file "$bin" || true
+            local app="dist/${zip_name}/HiFiPlayer.app"
+            rm -rf "dist/${zip_name}"
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+            cp "$bin" "$app/Contents/MacOS/HiFiPlayer"
+            chmod +x "$app/Contents/MacOS/HiFiPlayer"
+            make_icns "$app/Contents/Resources"
+            cp 构建说明.txt "dist/${zip_name}/使用说明.txt"
+            if [[ -f CHANGELOG.txt ]]; then cp CHANGELOG.txt "dist/${zip_name}/CHANGELOG.txt"; fi
+            cat > "$app/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -159,14 +164,15 @@ jobs:
           </dict>
           </plist>
           PLIST
-          sed -i.bak 's/^          //' "$app/Contents/Info.plist" && rm -f "$app/Contents/Info.plist.bak"
-          plutil -lint "$app/Contents/Info.plist"
-          codesign --force --deep --sign - "$app"
-          codesign --verify --verbose=2 "$app" || true
-          xattr -cr "$app" || true
-          cat > "dist/${zip_name}/README.txt" <<EOF
-          HiFi Player v${ver} (macOS universal: Apple Silicon + Intel)
-          ===========================================================
+            sed -i.bak 's/^          //' "$app/Contents/Info.plist" && rm -f "$app/Contents/Info.plist.bak"
+            plutil -lint "$app/Contents/Info.plist"
+            codesign --force --deep --sign - "$app"
+            codesign --verify --verbose=2 "$app" || true
+            xattr -cr "$app" || true
+            cat > "dist/${zip_name}/README.txt" <<EOF
+          HiFi Player v${ver} (macOS ${arch_label})
+          =========================================
+          请下载与本机芯片匹配的包：Apple Silicon 用 arm64，Intel 用 x86_64。
           1. 解压后打开 HiFiPlayer.app
           2. 若提示「已损坏」：xattr -cr ~/Downloads/${zip_name}/HiFiPlayer.app
           3. 若提示身份不明：系统设置 → 隐私与安全性 → 仍要打开
@@ -174,12 +180,22 @@ jobs:
           资料库：~/Library/Application Support/HiFiPlayer/
           详见 使用说明.txt 与 CHANGELOG.txt。
           EOF
-          sed -i.bak 's/^          //' "dist/${zip_name}/README.txt" && rm -f "dist/${zip_name}/README.txt.bak"
-          ( cd dist && ditto -c -k --sequesterRsrc --keepParent "${zip_name}" "${zip_name}.zip" )
+            sed -i.bak 's/^          //' "dist/${zip_name}/README.txt" && rm -f "dist/${zip_name}/README.txt.bak"
+            ( cd dist && ditto -c -k --sequesterRsrc --keepParent "${zip_name}" "${zip_name}.zip" )
+          }
+
+          package_one aarch64-apple-darwin HiFiPlayer-macos-arm64 "Apple Silicon / arm64"
+          package_one x86_64-apple-darwin HiFiPlayer-macos-x86_64 "Intel / x86_64"
       - uses: actions/upload-artifact@v4
         with:
-          name: HiFiPlayer-macos-universal
-          path: 音频播放器/hifi-player-windows/dist/HiFiPlayer-macos-universal.zip
+          name: HiFiPlayer-macos-arm64
+          path: 音频播放器/hifi-player-windows/dist/HiFiPlayer-macos-arm64.zip
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HiFiPlayer-macos-x86_64
+          path: 音频播放器/hifi-player-windows/dist/HiFiPlayer-macos-x86_64.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -196,7 +212,11 @@ jobs:
           path: release-assets
       - uses: actions/download-artifact@v4
         with:
-          name: HiFiPlayer-macos-universal
+          name: HiFiPlayer-macos-arm64
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: HiFiPlayer-macos-x86_64
           path: release-assets
       - uses: softprops/action-gh-release@v2
         with:

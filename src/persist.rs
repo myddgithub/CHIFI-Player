@@ -19,12 +19,19 @@ pub struct AppState {
     pub theme: ThemePersist,
     #[serde(default = "default_true")]
     pub show_lyrics: bool,
+    /// Active lyric line font size (points). Inactive lines use size − 2.
+    #[serde(default = "default_lyrics_font_size")]
+    pub lyrics_font_size: f32,
     #[serde(default)]
     pub dsd_mode: DsdModePersist,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_lyrics_font_size() -> f32 {
+    15.0
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]

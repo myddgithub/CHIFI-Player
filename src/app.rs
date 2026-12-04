@@ -50,6 +50,8 @@ pub struct HiFiApp {
     prefer_exclusive: bool,
     /// When false, hide lyrics panel so wave/VU can expand.
     show_lyrics: bool,
+    /// Active lyric line font size in points (inactive ≈ size − 2).
+    lyrics_font_size: f32,
     /// DSD playback: PCM convert (default) or DoP bit-perfect exclusive.
     dsd_mode: crate::engine::dsd_out::DsdOutputMode,
     #[allow(dead_code)]
@@ -131,15 +133,17 @@ impl HiFiApp {
             .as_ref()
             .map(|s| ThemeId::from(s.theme))
             .unwrap_or(ThemeId::Black);
-        let (mut library, show_lyrics, mut dsd_mode) = match saved {
+        let (mut library, show_lyrics, lyrics_font_size, mut dsd_mode) = match saved {
             Some(s) => (
                 s.library,
                 s.show_lyrics,
+                s.lyrics_font_size.clamp(12.0, 36.0),
                 crate::engine::dsd_out::DsdOutputMode::from(s.dsd_mode),
             ),
             None => (
                 Library::default(),
                 true,
+                15.0,
                 crate::engine::dsd_out::DsdOutputMode::Pcm,
             ),
         };
@@ -233,6 +237,7 @@ impl HiFiApp {
             status_line,
             prefer_exclusive: false,
             show_lyrics,
+            lyrics_font_size,
             dsd_mode,
             exclusive_note_raw: String::new(),
             exclusive_probe_rx,
@@ -289,6 +294,7 @@ impl HiFiApp {
             lang: self.lang.into(),
             theme: self.theme_id.into(),
             show_lyrics: self.show_lyrics,
+            lyrics_font_size: self.lyrics_font_size,
             dsd_mode: self.dsd_mode.into(),
         };
         if let Err(e) = persist::save(&state) {
@@ -1584,6 +1590,8 @@ impl HiFiApp {
                 return;
             }
             let active = lyrics::active_line_index(&self.lyrics, pos);
+            let active_size = self.lyrics_font_size.clamp(12.0, 36.0);
+            let inactive_size = (active_size - 2.0).max(11.0);
             egui::ScrollArea::vertical()
                 .id_salt("lyrics_scroll")
                 .max_height(height - 28.0)
@@ -1600,7 +1608,8 @@ impl HiFiApp {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     for (j, w) in line.words.iter().enumerate() {
                                         let on = wi == Some(j);
-                                        let mut rt = egui::RichText::new(&w.text).size(15.0);
+                                        let mut rt =
+                                            egui::RichText::new(&w.text).size(active_size);
                                         if on {
                                             rt = rt.color(theme::ACCENT()).strong();
                                         } else {
@@ -1623,7 +1632,11 @@ impl HiFiApp {
                                 };
                                 let mut rt = egui::RichText::new(text)
                                     .color(color)
-                                    .size(if is_active { 15.0 } else { 13.0 });
+                                    .size(if is_active {
+                                        active_size
+                                    } else {
+                                        inactive_size
+                                    });
                                 if is_active {
                                     rt = rt.strong();
                                 }
@@ -1984,11 +1997,15 @@ impl eframe::App for HiFiApp {
                         .max_rect(mid_r)
                         .layout(egui::Layout::top_down(egui::Align::Center)),
                     |ui| {
-                        // Equal-size transport: prev / play / stop / next / slow / fast / lyrics.
+                        // Equal-size transport: prev / play / stop / next / slow / fast / lyrics + A−/A+.
                         let btn = 40.0_f32;
+                        let size_btn_w = 28.0_f32;
                         let n_btns = 7.0_f32;
+                        let n_size = 2.0_f32;
                         let gap_x = 6.0_f32;
-                        let transport_w = btn * n_btns + gap_x * (n_btns - 1.0);
+                        let transport_w = btn * n_btns
+                            + size_btn_w * n_size
+                            + gap_x * (n_btns + n_size - 1.0);
                         let rate = if snap.playback_rate > 0.01 {
                             snap.playback_rate
                         } else {
@@ -2094,6 +2111,44 @@ impl eframe::App for HiFiApp {
                             {
                                 self.show_lyrics = !self.show_lyrics;
                                 self.mark_persist();
+                            }
+                            let font_tip =
+                                tr.tf("lyrics_font_tip", format!("{:.0}", self.lyrics_font_size));
+                            if ui
+                                .add_sized(
+                                    [size_btn_w, btn],
+                                    text_btn("A−", false),
+                                )
+                                .on_hover_text(format!(
+                                    "{} · {}",
+                                    font_tip,
+                                    tr.t("lyrics_font_smaller")
+                                ))
+                                .clicked()
+                            {
+                                let next = (self.lyrics_font_size - 1.0).clamp(12.0, 36.0);
+                                if (next - self.lyrics_font_size).abs() > 0.01 {
+                                    self.lyrics_font_size = next;
+                                    self.mark_persist();
+                                }
+                            }
+                            if ui
+                                .add_sized(
+                                    [size_btn_w, btn],
+                                    text_btn("A+", false),
+                                )
+                                .on_hover_text(format!(
+                                    "{} · {}",
+                                    font_tip,
+                                    tr.t("lyrics_font_larger")
+                                ))
+                                .clicked()
+                            {
+                                let next = (self.lyrics_font_size + 1.0).clamp(12.0, 36.0);
+                                if (next - self.lyrics_font_size).abs() > 0.01 {
+                                    self.lyrics_font_size = next;
+                                    self.mark_persist();
+                                }
                             }
                         });
                         // Play modes — measure then pad so the whole chip row is centered.

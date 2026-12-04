@@ -80,6 +80,8 @@ pub struct HiFiApp {
     /// Library sidebar filter: all / favorites / folder.
     lib_filter: LibFilter,
     cover_textures: HashMap<PathBuf, egui::TextureHandle>,
+    /// App brand mark (SoundSpace-derived HiFi icon) for the top chrome.
+    brand_tex: Option<egui::TextureHandle>,
     /// Tracks (audio paths) already probed with no art found.
     cover_miss: HashSet<PathBuf>,
     /// Image paths that failed to decode.
@@ -295,6 +297,7 @@ impl HiFiApp {
             duration_probe_inflight: HashSet::new(),
             lib_filter,
             cover_textures: HashMap::new(),
+            brand_tex: None,
             cover_miss: HashSet::new(),
             cover_decode_miss: HashSet::new(),
             cover_resolve_inflight: HashSet::new(),
@@ -915,6 +918,28 @@ impl HiFiApp {
             }
             ctx.request_repaint();
         }
+    }
+
+    fn brand_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        if let Some(tex) = &self.brand_tex {
+            return tex.clone();
+        }
+        const PNG: &[u8] = include_bytes!("../assets/icon.png");
+        let tex = match image::load_from_memory(PNG) {
+            Ok(img) => {
+                let rgba = img.into_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
+                ctx.load_texture("hifi-brand", color, egui::TextureOptions::LINEAR)
+            }
+            Err(_) => {
+                // Tiny solid fallback so layout still has a mark.
+                let color = egui::ColorImage::new([2, 2], theme::ACCENT());
+                ctx.load_texture("hifi-brand-fallback", color, Default::default())
+            }
+        };
+        self.brand_tex = Some(tex.clone());
+        tex
     }
 
     fn cover_texture(
@@ -1924,6 +1949,13 @@ impl eframe::App for HiFiApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    let brand = self.brand_texture(ctx);
+                    ui.add(
+                        egui::Image::new(&brand)
+                            .fit_to_exact_size(egui::vec2(22.0, 22.0))
+                            .rounding(4.0),
+                    );
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new("HiFi Player")
                             .color(theme::TEXT_BRIGHT())

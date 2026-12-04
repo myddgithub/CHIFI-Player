@@ -55,10 +55,17 @@ $wxs = Join-Path $PSScriptRoot "hifi-player.wxs"
 $wixobj = Join-Path $OutDir "hifi-player.wixobj"
 $msi = Join-Path $OutDir "HiFiPlayer-$Ver-win64.msi"
 
+$icon = Join-Path $Root "assets\icon.ico"
+if (-not (Test-Path $icon)) {
+    Write-Host "ERROR: icon not found: $icon"
+    exit 1
+}
+
 & candle.exe -nologo `
     "-dProductVersion=$Ver" `
     "-dExeSource=$stage\HiFiPlayer.exe" `
     "-dReadmeSource=$readme" `
+    "-dIconSource=$icon" `
     -o $wixobj `
     $wxs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

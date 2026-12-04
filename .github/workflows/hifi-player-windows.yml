@@ -55,6 +55,12 @@ jobs:
           if (Test-Path "CHANGELOG.txt") {
             Copy-Item "CHANGELOG.txt" "$out/CHANGELOG.txt"
           }
+          if (Test-Path "assets/icon.ico") {
+            Copy-Item "assets/icon.ico" "$out/HiFiPlayer.ico"
+          }
+          if (Test-Path "assets/icon.png") {
+            Copy-Item "assets/icon.png" "$out/HiFiPlayer.png"
+          }
           @"
           HiFi Player v$ver (Windows x64)
           ===============================
@@ -117,6 +123,17 @@ jobs:
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp dist/bin/hifi_player "$app/Contents/MacOS/HiFiPlayer"
           chmod +x "$app/Contents/MacOS/HiFiPlayer"
+          if [[ -d assets/icon.iconset ]]; then
+            iconutil -c icns assets/icon.iconset -o "$app/Contents/Resources/AppIcon.icns"
+          elif [[ -f assets/icon-512.png ]]; then
+            # Fallback: single-size icns via sips + iconutil
+            tmpicon=$(mktemp -d)
+            mkdir -p "$tmpicon/AppIcon.iconset"
+            sips -z 512 512 assets/icon-512.png --out "$tmpicon/AppIcon.iconset/icon_512x512.png" >/dev/null
+            sips -z 256 256 assets/icon-512.png --out "$tmpicon/AppIcon.iconset/icon_256x256.png" >/dev/null
+            iconutil -c icns "$tmpicon/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
+            rm -rf "$tmpicon"
+          fi
           cp 构建说明.txt "dist/${zip_name}/使用说明.txt"
           if [[ -f CHANGELOG.txt ]]; then cp CHANGELOG.txt "dist/${zip_name}/CHANGELOG.txt"; fi
           cat > "$app/Contents/Info.plist" <<PLIST
@@ -130,6 +147,7 @@ jobs:
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleName</key><string>HiFi Player</string>
             <key>CFBundleDisplayName</key><string>HiFi Player</string>
+            <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>${ver}</string>
             <key>CFBundleVersion</key><string>${ver}</string>

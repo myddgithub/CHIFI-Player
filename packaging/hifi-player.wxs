@@ -21,6 +21,8 @@
 
     <MediaTemplate EmbedCab="yes" />
 
+    <Icon Id="HiFiPlayerIcon" SourceFile="$(var.IconSource)" />
+
     <Feature Id="ProductFeature" Title="HiFi Player" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
     </Feature>
@@ -41,7 +43,9 @@
             Name="HiFi Player"
             Description="HiFi Player"
             Target="[INSTALLFOLDER]HiFiPlayer.exe"
-            WorkingDirectory="INSTALLFOLDER" />
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="HiFiPlayerIcon"
+            IconIndex="0" />
         <RemoveFolder Id="CleanUpShortcuts" Directory="ApplicationProgramsFolder" On="uninstall" />
         <RegistryValue
             Root="HKCU"

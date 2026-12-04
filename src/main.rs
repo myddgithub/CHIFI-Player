@@ -32,6 +32,18 @@ fn startup_log(msg: &str) {
     eprintln!("{msg}");
 }
 
+/// Window / dock icon (SoundSpace-derived HiFi mark). Falls back to default if decode fails.
+fn load_app_icon() -> Option<eframe::egui::IconData> {
+    const PNG: &[u8] = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(PNG).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Some(eframe::egui::IconData {
+        rgba: img.into_raw(),
+        width: w,
+        height: h,
+    })
+}
+
 fn main() -> eframe::Result<()> {
     let t0 = Instant::now();
     startup_log(&format!("=== start pid={} ===", std::process::id()));
@@ -47,11 +59,16 @@ fn main() -> eframe::Result<()> {
 
     engine.send(EngineCommand::SetDsp(DspSettings::default()));
 
+    let app_icon = load_app_icon();
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([1440.0, 900.0])
+        .with_min_inner_size([1024.0, 680.0])
+        .with_title("HiFi Player");
+    if let Some(icon) = app_icon {
+        viewport = viewport.with_icon(icon);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1024.0, 680.0])
-            .with_title("HiFi Player"),
+        viewport,
         ..Default::default()
     };
 

@@ -2,11 +2,23 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=assets/icon.png");
+    println!("cargo:rerun-if-changed=assets/icon.svg");
     println!("cargo:rerun-if-env-changed=CPAL_ASIO_DIR");
     println!("cargo:rerun-if-changed=native/asio_dsd_shim.cpp");
     println!("cargo:rerun-if-changed=native/asio_dsd_shim_stub.cpp");
     println!("cargo:rerun-if-changed=native/asio_dsd_shim.h");
     println!("cargo:rustc-check-cfg=cfg(asio_native_sdk)");
+
+    // Embed Windows .exe icon (taskbar / Explorer / installer package).
+    if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows") {
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon("assets/icon.ico");
+        if let Err(e) = res.compile() {
+            println!("cargo:warning=winresource icon embed failed: {e}");
+        }
+    }
 
     let asio_feature = env::var_os("CARGO_FEATURE_ASIO").is_some();
     let sdk = env::var_os("CPAL_ASIO_DIR").map(PathBuf::from);

@@ -83,13 +83,11 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # macOS packaging kept ready (separate arm64 / Intel zips, no lipo), but the job
-  # is OFF for now: GitHub macOS runners keep queueing out / cancelling. Flip `if`
-  # back to the tag/dispatch condition and add macos artifacts to `release` when
-  # the pool recovers.
+  # Separate arm64 / Intel .app zips (no lipo). macos-latest; if the runner pool
+  # cancels again, release still publishes Windows (see soft mac downloads below).
   build-macos:
     name: Build macOS arm64 + Intel apps
-    if: false
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/hifi-player-')
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -202,9 +200,12 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    # Windows-only until macOS runners are usable again.
-    needs: [build-windows]
-    if: startsWith(github.ref, 'refs/tags/hifi-player-')
+    needs: [build-windows, build-macos]
+    # Always ship Windows if it built; attach macOS zips when that job succeeded.
+    if: >-
+      always()
+      && startsWith(github.ref, 'refs/tags/hifi-player-')
+      && needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -212,6 +213,18 @@ jobs:
         with:
           name: HiFiPlayer-windows-x64
           path: release-assets
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: HiFiPlayer-macos-arm64
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: HiFiPlayer-macos-x86_64
+          path: release-assets
+      - name: List release assets
+        run: ls -la release-assets
       - uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*.zip

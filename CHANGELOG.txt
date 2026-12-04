@@ -1,6 +1,11 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.34
+------
+- 恢复 macOS 发版：分别提供 arm64（Apple Silicon）与 x86_64（Intel）zip
+- 若 GitHub Mac runner 再次拥堵，本 tag 仍会先发 Windows
+
 0.1.33
 ------
 - 修复 Windows 应用图标模糊：此前 .ico 误只含 16×16，资源管理器/任务栏被放大发糊

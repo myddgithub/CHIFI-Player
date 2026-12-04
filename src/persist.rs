@@ -22,6 +22,12 @@ pub struct AppState {
     /// Active lyric line font size (points). Inactive lines use size − 2.
     #[serde(default = "default_lyrics_font_size")]
     pub lyrics_font_size: f32,
+    /// Last played track path (resume on next launch).
+    #[serde(default)]
+    pub last_track_path: Option<String>,
+    /// Last playback position in seconds for `last_track_path`.
+    #[serde(default)]
+    pub last_position_secs: f64,
     #[serde(default)]
     pub dsd_mode: DsdModePersist,
 }

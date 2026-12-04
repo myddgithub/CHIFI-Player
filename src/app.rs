@@ -52,6 +52,14 @@ pub struct HiFiApp {
     show_lyrics: bool,
     /// Active lyric line font size in points (inactive ≈ size − 2).
     lyrics_font_size: f32,
+    /// Last track path (kept for persist / resume).
+    last_track_path: Option<PathBuf>,
+    /// Last playback position in seconds.
+    last_position_secs: f64,
+    /// After LoadAndPlay of a resumed track: seek here then pause once ready.
+    resume_pending: Option<(PathBuf, f64)>,
+    /// Position last written via throttled persist (avoid rewriting every frame).
+    last_pos_persist_secs: f64,
     /// DSD playback: PCM convert (default) or DoP bit-perfect exclusive.
     dsd_mode: crate::engine::dsd_out::DsdOutputMode,
     #[allow(dead_code)]
@@ -133,20 +141,25 @@ impl HiFiApp {
             .as_ref()
             .map(|s| ThemeId::from(s.theme))
             .unwrap_or(ThemeId::Black);
-        let (mut library, show_lyrics, lyrics_font_size, mut dsd_mode) = match saved {
-            Some(s) => (
-                s.library,
-                s.show_lyrics,
-                s.lyrics_font_size.clamp(12.0, 36.0),
-                crate::engine::dsd_out::DsdOutputMode::from(s.dsd_mode),
-            ),
-            None => (
-                Library::default(),
-                true,
-                15.0,
-                crate::engine::dsd_out::DsdOutputMode::Pcm,
-            ),
-        };
+        let (mut library, show_lyrics, lyrics_font_size, last_track_path, last_position_secs, mut dsd_mode) =
+            match saved {
+                Some(s) => (
+                    s.library,
+                    s.show_lyrics,
+                    s.lyrics_font_size.clamp(12.0, 36.0),
+                    s.last_track_path.map(PathBuf::from),
+                    s.last_position_secs.max(0.0),
+                    crate::engine::dsd_out::DsdOutputMode::from(s.dsd_mode),
+                ),
+                None => (
+                    Library::default(),
+                    true,
+                    15.0,
+                    None,
+                    0.0,
+                    crate::engine::dsd_out::DsdOutputMode::Pcm,
+                ),
+            };
         // Stub builds cannot do ASIO native — avoid a persisted mode that used to
         // re-enumerate the registry on every click (felt like "nothing plays").
         if dsd_mode == crate::engine::dsd_out::DsdOutputMode::AsioNative
@@ -222,12 +235,38 @@ impl HiFiApp {
         let dsp = DspSettings::default();
         engine.send(EngineCommand::SetDsdMode(dsd_mode));
         engine.send(EngineCommand::SetDsp(dsp.clone()));
+
+        // Resume last track (paused at last position) when still in the library.
+        let mut selected = None;
+        let mut lib_filter = LibFilter::All;
+        let mut resume_pending = None;
+        let mut status_line = status_line;
+        if let Some(ref path) = last_track_path {
+            if let Some((idx, track)) = library
+                .tracks
+                .iter()
+                .enumerate()
+                .find(|(_, t)| &t.path == path)
+                .map(|(i, t)| (i, t.clone()))
+            {
+                selected = Some(idx);
+                let folder = PathBuf::from(&track.folder);
+                if !folder.as_os_str().is_empty() {
+                    lib_filter = LibFilter::Folder(folder);
+                }
+                let pos = last_position_secs;
+                resume_pending = Some((path.clone(), pos));
+                engine.send(EngineCommand::LoadAndPlay(path.clone()));
+                status_line = Tr::new(lang).t("resume_position");
+            }
+        }
+
         Self {
             engine,
             library,
             dsp,
             query: String::new(),
-            selected: None,
+            selected,
             last_snap_path: None,
             prev_gapless_armed: false,
             shuffle: false,
@@ -238,6 +277,10 @@ impl HiFiApp {
             prefer_exclusive: false,
             show_lyrics,
             lyrics_font_size,
+            last_track_path,
+            last_position_secs,
+            resume_pending,
+            last_pos_persist_secs: last_position_secs,
             dsd_mode,
             exclusive_note_raw: String::new(),
             exclusive_probe_rx,
@@ -250,7 +293,7 @@ impl HiFiApp {
             duration_probe_rx,
             duration_probe_tx,
             duration_probe_inflight: HashSet::new(),
-            lib_filter: LibFilter::All,
+            lib_filter,
             cover_textures: HashMap::new(),
             cover_miss: HashSet::new(),
             cover_decode_miss: HashSet::new(),
@@ -289,18 +332,48 @@ impl HiFiApp {
     }
 
     fn save_state_now(&mut self) {
+        // Refresh resume fields from the live engine snapshot before writing.
+        let snap = self.engine.snapshot();
+        if let Some(path) = snap.path.as_ref() {
+            self.last_track_path = Some(path.clone());
+            self.last_position_secs = snap.position_secs.max(0.0);
+        }
         let state = AppState {
             library: self.library.clone(),
             lang: self.lang.into(),
             theme: self.theme_id.into(),
             show_lyrics: self.show_lyrics,
             lyrics_font_size: self.lyrics_font_size,
+            last_track_path: self
+                .last_track_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            last_position_secs: self.last_position_secs,
             dsd_mode: self.dsd_mode.into(),
         };
         if let Err(e) = persist::save(&state) {
             eprintln!("persist save failed: {e:#}");
         } else {
             self.persist_dirty = false;
+            self.last_pos_persist_secs = self.last_position_secs;
+        }
+    }
+
+    fn open_path_in_os(path: &Path) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer").arg(path).spawn();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(path).spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(path).spawn();
         }
     }
 
@@ -919,6 +992,7 @@ impl HiFiApp {
         nodes: &[FolderNode],
         filter: &mut LibFilter,
         depth: u32,
+        open_folder_label: &str,
     ) {
         const INDENT: f32 = 14.0;
         const TOGGLE_W: f32 = 16.0;
@@ -959,15 +1033,22 @@ impl HiFiApp {
                     }
                 }
                 // Leaf nodes keep the same toggle-column width (spacer above) so text aligns.
-                if ui.selectable_label(is_sel, label).clicked() {
+                let resp = ui.selectable_label(is_sel, label);
+                if resp.clicked() {
                     *filter = LibFilter::Folder(node.path.clone());
                 }
+                resp.context_menu(|ui| {
+                    if ui.button(open_folder_label).clicked() {
+                        Self::open_path_in_os(&node.path);
+                        ui.close_menu();
+                    }
+                });
             });
 
             if has_children && open {
                 let children: Vec<FolderNode> =
                     node.children_natural().into_iter().cloned().collect();
-                Self::show_folder_tree(ui, &children, filter, depth + 1);
+                Self::show_folder_tree(ui, &children, filter, depth + 1, open_folder_label);
             }
         }
     }
@@ -1716,6 +1797,35 @@ impl eframe::App for HiFiApp {
         self.poll_duration_probes();
         self.poll_upnp();
         let snap = self.engine.snapshot();
+
+        // Startup resume: seek to last position then pause once the track is ready.
+        if let Some((path, pos)) = self.resume_pending.clone() {
+            if snap.path.as_ref() == Some(&path) && snap.duration_secs > 0.25 {
+                let max_pos = (snap.duration_secs - 0.35).max(0.0);
+                let seek_to = pos.clamp(0.0, max_pos);
+                if seek_to > 0.2 {
+                    self.engine.send(EngineCommand::Seek(seek_to));
+                }
+                self.engine.send(EngineCommand::Pause);
+                self.last_position_secs = seek_to;
+                self.resume_pending = None;
+            } else if snap.error.is_some()
+                || (snap.path.is_some() && snap.path.as_ref() != Some(&path))
+            {
+                self.resume_pending = None;
+            }
+        }
+
+        // Remember last track / position for the next launch (disk write throttled).
+        if let Some(path) = snap.path.as_ref() {
+            self.last_track_path = Some(path.clone());
+            self.last_position_secs = snap.position_secs.max(0.0);
+            if (self.last_position_secs - self.last_pos_persist_secs).abs() >= 5.0 {
+                self.last_pos_persist_secs = self.last_position_secs;
+                self.mark_persist();
+            }
+        }
+
         if snap.path != self.last_snap_path {
             self.last_snap_path = snap.path.clone();
             if let Some(path) = snap.path.as_ref() {
@@ -2342,7 +2452,14 @@ impl eframe::App for HiFiApp {
                             self.show_favorites_in_library(ui);
                         } else {
                             let tree = self.library.folder_tree().clone();
-                            Self::show_folder_tree(ui, &tree, &mut self.lib_filter, 0);
+                            let open_label = tr.t("open_containing_folder");
+                            Self::show_folder_tree(
+                                ui,
+                                &tree,
+                                &mut self.lib_filter,
+                                0,
+                                &open_label,
+                            );
                         }
                     });
             });

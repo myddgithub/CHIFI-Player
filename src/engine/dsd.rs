@@ -1,11 +1,12 @@
-//! DSD (DSF/DFF) and SACD ISO → PCM for the playback engine.
+//! DSD (DSF/DFF) and SACD ISO for the playback engine.
 //!
-//! DSD64 files go through `dsd2pcm` (cached WAV). SACD ISO tracks are demuxed with
-//! `scarletbook`, DST-decoded, then converted with the same FIR cascade.
+//! PCM mode converts through `dsd2pcm` (cached WAV). DoP mode reads stereo SACD
+//! DSD bytes here and packs them in `dsd_out`.
 
 use anyhow::{anyhow, Context, Result};
 use dsd2pcm::frames::{Converter, PcmConfig, PcmOut, Run};
 use dsd2pcm::{Cutoff, Filter, PcmOptions, PcmRate, Threads};
+use scarletbook::audio::FRAME_BYTES_PER_CHANNEL;
 use scarletbook::{Disc, Slot};
 use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
@@ -177,6 +178,60 @@ fn decode_dsd_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
 
     // Mid WAV only — cloning full PCM for a second device-rate cache made first play worse.
     decoder::decode_pcm_file(&mid, target_sr)
+}
+
+/// Stereo (or mono) DSD bytes for one SACD track. Multichannel areas error so the
+/// caller can fall back to PCM. Bytes are MSB-first, channel 0 then channel 1.
+pub fn read_sacd_stereo_dsd(iso: &Path, area_slot: u8, track: u8) -> Result<(Vec<u8>, Vec<u8>)> {
+    let file = File::open(iso).with_context(|| format!("open {}", iso.display()))?;
+    let mut disc = Disc::open(BufReader::with_capacity(1 << 20, file))
+        .map_err(|e| anyhow!("SACD open: {e}"))?;
+    let slot = slot_from_u8(area_slot);
+    let area = disc
+        .toc()
+        .area(slot)
+        .ok_or_else(|| anyhow!("SACD area {area_slot} missing"))?;
+    let channels = area.channel_count;
+    if !(1..=2).contains(&channels) {
+        return Err(anyhow!(
+            "DoP 只支持 SACD 立体声或单声道（这一区是 {channels} 声道）"
+        ));
+    }
+    let _ = area
+        .tracks
+        .iter()
+        .find(|t| t.number == track)
+        .ok_or_else(|| anyhow!("SACD track {track} missing"))?;
+    let expect = usize::from(channels) * FRAME_BYTES_PER_CHANNEL;
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for fr in disc
+        .track_audio(slot, u32::from(track))
+        .map_err(|e| anyhow!("SACD track_audio: {e}"))?
+    {
+        let audio = fr.map_err(|e| anyhow!("SACD frame: {e}"))?;
+        if audio.data.len() != expect {
+            return Err(anyhow!(
+                "SACD frame 长度 {} 与 {channels} 声道不符",
+                audio.data.len()
+            ));
+        }
+        if channels == 1 {
+            left.extend_from_slice(&audio.data);
+        } else {
+            for pair in audio.data.chunks_exact(2) {
+                left.push(pair[0]);
+                right.push(pair[1]);
+            }
+        }
+    }
+    if left.is_empty() {
+        return Err(anyhow!("SACD track produced no frames"));
+    }
+    if channels == 1 {
+        right = left.clone();
+    }
+    Ok((left, right))
 }
 
 fn slot_from_u8(v: u8) -> Slot {

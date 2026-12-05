@@ -14,6 +14,8 @@
 
 0.2.2：SACD ISO 等会转成 PCM 的 DSD，按下播放就走独占，不必等 Resume。DoP 的 DSF 仍先让出设备。
 
+0.2.3：DSD 方式为 DoP 时，立体声/单声道 SACD ISO 也打包成 DoP，发到选中设备。多声道区仍转 PCM。原生 ASIO 1-bit 仍未做。
+
 ## B 档
 
 **已做：** 休眠 WASAPI 恢复、快捷键、拖放入库、ReplayGain、SMTC、本机打包脚本、方向键焦点修复（0.1.48）、M3U 打开/保存（0.1.49）、睡眠定时与播放队列（0.1.50）、输出设备选择（0.1.51）、输出热插拔（0.1.52）、大库性能（0.1.53）、托盘与当前用户 MSI（0.1.54）。
@@ -22,7 +24,7 @@
 
 ## C 档
 
-当前是 0.2.2 的 Exclusive PCM（0.2.1 的混音率 16-bit，再加上 DSD→PCM 一开始就独占）。立项说明在 `设计说明.txt`。
+当前是 0.2.3：Exclusive PCM，加上立体声 SACD ISO 的 DoP。立项说明在 `设计说明.txt`。
 未开始：① 里的 ASIO 1-bit 收尾 ② UPnP Renderer/Chromecast ③ 资料库 M3U/CUE/Profiles ④ 品牌改名。
 
 分支：`cursor/hifi-player-macos-cfd3` · PR #3

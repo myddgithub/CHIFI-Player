@@ -1143,7 +1143,12 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         }
                         target_sr = pcm_sr;
                     }
-                    snap.lock().status = if is_dsd {
+                    snap.lock().status = if is_dsd
+                        && dsd_mode.wants_bitperfect()
+                        && super::dsd_out::dop_possible(&path, dsd_mode)
+                    {
+                        format!("正在打包 DoP… ({name})")
+                    } else if is_dsd {
                         format!("DSD→PCM 转换中… ({name})")
                     } else {
                         format!("decoding {name}…")
@@ -1198,7 +1203,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         }
                     }
 
-                    // Try DoP only for DSF when mode asks for bit-perfect.
+                    // DoP for stereo DSF and for stereo/mono SACD ISO. DFF stays PCM.
                     let dop_try = if is_dsd && dsd_mode.wants_bitperfect() {
                         dsd_out::try_load_dop(&path, dsd_mode)
                     } else {
@@ -1208,15 +1213,18 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         Ok(Some(dop)) => {
                             #[cfg(windows)]
                             {
+                                // Release shared/exclusive PCM before DoP Initialize.
+                                output_worker.close_timeout(Duration::from_secs(2));
+                                output_open = false;
+                                pcm_exclusive = false;
                                 dop_running.store(true, Ordering::SeqCst);
                                 match super::wasapi::start_exclusive_dop_render(
                                     dop_buf.clone(),
                                     dop_running.clone(),
                                     dop.sample_rate,
+                                    preferred_output.as_deref(),
                                 ) {
                                     Ok(msg) => {
-                                        output_worker.close_timeout(Duration::from_secs(2));
-                                        output_open = false;
                                         {
                                             let mut d = dop_buf.lock();
                                             d.samples = dop.samples;

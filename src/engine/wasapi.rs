@@ -161,33 +161,52 @@ pub fn start_exclusive_dop_render(
     samples: Arc<Mutex<DopShared>>,
     running: Arc<AtomicBool>,
     sample_rate: u32,
+    preferred: Option<&str>,
 ) -> Result<String> {
-    if !probe_exclusive_pcm24(sample_rate)? {
+    let (ok, name, fell_back) = exclusive_pcm24_supported(preferred, sample_rate)?;
+    if !ok {
         return Err(anyhow!(
-            "WASAPI Exclusive rejected 24-bit PCM @ {sample_rate} Hz (needed for DoP)"
+            "WASAPI Exclusive rejected 24-bit PCM @ {sample_rate} Hz on {name} (needed for DoP)"
         ));
     }
+    let preferred_owned = preferred.map(str::to_string);
     thread::Builder::new()
         .name("wasapi-dop".into())
         .spawn(move || {
-            if let Err(e) = exclusive_dop_loop(samples, running, sample_rate) {
+            if let Err(e) = exclusive_dop_loop(samples, running, sample_rate, preferred_owned) {
                 eprintln!("WASAPI DoP ended: {e:#}");
             }
         })?;
-    Ok(format!("DoP Exclusive @ {sample_rate} Hz"))
+    let fb = if fell_back { " fallback" } else { "" };
+    Ok(format!("DoP Exclusive @ {sample_rate} Hz · {name}{fb}"))
+}
+
+fn exclusive_pcm24_supported(
+    preferred: Option<&str>,
+    sample_rate: u32,
+) -> Result<(bool, String, bool)> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let pick = pick_render_device(preferred)?;
+        let client: IAudioClient = pick.device.Activate(CLSCTX_ALL, None)?;
+        let fmt = make_pcm24_stereo(sample_rate);
+        let ok = client
+            .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &fmt.Format, None)
+            .is_ok();
+        Ok((ok, pick.name, pick.fell_back))
+    }
 }
 
 fn exclusive_dop_loop(
     buffer: Arc<Mutex<DopShared>>,
     running: Arc<AtomicBool>,
     sample_rate: u32,
+    preferred: Option<String>,
 ) -> Result<()> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        let pick = pick_render_device(preferred.as_deref())?;
+        let client: IAudioClient = pick.device.Activate(CLSCTX_ALL, None)?;
         let fmt = make_pcm24_stereo(sample_rate);
         let hns = 100_000i64;
         client.Initialize(

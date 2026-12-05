@@ -210,15 +210,8 @@ pub fn load_dsf_as_dop(path: &Path) -> Result<DopTrack> {
     let mut raw = vec![0u8; data_bytes];
     file.read_exact(&mut raw).context("read DSF samples")?;
 
-    let pcm_rate = dsd_rate / 16;
-    let duration_secs = sample_count as f64 / dsd_rate as f64;
-
     // DSF stores per-channel blocks of `block_size` bytes interleaved by channel.
     let block = if block_size == 0 { 4096 } else { block_size };
-    let dop_frames_est = (sample_count / 16) as usize;
-    let mut out = Vec::with_capacity(dop_frames_est.saturating_mul(2).saturating_add(16));
-
-    // De-interleave channel blocks into per-channel byte streams (only as many as sample_count needs).
     let bytes_per_ch = (sample_count.div_ceil(8)) as usize;
     let mut ch_bytes: Vec<Vec<u8>> = (0..channels).map(|_| Vec::with_capacity(bytes_per_ch)).collect();
     let mut offset = 0usize;
@@ -236,32 +229,44 @@ pub fn load_dsf_as_dop(path: &Path) -> Result<DopTrack> {
     if channels == 1 {
         ch_bytes.push(ch_bytes[0].clone());
     }
+    pack_dop_stereo(&ch_bytes[0], &ch_bytes[1], lsb_first, dsd_rate)
+}
 
-    let n_dop = (sample_count / 16) as usize;
+/// Pack two MSB-or-LSB DSD byte streams as interleaved stereo DoP words.
+/// Low 24 bits: marker | second-byte << 8 | first-byte, matching the DSF path.
+pub fn pack_dop_stereo(left: &[u8], right: &[u8], lsb_first: bool, dsd_rate: u32) -> Result<DopTrack> {
+    if dsd_rate == 0 || dsd_rate % 16 != 0 {
+        return Err(anyhow!("unsupported DSD rate {dsd_rate}"));
+    }
+    let n_dop = left.len().min(right.len()) / 2;
+    if n_dop == 0 {
+        return Err(anyhow!("DSD track is empty"));
+    }
+    let mut out = Vec::new();
+    out.try_reserve(n_dop.saturating_mul(2))
+        .map_err(|_| anyhow!("内存不够，无法把整首打包成 DoP"))?;
     let mut marker_hi = true;
     for i in 0..n_dop {
         let marker: u8 = if marker_hi { 0x05 } else { 0xFA };
         marker_hi = !marker_hi;
-        for ch in 0..2 {
-            let b0 = *ch_bytes[ch].get(i * 2).unwrap_or(&0);
-            let b1 = *ch_bytes[ch].get(i * 2 + 1).unwrap_or(&0);
+        for ch in [left, right] {
+            let b0 = ch[i * 2];
+            let b1 = ch[i * 2 + 1];
             let (lo, hi) = if lsb_first {
-                // LSB-first DSD in file: reverse bits in each byte for MSB-oriented DoP.
                 (reverse_bits(b0), reverse_bits(b1))
             } else {
                 (b0, b1)
             };
-            // 24-bit DoP in low 24 bits of i32: marker | hi | lo  (MSB first wire order)
             let word = ((marker as i32) << 16) | ((hi as i32) << 8) | (lo as i32);
             out.push(word);
         }
     }
-
+    let sample_count = n_dop as u64 * 16;
     Ok(DopTrack {
         samples: out,
-        sample_rate: pcm_rate,
+        sample_rate: dsd_rate / 16,
         dsd_rate,
-        duration_secs,
+        duration_secs: sample_count as f64 / dsd_rate as f64,
     })
 }
 
@@ -269,24 +274,30 @@ fn reverse_bits(b: u8) -> u8 {
     b.reverse_bits()
 }
 
-/// True only when this path can take the DoP device (DSF, not SACD ISO).
-/// PCM-converted DSD should open exclusive PCM immediately instead.
+/// True when this path may take the DoP device: stereo DSF, or any SACD ISO track.
+/// A multichannel SACD area fails at load time and falls back to PCM.
+/// DFF stays on the PCM conversion path.
 pub fn dop_possible(path: &Path, mode: DsdOutputMode) -> bool {
     if !mode.wants_bitperfect() {
         return false;
     }
     if super::dsd::parse_sacd_path(path).is_some() {
-        return false;
+        return true;
     }
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("dsf"))
 }
 
-/// Prefer loading DoP when mode is Dop / AsioNative (native falls back here) and path is DSF.
+/// Load DoP for a stereo DSF, or for a stereo/mono SACD ISO track.
 pub fn try_load_dop(path: &Path, mode: DsdOutputMode) -> Result<Option<DopTrack>> {
     if !dop_possible(path, mode) {
         return Ok(None);
+    }
+    if let Some((iso, area, track)) = super::dsd::parse_sacd_path(path) {
+        let (left, right) = super::dsd::read_sacd_stereo_dsd(&iso, area, track)?;
+        // SACD DSD bytes are MSB first. DSD64 → 176400 Hz carrier.
+        return Ok(Some(pack_dop_stereo(&left, &right, false, 2_822_400)?));
     }
     Ok(Some(load_dsf_as_dop(path)?))
 }
@@ -297,11 +308,24 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn sacd_iso_never_takes_dop_device() {
+    fn sacd_iso_takes_dop_when_bitperfect() {
         let iso = Path::new(r"Z:\music\BEYOND.iso|SACD|0|2");
         assert!(!dop_possible(iso, DsdOutputMode::Pcm));
-        assert!(!dop_possible(iso, DsdOutputMode::Dop));
-        assert!(!dop_possible(iso, DsdOutputMode::AsioNative));
+        assert!(dop_possible(iso, DsdOutputMode::Dop));
+        assert!(dop_possible(iso, DsdOutputMode::AsioNative));
+    }
+
+    #[test]
+    fn sacd_msb_bytes_pack_like_dsf_msb() {
+        let left = [0x11u8, 0x22, 0x33, 0x44];
+        let right = [0x55u8, 0x66, 0x77, 0x88];
+        let dop = pack_dop_stereo(&left, &right, false, 2_822_400).unwrap();
+        assert_eq!(dop.sample_rate, 176_400);
+        assert_eq!(dop.dsd_rate, 2_822_400);
+        assert_eq!(
+            dop.samples,
+            vec![0x052211, 0x056655, 0xFA4433, 0xFA8877]
+        );
     }
 
     #[test]

@@ -84,6 +84,7 @@ pub struct HiFiApp {
     output_device: String,
     output_dev_names: Option<Vec<String>>,
     output_dev_rx: Option<mpsc::Receiver<Vec<String>>>,
+    seen_endpoint_gen: u64,
     /// Background library prune (drop missing files without blocking startup).
     library_prune_rx: Option<mpsc::Receiver<Library>>,
     /// Background metadata probe: track index → duration/sample-rate/channels.
@@ -374,6 +375,7 @@ impl HiFiApp {
             output_device,
             output_dev_names: None,
             output_dev_rx: None,
+            seen_endpoint_gen: 0,
             library_prune_rx,
             duration_probe_rx,
             duration_probe_tx,
@@ -2959,6 +2961,12 @@ impl eframe::App for HiFiApp {
         self.poll_upnp();
         self.poll_output_device_list();
         let snap = self.engine.snapshot();
+        if snap.endpoint_gen != self.seen_endpoint_gen {
+            self.seen_endpoint_gen = snap.endpoint_gen;
+            if !snap.endpoint_names.is_empty() {
+                self.output_dev_names = Some(snap.endpoint_names.clone());
+            }
+        }
 
         // Startup resume: seek to last position then pause once the track is ready.
         if let Some((path, pos)) = self.resume_pending.clone() {

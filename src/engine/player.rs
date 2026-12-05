@@ -33,6 +33,12 @@ pub enum EngineCommand {
     DropPrime,
     /// Render-endpoint name. `None` or empty follows the OS default.
     SetOutputDevice(Option<String>),
+    /// Endpoint list or OS default changed. `baseline` only publishes the list.
+    OutputEndpoints {
+        names: Vec<String>,
+        default_name: Option<String>,
+        baseline: bool,
+    },
     Pause,
     Resume,
     Stop,
@@ -62,6 +68,11 @@ pub struct PlayerSnapshot {
     pub duration_secs: f64,
     pub sample_rate: u32,
     pub device_name: String,
+    /// Last open used the OS default because the saved name was missing.
+    pub output_fell_back: bool,
+    /// Bumps when the render-endpoint list is refreshed. UI copies `endpoint_names`.
+    pub endpoint_gen: u64,
+    pub endpoint_names: Vec<String>,
     pub exclusive: bool,
     /// True while playing DoP / DSD bit-perfect path (DSP bypassed).
     pub dsd_direct: bool,
@@ -120,6 +131,10 @@ impl PlaybackEngine {
             playback_rate: 1.0,
             ..Default::default()
         }));
+        let watch_tx = cmd_tx.clone();
+        let _ = thread::Builder::new()
+            .name("hifi-hotplug".into())
+            .spawn(move || watch_output_endpoints(watch_tx));
         let snap_t = snap.clone();
         thread::Builder::new()
             .name("hifi-engine".into())
@@ -204,6 +219,7 @@ fn reopen_shared(
             let mut s = snap.lock();
             s.sample_rate = info.sample_rate;
             s.device_name = info.device_name.clone();
+            s.output_fell_back = info.fell_back;
             s.exclusive = info.exclusive;
             s.error = None;
             if info.fell_back {
@@ -232,10 +248,146 @@ fn reopen_shared(
             s.error = Some(format!("音频设备打开失败: {e}"));
             s.status = "output error".into();
             s.device_name = "—".into();
+            s.output_fell_back = false;
             s.sample_rate = 0;
             false
         }
     }
+}
+
+fn name_eq(a: Option<&str>, b: Option<&str>) -> bool {
+    match (
+        a.map(str::trim).filter(|s| !s.is_empty()),
+        b.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn watch_output_endpoints(tx: Sender<EngineCommand>) {
+    let mut prev_names: Vec<String> = Vec::new();
+    let mut prev_default: Option<String> = None;
+    let mut primed = false;
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let names = super::output::list_output_devices();
+        if names.is_empty() {
+            continue;
+        }
+        let default_name = super::output::default_output_name();
+        if primed
+            && prev_names == names
+            && name_eq(prev_default.as_deref(), default_name.as_deref())
+        {
+            continue;
+        }
+        let baseline = !primed;
+        primed = true;
+        prev_names = names.clone();
+        prev_default = default_name.clone();
+        if tx
+            .send(EngineCommand::OutputEndpoints {
+                names,
+                default_name,
+                baseline,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+type PrimeWait = Option<(
+    PathBuf,
+    Receiver<Result<(PathBuf, decoder::DecodedTrack), String>>,
+)>;
+
+/// Reopen the shared stream on `preferred` and keep the current PCM position.
+/// Volume and EQ stay on the buffer. A sample-rate change redecodes that position.
+fn retarget_output(
+    worker: &OutputWorker,
+    buffer: &Arc<Mutex<SharedBuffer>>,
+    snap: &Arc<Mutex<PlayerSnapshot>>,
+    pcm_sr: &mut u32,
+    target_sr: &mut u32,
+    output_open: &mut bool,
+    shared_needs_reopen: &mut bool,
+    preferred: Option<&str>,
+    current_path: &Option<PathBuf>,
+    duration: &mut f64,
+    primed_next: &mut Option<(PathBuf, decoder::DecodedTrack, Vec<WaveBin>, SpecGram)>,
+    prime_rx: &mut PrimeWait,
+    stall_ticks: &mut u32,
+    stall_cursor: &mut usize,
+    force_playing: bool,
+) {
+    let old_sr = *pcm_sr;
+    let (pos, was_playing) = {
+        let b = buffer.lock();
+        let pos = if old_sr == 0 {
+            0.0
+        } else {
+            (b.cursor as f64 / 2.0) / old_sr as f64
+        };
+        (pos, (b.playing && !b.finished) || force_playing)
+    };
+    buffer.lock().playing = false;
+    if !reopen_shared(worker, buffer, snap, pcm_sr, output_open, preferred) {
+        *shared_needs_reopen = true;
+        return;
+    }
+    *shared_needs_reopen = false;
+    *stall_ticks = 0;
+    *stall_cursor = usize::MAX;
+    if *pcm_sr != old_sr {
+        *primed_next = None;
+        *prime_rx = None;
+        if let Some(path) = current_path.clone() {
+            snap.lock().status = "正在按新设备采样率重解码…".into();
+            match decoder::decode_file(&path, *pcm_sr) {
+                Ok(decoded) => {
+                    *duration = decoded.duration_secs;
+                    let frame = (pos.max(0.0) * *pcm_sr as f64) as usize;
+                    let dev = snap.lock().device_name.clone();
+                    {
+                        let mut b = buffer.lock();
+                        b.samples = decoded.samples;
+                        let max_c = b.samples.len().saturating_sub(2);
+                        b.cursor = (frame * 2).min(max_c);
+                        b.finished = false;
+                        b.playing = was_playing;
+                        b.rate_frac = 0.0;
+                        b.stretch.reset();
+                    }
+                    let mut s = snap.lock();
+                    s.duration_secs = *duration;
+                    s.sample_rate = *pcm_sr;
+                    s.playing = was_playing;
+                    s.finished = false;
+                    s.position_secs = pos;
+                    let dev_now = dev;
+                    s.status = match preferred.map(str::trim).filter(|w| !w.is_empty()) {
+                        Some(w) if !dev_now.eq_ignore_ascii_case(w) => {
+                            format!("未找到「{w}」，改用 {dev_now} · {} Hz", *pcm_sr)
+                        }
+                        _ => format!("{dev_now} · {} Hz", *pcm_sr),
+                    };
+                }
+                Err(e) => {
+                    elog(&format!("redecode after device switch: {e:#}"));
+                    let mut s = snap.lock();
+                    s.error = Some(format!("{e:#}"));
+                    s.status = "decode error".into();
+                }
+            }
+        }
+    } else if was_playing {
+        buffer.lock().playing = true;
+    }
+    *target_sr = *pcm_sr;
 }
 
 fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
@@ -256,6 +408,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut pcm_sr: u32 = 48000;
     // Saved render-endpoint name. `None` follows the OS default on each open.
     let mut preferred_output: Option<String> = None;
+    let mut last_default_name: Option<String> = None;
+    // Stream died while audible. Hotplug may resume onto another endpoint.
+    let mut lost_while_playing = false;
     let mut target_sr = pcm_sr;
     let mut shared_needs_reopen = false;
     // Detect silent "playing" when HDMI/DP dies without a cpal error callback.
@@ -323,6 +478,13 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     "SetOutputDevice {}",
                     name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(default)")
                 ),
+                EngineCommand::OutputEndpoints { baseline, .. } => {
+                    if *baseline {
+                        "OutputEndpoints baseline".into()
+                    } else {
+                        "OutputEndpoints".into()
+                    }
+                }
                 EngineCommand::Shutdown => "Shutdown".into(),
             };
             elog(&format!("recv {cmd_label}"));
@@ -370,78 +532,83 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         };
                         continue;
                     }
-                    let old_sr = pcm_sr;
-                    let (pos, was_playing) = {
-                        let b = buffer.lock();
-                        let pos = if old_sr == 0 {
-                            0.0
-                        } else {
-                            (b.cursor as f64 / 2.0) / old_sr as f64
-                        };
-                        (pos, b.playing && !b.finished)
-                    };
-                    buffer.lock().playing = false;
-                    if !reopen_shared(
+                    lost_while_playing = false;
+                    retarget_output(
                         &output_worker,
                         &buffer,
                         &snap,
                         &mut pcm_sr,
+                        &mut target_sr,
                         &mut output_open,
+                        &mut shared_needs_reopen,
                         preferred_output.as_deref(),
-                    ) {
-                        shared_needs_reopen = true;
+                        &current_path,
+                        &mut duration,
+                        &mut primed_next,
+                        &mut prime_rx,
+                        &mut stall_ticks,
+                        &mut stall_cursor,
+                        false,
+                    );
+                }
+                EngineCommand::OutputEndpoints {
+                    names,
+                    default_name,
+                    baseline,
+                } => {
+                    let prev_default = last_default_name.clone();
+                    last_default_name = default_name.clone();
+                    {
+                        let mut s = snap.lock();
+                        s.endpoint_names = names.clone();
+                        s.endpoint_gen = s.endpoint_gen.wrapping_add(1);
+                    }
+                    if baseline {
                         continue;
                     }
-                    shared_needs_reopen = false;
-                    stall_ticks = 0;
-                    stall_cursor = usize::MAX;
-                    if pcm_sr != old_sr {
-                        // Gapless buffer was decoded at the old rate.
-                        primed_next = None;
-                        prime_rx = None;
-                        if let Some(path) = current_path.clone() {
-                            snap.lock().status = "正在按新设备采样率重解码…".into();
-                            match decoder::decode_file(&path, pcm_sr) {
-                                Ok(decoded) => {
-                                    duration = decoded.duration_secs;
-                                    let frame = (pos.max(0.0) * pcm_sr as f64) as usize;
-                                    let dev = snap.lock().device_name.clone();
-                                    {
-                                        let mut b = buffer.lock();
-                                        b.samples = decoded.samples;
-                                        let max_c = b.samples.len().saturating_sub(2);
-                                        b.cursor = (frame * 2).min(max_c);
-                                        b.finished = false;
-                                        b.playing = was_playing;
-                                        b.rate_frac = 0.0;
-                                        b.stretch.reset();
-                                    }
-                                    let wanted = preferred_output.clone();
-                                    let mut s = snap.lock();
-                                    s.duration_secs = duration;
-                                    s.sample_rate = pcm_sr;
-                                    s.playing = was_playing;
-                                    s.finished = false;
-                                    s.position_secs = pos;
-                                    s.status = match wanted {
-                                        Some(w) if !dev.eq_ignore_ascii_case(&w) => {
-                                            format!("未找到「{w}」，改用 {dev} · {pcm_sr} Hz")
-                                        }
-                                        _ => format!("{dev} · {pcm_sr} Hz"),
-                                    };
-                                }
-                                Err(e) => {
-                                    elog(&format!("redecode after device switch: {e:#}"));
-                                    let mut s = snap.lock();
-                                    s.error = Some(format!("{e:#}"));
-                                    s.status = "decode error".into();
-                                }
-                            }
+                    let open_name = {
+                        let name = snap.lock().device_name.clone();
+                        if name.is_empty() || name == "(not open)" || name == "—" {
+                            None
+                        } else {
+                            Some(name)
                         }
-                    } else if was_playing {
-                        buffer.lock().playing = true;
+                    };
+                    let want_output = output_open || shared_needs_reopen;
+                    let action = super::output::decide_hotplug(
+                        preferred_output.as_deref(),
+                        open_name.as_deref(),
+                        want_output,
+                        prev_default.as_deref(),
+                        default_name.as_deref(),
+                        &names,
+                    );
+                    if let super::output::HotplugAction::Reopen { resume_lost } = action {
+                        if dsd_direct {
+                            snap.lock().status = "输出设备有变化，下一首 PCM 生效".into();
+                            continue;
+                        }
+                        elog("hotplug reopen");
+                        let force = resume_lost && lost_while_playing;
+                        retarget_output(
+                            &output_worker,
+                            &buffer,
+                            &snap,
+                            &mut pcm_sr,
+                            &mut target_sr,
+                            &mut output_open,
+                            &mut shared_needs_reopen,
+                            preferred_output.as_deref(),
+                            &current_path,
+                            &mut duration,
+                            &mut primed_next,
+                            &mut prime_rx,
+                            &mut stall_ticks,
+                            &mut stall_cursor,
+                            force,
+                        );
+                        lost_while_playing = false;
                     }
-                    target_sr = pcm_sr;
                 }
                 EngineCommand::SetDsp(settings) => {
                     buffer.lock().dsp.set_settings(settings);
@@ -501,6 +668,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
                 }
                 EngineCommand::Pause => {
+                    lost_while_playing = false;
                     buffer.lock().playing = false;
                     dop_buf.lock().playing = false;
                 }
@@ -523,6 +691,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
                         let must_reopen = !output_open || stream_dead || cfg!(windows);
                         if must_reopen {
+                            lost_while_playing = false;
                             snap.lock().status = "正在重新打开音频设备…".into();
                             if !reopen_shared(
                                 &output_worker,
@@ -555,6 +724,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
                 }
                 EngineCommand::Stop => {
+                    lost_while_playing = false;
                     primed_next = None;
                     native_dsd = None;
                     dop_running.store(false, Ordering::SeqCst);
@@ -951,6 +1121,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 false
             };
             if !ok || stalled {
+                if playing_buf {
+                    lost_while_playing = true;
+                }
                 output_open = false;
                 shared_needs_reopen = true;
                 stall_ticks = 0;

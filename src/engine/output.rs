@@ -286,6 +286,68 @@ pub fn list_output_devices() -> Vec<String> {
     names
 }
 
+pub fn default_output_name() -> Option<String> {
+    cpal::default_host()
+        .default_output_device()
+        .and_then(|device| device.name().ok())
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// What to do when the render-endpoint list or the OS default changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotplugAction {
+    Stay,
+    /// `resume_lost` is set when the endpoint we had open is no longer listed.
+    Reopen { resume_lost: bool },
+}
+
+/// `preferred` empty means follow the OS default.
+/// `want_output` is false before the first play, so a plug-in does not open a device early.
+/// An explicit device that is still open is kept when the OS default changes.
+pub fn decide_hotplug(
+    preferred: Option<&str>,
+    open_name: Option<&str>,
+    want_output: bool,
+    prev_default: Option<&str>,
+    next_default: Option<&str>,
+    next_names: &[String],
+) -> HotplugAction {
+    if !want_output {
+        return HotplugAction::Stay;
+    }
+    let listed = |name: &str| resolve_output_name(next_names, Some(name)).is_some();
+    if open_name.is_some_and(|name| !listed(name)) {
+        return HotplugAction::Reopen { resume_lost: true };
+    }
+    if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        let on_pref = open_name.is_some_and(|name| name.eq_ignore_ascii_case(pref));
+        if listed(pref) && !on_pref {
+            return HotplugAction::Reopen {
+                resume_lost: false,
+            };
+        }
+        return HotplugAction::Stay;
+    }
+    let prev = prev_default.map(str::trim).filter(|s| !s.is_empty());
+    let next = next_default.map(str::trim).filter(|s| !s.is_empty());
+    let default_changed = match (prev, next) {
+        (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if default_changed {
+        if let Some(def) = next {
+            if !open_name.is_some_and(|name| name.eq_ignore_ascii_case(def)) {
+                return HotplugAction::Reopen {
+                    resume_lost: false,
+                };
+            }
+        }
+    }
+    HotplugAction::Stay
+}
+
 /// Exact list entry for `preferred`, ignoring ASCII case and surrounding space.
 /// Empty preference means "OS default" and returns `None`.
 pub fn resolve_output_name(names: &[String], preferred: Option<&str>) -> Option<String> {
@@ -298,7 +360,7 @@ pub fn resolve_output_name(names: &[String], preferred: Option<&str>) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_output_name;
+    use super::{decide_hotplug, resolve_output_name, HotplugAction};
 
     fn names() -> Vec<String> {
         vec!["Speakers (Realtek)".into(), "DELL U2722D".into()]
@@ -316,6 +378,67 @@ mod tests {
         let hit = resolve_output_name(&names(), Some(" dell u2722d ")).unwrap();
         assert_eq!(hit, "DELL U2722D");
         assert!(resolve_output_name(&names(), Some("Headphones")).is_none());
+    }
+
+    fn dell() -> Vec<String> {
+        vec!["DELL U2722D".into()]
+    }
+
+    #[test]
+    fn idle_plug_does_not_open() {
+        let names = vec!["DELL U2722D".into(), "Dynaudio".into()];
+        assert_eq!(
+            decide_hotplug(Some("Dynaudio"), Some("DELL U2722D"), false, Some("DELL U2722D"), Some("DELL U2722D"), &names),
+            HotplugAction::Stay
+        );
+    }
+
+    #[test]
+    fn saved_device_arrival_leaves_fallback() {
+        let names = vec!["DELL U2722D".into(), "Dynaudio".into()];
+        assert_eq!(
+            decide_hotplug(Some("Dynaudio"), Some("DELL U2722D"), true, Some("DELL U2722D"), Some("DELL U2722D"), &names),
+            HotplugAction::Reopen { resume_lost: false }
+        );
+    }
+
+    #[test]
+    fn explicit_device_ignores_default_change() {
+        let names = vec!["DELL U2722D".into(), "Dynaudio".into()];
+        assert_eq!(
+            decide_hotplug(Some("Dynaudio"), Some("Dynaudio"), true, Some("DELL U2722D"), Some("Headphones"), &names),
+            HotplugAction::Stay
+        );
+    }
+
+    #[test]
+    fn missing_saved_device_stays_on_fallback() {
+        assert_eq!(
+            decide_hotplug(Some("Dynaudio"), Some("DELL U2722D"), true, Some("DELL U2722D"), Some("DELL U2722D"), &dell()),
+            HotplugAction::Stay
+        );
+    }
+
+    #[test]
+    fn open_device_disappearing_reopens() {
+        let names = vec!["Speakers (Realtek)".into()];
+        assert_eq!(
+            decide_hotplug(Some("Dynaudio"), Some("Dynaudio"), true, Some("Dynaudio"), Some("Speakers (Realtek)"), &names),
+            HotplugAction::Reopen { resume_lost: true }
+        );
+    }
+
+    #[test]
+    fn system_default_follows_default_endpoint() {
+        let names = vec!["DELL U2722D".into(), "Headphones".into()];
+        assert_eq!(
+            decide_hotplug(None, Some("DELL U2722D"), true, Some("DELL U2722D"), Some("Headphones"), &names),
+            HotplugAction::Reopen { resume_lost: false }
+        );
+        assert_eq!(
+            decide_hotplug(None, Some("Headphones"), true, Some("Headphones"), Some("Headphones"), &names),
+            HotplugAction::Stay
+        );
     }
 }
 

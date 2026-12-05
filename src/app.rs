@@ -1089,9 +1089,14 @@ impl HiFiApp {
     }
 
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        // Only skip when the search box is focused. Do NOT use wants_keyboard_input():
+        // in egui that is true for ANY focused widget (volume slider, buttons…), which
+        // silently ate ArrowLeft/Right/Up/Down while Space still seemed to work.
+        let search_id = egui::Id::new("hifi_search");
+        if ctx.memory(|m| m.focused() == Some(search_id)) {
             return;
         }
+
         let mut space = false;
         let mut left = false;
         let mut right = false;
@@ -1102,29 +1107,40 @@ impl HiFiApp {
         let mut next = false;
         let mut prev = false;
         let mut stop = false;
-        ctx.input(|i| {
-            let shift = i.modifiers.shift;
-            space = i.key_pressed(egui::Key::Space);
-            if i.key_pressed(egui::Key::ArrowLeft) {
-                if shift {
-                    shift_left = true;
-                } else {
-                    left = true;
-                }
+
+        // consume_key so a focused Slider does not also step volume/seek the same press.
+        ctx.input_mut(|i| {
+            use egui::{Key, Modifiers};
+            space = i.consume_key(Modifiers::NONE, Key::Space);
+
+            if i.consume_key(Modifiers::SHIFT, Key::ArrowLeft) {
+                shift_left = true;
+            } else if i.consume_key(Modifiers::NONE, Key::ArrowLeft)
+                || i.consume_key(Modifiers::NONE, Key::J)
+            {
+                left = true;
             }
-            if i.key_pressed(egui::Key::ArrowRight) {
-                if shift {
-                    shift_right = true;
-                } else {
-                    right = true;
-                }
+
+            if i.consume_key(Modifiers::SHIFT, Key::ArrowRight) {
+                shift_right = true;
+            } else if i.consume_key(Modifiers::NONE, Key::ArrowRight)
+                || i.consume_key(Modifiers::NONE, Key::L)
+            {
+                right = true;
             }
-            up = i.key_pressed(egui::Key::ArrowUp);
-            down = i.key_pressed(egui::Key::ArrowDown);
-            next = i.key_pressed(egui::Key::N) || i.key_pressed(egui::Key::CloseBracket);
-            prev = i.key_pressed(egui::Key::P) || i.key_pressed(egui::Key::OpenBracket);
-            stop = i.key_pressed(egui::Key::S);
+
+            up = i.consume_key(Modifiers::NONE, Key::ArrowUp)
+                || i.consume_key(Modifiers::NONE, Key::Equals);
+            down = i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                || i.consume_key(Modifiers::NONE, Key::Minus);
+
+            next = i.consume_key(Modifiers::NONE, Key::N)
+                || i.consume_key(Modifiers::NONE, Key::CloseBracket);
+            prev = i.consume_key(Modifiers::NONE, Key::P)
+                || i.consume_key(Modifiers::NONE, Key::OpenBracket);
+            stop = i.consume_key(Modifiers::NONE, Key::S);
         });
+
         if space {
             self.toggle_play_pause();
         }
@@ -2547,6 +2563,7 @@ impl eframe::App for HiFiApp {
                         }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.query)
+                                .id(egui::Id::new("hifi_search"))
                                 .desired_width(180.0)
                                 .hint_text(tr.t("search")),
                         );

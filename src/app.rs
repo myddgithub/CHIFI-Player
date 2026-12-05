@@ -9,7 +9,7 @@ use crate::engine::dsp::{DspSettings, ReplayGainMode, EQ_BANDS, EQ_FREQS};
 use crate::engine::{EngineCommand, PlaybackEngine, PlaybackMode};
 use crate::fonts::{self, FontLoadRx};
 use crate::i18n::{Lang, Tr};
-use crate::library::{FolderNode, Library};
+use crate::library::{search_text, FolderNode, Library};
 use crate::m3u;
 use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
 use crate::media_keys::{MediaCmd, OsMedia};
@@ -132,6 +132,23 @@ pub struct HiFiApp {
     eq_preset: Option<&'static str>,
     /// Persist library/prefs after next meaningful mutation (debounced via flag).
     persist_dirty: bool,
+    library_save_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    library_save_after: Option<Instant>,
+    library_dirty_since: Option<Instant>,
+    /// Cached playlist indices for the current query and library filter.
+    visible_rows: Vec<usize>,
+    list_cache_valid: bool,
+    list_cache_gen: u64,
+    list_cache_query: String,
+    list_cache_filter: LibFilter,
+    /// Lowercased search text, parallel to `library.tracks`. Built on the first search.
+    search_blobs: Vec<String>,
+    search_blob_gen: u64,
+    folder_tree_view: Vec<FolderNode>,
+    /// `u64::MAX` until the first build, so an empty library still caches once.
+    folder_tree_gen: u64,
+    /// Next index into the visible list for duration / ReplayGain probes.
+    probe_cursor: usize,
     lyrics: LyricsDoc,
     lyrics_key: Option<String>,
     lyrics_status: String,
@@ -405,6 +422,19 @@ impl HiFiApp {
             theme_id,
             eq_preset,
             persist_dirty: false,
+            library_save_rx: None,
+            library_save_after: None,
+            library_dirty_since: None,
+            visible_rows: Vec::new(),
+            list_cache_valid: false,
+            list_cache_gen: 0,
+            list_cache_query: String::new(),
+            list_cache_filter: LibFilter::All,
+            search_blobs: Vec::new(),
+            search_blob_gen: u64::MAX,
+            folder_tree_view: Vec::new(),
+            folder_tree_gen: u64::MAX,
+            probe_cursor: 0,
             lyrics: LyricsDoc::default(),
             lyrics_key: None,
             lyrics_status: String::new(),
@@ -428,17 +458,24 @@ impl HiFiApp {
     }
 
     fn mark_persist(&mut self) {
+        let now = Instant::now();
+        if self.library_dirty_since.is_none() {
+            self.library_dirty_since = Some(now);
+        }
         self.persist_dirty = true;
+        self.library_save_after = Some(now + Duration::from_millis(1500));
     }
 
-    fn save_state_now(&mut self) {
-        // Refresh resume fields from the live engine snapshot before writing.
-        let snap = self.engine.snapshot();
-        if let Some(path) = snap.path.as_ref() {
-            self.last_track_path = Some(path.clone());
-            self.last_position_secs = snap.position_secs.max(0.0);
-        }
-        let state = AppState {
+    fn invalidate_list_view(&mut self) {
+        self.list_cache_valid = false;
+        self.folder_tree_gen = u64::MAX;
+        self.search_blob_gen = u64::MAX;
+        self.search_blobs.clear();
+        self.probe_cursor = 0;
+    }
+
+    fn capture_state(&self) -> AppState {
+        AppState {
             library: self.library.clone(),
             lang: self.lang.into(),
             theme: self.theme_id.into(),
@@ -455,12 +492,70 @@ impl HiFiApp {
             dsd_mode: self.dsd_mode.into(),
             output_device: self.output_device.clone(),
             lyrics_offsets: self.lyrics_offsets.clone(),
-        };
+        }
+    }
+
+    fn save_state_now(&mut self) {
+        // Refresh resume fields from the live engine snapshot before writing.
+        let snap = self.engine.snapshot();
+        if let Some(path) = snap.path.as_ref() {
+            self.last_track_path = Some(path.clone());
+            self.last_position_secs = snap.position_secs.max(0.0);
+        }
+        let state = self.capture_state();
         if let Err(e) = persist::save(&state) {
             eprintln!("persist save failed: {e:#}");
         } else {
             self.persist_dirty = false;
+            self.library_dirty_since = None;
+            self.library_save_after = None;
             self.last_pos_persist_secs = self.last_position_secs;
+        }
+    }
+
+    fn spawn_library_save_if_idle(&mut self) {
+        if !self.persist_dirty || self.library_save_rx.is_some() {
+            return;
+        }
+        let state = self.capture_state();
+        self.persist_dirty = false;
+        self.library_dirty_since = None;
+        self.library_save_after = None;
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new().name("hifi-save".into()).spawn(move || {
+            let result = persist::save(&state).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(result);
+        }) {
+            Ok(_) => self.library_save_rx = Some(rx),
+            Err(e) => {
+                eprintln!("persist thread failed: {e}");
+                self.persist_dirty = true;
+            }
+        }
+    }
+
+    fn poll_library_save(&mut self) {
+        let Some(rx) = self.library_save_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("persist save failed: {e}");
+                self.mark_persist();
+            }
+            Err(mpsc::TryRecvError::Empty) => self.library_save_rx = Some(rx),
+            Err(mpsc::TryRecvError::Disconnected) => self.mark_persist(),
+        }
+    }
+
+    fn save_session_now(&self) {
+        let path = self
+            .last_track_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        if let Err(e) = persist::save_session(path.as_deref(), self.last_position_secs) {
+            eprintln!("session save failed: {e:#}");
         }
     }
 
@@ -484,7 +579,8 @@ impl HiFiApp {
 
     fn flush_persist_if_dirty(&mut self) {
         if self.persist_dirty {
-            self.save_state_now();
+            self.library_save_after = Some(Instant::now());
+            self.spawn_library_save_if_idle();
         }
     }
 
@@ -655,6 +751,7 @@ impl HiFiApp {
                                     t.title = title;
                                 }
                                 self.library.tracks.push(t);
+                                self.library.note_tracks_changed();
                                 self.mark_persist();
                                 self.library.tracks.len() - 1
                             });
@@ -721,12 +818,20 @@ impl HiFiApp {
     }
 
     /// Probe a few visible tracks that still lack duration / ReplayGain (non-blocking).
+    /// Each frame looks at a short window so a large library is not scanned from the top.
     fn kick_duration_probes(&mut self, indices: &[usize]) {
+        if indices.is_empty() {
+            return;
+        }
         let mut kicked = 0usize;
-        for &idx in indices {
+        let start = self.probe_cursor % indices.len();
+        let limit = 256.min(indices.len());
+        for step in 0..limit {
             if kicked >= 4 {
-                break;
+                self.probe_cursor = (start + step) % indices.len();
+                return;
             }
+            let idx = indices[(start + step) % indices.len()];
             if self.duration_probe_inflight.contains(&idx) {
                 continue;
             }
@@ -746,6 +851,7 @@ impl HiFiApp {
             });
             kicked += 1;
         }
+        self.probe_cursor = (start + limit) % indices.len();
     }
 
     fn apply_replaygain_for_track(&mut self, track: &crate::library::Track) {
@@ -919,34 +1025,60 @@ impl HiFiApp {
         }
     }
 
-    fn visible_indices(&self) -> Vec<usize> {
-        if let LibFilter::Playlist { .. } = &self.lib_filter {
-            return self.playlist_visible();
-        }
-        let (folder, favorites) = match &self.lib_filter {
-            LibFilter::All => (None, false),
-            LibFilter::Favorites => (None, true),
-            LibFilter::Folder(p) => (Some(p.as_path()), false),
-            LibFilter::Playlist { .. } => (None, false),
-        };
-        self.library.filtered(&self.query, folder, favorites)
+    fn visible_indices(&mut self) -> Vec<usize> {
+        self.rebuild_visible_cache();
+        self.visible_rows.clone()
     }
 
-    fn playlist_visible(&self) -> Vec<usize> {
-        let q = self.query.trim().to_lowercase();
-        if q.is_empty() {
-            return self.playlist_rows.clone();
+    fn rebuild_visible_cache(&mut self) {
+        self.refresh_playlist_rows();
+        let gen = self.library.generation();
+        if self.list_cache_valid
+            && self.list_cache_gen == gen
+            && self.list_cache_query == self.query
+            && self.list_cache_filter == self.lib_filter
+        {
+            return;
         }
-        self.playlist_rows
-            .iter()
-            .copied()
-            .filter(|&idx| {
+        let q = self.query.trim().to_lowercase();
+        if !q.is_empty()
+            && (self.search_blob_gen != gen || self.search_blobs.len() != self.library.tracks.len())
+        {
+            self.search_blobs = self.library.tracks.iter().map(search_text).collect();
+            self.search_blob_gen = gen;
+        }
+        let blobs = if q.is_empty() {
+            None
+        } else {
+            Some(self.search_blobs.as_slice())
+        };
+        self.visible_rows = match &self.lib_filter {
+            LibFilter::Playlist { .. } => {
+                if q.is_empty() {
+                    self.playlist_rows.clone()
+                } else {
+                    self.playlist_rows
+                        .iter()
+                        .copied()
+                        .filter(|&idx| {
+                            blobs
+                                .and_then(|rows| rows.get(idx))
+                                .is_some_and(|blob| blob.contains(&q))
+                        })
+                        .collect()
+                }
+            }
+            LibFilter::All => self.library.filtered_with(&self.query, None, false, blobs),
+            LibFilter::Favorites => self.library.filtered_with(&self.query, None, true, blobs),
+            LibFilter::Folder(path) => {
                 self.library
-                    .tracks
-                    .get(idx)
-                    .is_some_and(|track| track_matches_query(track, &q))
-            })
-            .collect()
+                    .filtered_with(&self.query, Some(path.as_path()), false, blobs)
+            }
+        };
+        self.list_cache_valid = true;
+        self.list_cache_gen = gen;
+        self.list_cache_query = self.query.clone();
+        self.list_cache_filter = self.lib_filter.clone();
     }
 
     /// Map playlist paths onto current library indices. Rewrites paths to the
@@ -1233,7 +1365,7 @@ impl HiFiApp {
         }
     }
 
-    fn next_visible_index(&self, dir: i32) -> Option<usize> {
+    fn next_visible_index(&mut self, dir: i32) -> Option<usize> {
         let indices = self.visible_indices();
         if indices.is_empty() {
             return None;
@@ -1990,7 +2122,7 @@ impl HiFiApp {
     /// Favorite tracks/albums listed inside the library panel (not only the playlist).
     fn show_favorites_in_library(&mut self, ui: &mut egui::Ui) {
         let tr = self.tr();
-        let indices = self.library.filtered(&self.query, None, true);
+        let indices = self.visible_indices();
         if indices.is_empty() {
             ui.label(
                 egui::RichText::new(tr.t("favorites_empty"))
@@ -1999,31 +2131,60 @@ impl HiFiApp {
             );
             return;
         }
+        let unknown = tr.t("unknown_artist");
         let mut play_idx: Option<usize> = None;
-        for &idx in &indices {
-            let Some(t) = self.library.tracks.get(idx) else {
-                continue;
-            };
-            let stars = "★".repeat(t.rating as usize);
-            let line = format!(
-                "{}  {} — {}",
-                stars,
-                t.title,
-                t.display_artist(&tr.t("unknown_artist"))
-            );
-            let sel = self.selected == Some(idx);
-            if ui
-                .selectable_label(
-                    sel,
-                    egui::RichText::new(line).color(theme::TEXT_BRIGHT()).small(),
-                )
-                .clicked()
-            {
-                play_idx = Some(idx);
-            }
-        }
+        let row_h = 22.0_f32;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, indices.len(), |ui, range| {
+                for row in range {
+                    let idx = indices[row];
+                    let Some(t) = self.library.tracks.get(idx) else {
+                        continue;
+                    };
+                    let stars = "★".repeat(t.rating as usize);
+                    let line = format!("{}  {} — {}", stars, t.title, t.display_artist(&unknown));
+                    let sel = self.selected == Some(idx);
+                    if ui
+                        .selectable_label(
+                            sel,
+                            egui::RichText::new(line).color(theme::TEXT_BRIGHT()).small(),
+                        )
+                        .clicked()
+                    {
+                        play_idx = Some(idx);
+                    }
+                }
+            });
         if let Some(idx) = play_idx {
             self.play_index(idx);
+        }
+    }
+
+    fn paint_folder_browser(&mut self, ui: &mut egui::Ui, open_label: &str) {
+        let gen = self.library.generation();
+        if self.folder_tree_gen != gen {
+            self.folder_tree_view = self.library.folder_tree().clone();
+            self.folder_tree_gen = gen;
+        }
+        let reveal = self.folder_reveal.clone();
+        Self::show_folder_tree(
+            ui,
+            &self.folder_tree_view,
+            &mut self.lib_filter,
+            0,
+            open_label,
+            reveal.as_deref(),
+            &mut self.scroll_lib_to_folder,
+        );
+        if self.folder_reveal.is_some() {
+            self.folder_reveal_frames = self.folder_reveal_frames.saturating_sub(1);
+            if self.folder_reveal_frames == 0 || !self.scroll_lib_to_folder {
+                self.folder_reveal = None;
+                self.scroll_lib_to_folder = false;
+            } else {
+                ui.ctx().request_repaint();
+            }
         }
     }
 
@@ -2581,6 +2742,7 @@ impl HiFiApp {
             ui.horizontal(|ui| {
                 if ui.button(bright(&tr.t("clear_library"))).clicked() {
                     self.library = Library::default();
+                    self.invalidate_list_view();
                     self.selected = None;
                     self.lib_filter = LibFilter::All;
                     self.play_queue.clear();
@@ -2945,6 +3107,7 @@ impl eframe::App for HiFiApp {
                         self.status_line = self.tr().tf("library_restored", n);
                     }
                     self.library = pruned;
+                    self.invalidate_list_view();
                     // Allow cover resolve again after sidecar rescan (Cover.jpg on Z: etc.).
                     self.cover_miss.clear();
                     self.cover_decode_miss.clear();
@@ -2988,11 +3151,14 @@ impl eframe::App for HiFiApp {
 
         // Remember last track / position for the next launch (disk write throttled).
         if let Some(path) = snap.path.as_ref() {
+            let path_changed = self.last_track_path.as_ref() != Some(path);
             self.last_track_path = Some(path.clone());
             self.last_position_secs = snap.position_secs.max(0.0);
-            if (self.last_position_secs - self.last_pos_persist_secs).abs() >= 5.0 {
+            if path_changed
+                || (self.last_position_secs - self.last_pos_persist_secs).abs() >= 5.0
+            {
                 self.last_pos_persist_secs = self.last_position_secs;
-                self.mark_persist();
+                self.save_session_now();
             }
         }
 
@@ -3729,42 +3895,21 @@ impl eframe::App for HiFiApp {
                     }
                 });
                 ui.separator();
-                egui::ScrollArea::both()
-                    .auto_shrink([false, false])
-                    .hscroll(true)
-                    .vscroll(true)
-                    .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width());
-                        if self.lib_filter == LibFilter::Favorites {
-                            // Favorites browse in the library column; playlist only mirrors
-                            // this filter while 最爱 is selected.
-                            self.show_favorites_in_library(ui);
-                        } else {
-                            let tree = self.library.folder_tree().clone();
-                            let open_label = tr.t("open_containing_folder");
-                            let reveal = self.folder_reveal.clone();
-                            Self::show_folder_tree(
-                                ui,
-                                &tree,
-                                &mut self.lib_filter,
-                                0,
-                                &open_label,
-                                reveal.as_deref(),
-                                &mut self.scroll_lib_to_folder,
-                            );
-                            if self.folder_reveal.is_some() {
-                                self.folder_reveal_frames =
-                                    self.folder_reveal_frames.saturating_sub(1);
-                                if self.folder_reveal_frames == 0 || !self.scroll_lib_to_folder {
-                                    // Drop force-open so the user can collapse parents again.
-                                    self.folder_reveal = None;
-                                    self.scroll_lib_to_folder = false;
-                                } else {
-                                    ui.ctx().request_repaint();
-                                }
-                            }
-                        }
-                    });
+                if self.lib_filter == LibFilter::Favorites {
+                    // Favorites browse in the library column; playlist only mirrors
+                    // this filter while 最爱 is selected.
+                    self.show_favorites_in_library(ui);
+                } else {
+                    let open_label = tr.t("open_containing_folder");
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .hscroll(true)
+                        .vscroll(true)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            self.paint_folder_browser(ui, &open_label);
+                        });
+                }
             });
 
         // —— Right playlist / DSP ——
@@ -4154,8 +4299,9 @@ impl eframe::App for HiFiApp {
                             self.play_index(idx);
                         }
                         if let Some((idx, stars)) = rating_set {
-                            if let Some(t) = self.library.tracks.get_mut(idx) {
-                                t.set_rating(stars);
+                            if self.library.tracks.get(idx).is_some() {
+                                self.library.tracks[idx].set_rating(stars);
+                                self.library.note_tracks_changed();
                                 self.mark_persist();
                             }
                         }
@@ -4409,15 +4555,26 @@ impl eframe::App for HiFiApp {
                 }
             });
 
-        if self.persist_dirty {
-            self.flush_persist_if_dirty();
+        self.poll_library_save();
+        if persist::library_save_due(
+            self.persist_dirty,
+            self.library_save_rx.is_some(),
+            self.library_dirty_since,
+            self.library_save_after,
+            Instant::now(),
+        ) {
+            self.spawn_library_save_if_idle();
         }
 
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(rx) = self.library_save_rx.take() {
+            let _ = rx.recv_timeout(Duration::from_secs(120));
+        }
         self.save_state_now();
+        self.save_session_now();
         self.engine.send(EngineCommand::Shutdown);
     }
 }
@@ -4859,15 +5016,6 @@ fn shorten(s: &str, n: usize) -> String {
         let t: String = s.chars().take(n.saturating_sub(1)).collect();
         format!("{t}…")
     }
-}
-
-fn track_matches_query(track: &crate::library::Track, query: &str) -> bool {
-    format!(
-        "{} {} {} {}",
-        track.title, track.artist, track.album, track.folder
-    )
-    .to_lowercase()
-    .contains(query)
 }
 
 fn paths_eq(a: &Path, b: &Path) -> bool {

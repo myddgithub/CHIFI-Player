@@ -207,10 +207,20 @@ pub struct Library {
     /// Cached folder tree — rebuilt only when the library mutates.
     #[serde(skip)]
     tree_cache: Option<Vec<FolderNode>>,
+    /// Bumps when tracks are added, removed, reordered, or ratings change.
+    /// Not persisted. List and folder-tree views cache against this.
+    #[serde(skip)]
+    generation: u64,
 }
 
 impl Library {
-    fn invalidate_tree(&mut self) {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Drop cached views. Call after a mutation that changes what the list shows.
+    pub fn note_tracks_changed(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.tree_cache = None;
     }
 
@@ -241,7 +251,7 @@ impl Library {
         self.assign_covers_fast(&new_idxs);
         self.sort_tracks();
         if n > 0 {
-            self.invalidate_tree();
+            self.note_tracks_changed();
         }
         n
     }
@@ -281,7 +291,7 @@ impl Library {
         // Import: only fast sidecar filenames — no embedded probe (that was the bottleneck).
         self.assign_covers_fast(&new_idxs);
         self.sort_tracks();
-        self.invalidate_tree();
+        self.note_tracks_changed();
         n
     }
 
@@ -421,20 +431,26 @@ impl Library {
     }
 
     /// Re-apply natural order (also used after restoring a persisted library).
+    /// Already-ordered libraries are left untouched so startup does not reshuffle.
     pub fn sort_tracks(&mut self) {
-        self.tracks.sort_by(|a, b| {
-            natural_cmp(&a.folder, &b.folder)
-                .then_with(|| natural_cmp(&a.artist, &b.artist))
-                .then_with(|| natural_cmp(&a.title, &b.title))
-                .then_with(|| a.path.cmp(&b.path))
-        });
+        if self
+            .tracks
+            .is_sorted_by(|a, b| track_ord(a, b).is_le())
+        {
+            return;
+        }
+        self.tracks.sort_by(track_ord);
+        self.note_tracks_changed();
     }
 
-    pub fn filtered(
+    /// `blobs` is `search_text` for each track, already lowercased.
+    /// Passing it avoids building that string again for every track.
+    pub fn filtered_with(
         &self,
         query: &str,
         folder_filter: Option<&Path>,
         favorites_only: bool,
+        blobs: Option<&[String]>,
     ) -> Vec<usize> {
         let q = query.trim().to_lowercase();
         // Albums that contain at least one starred track (for favorites view).
@@ -450,7 +466,7 @@ impl Library {
         self.tracks
             .iter()
             .enumerate()
-            .filter(|(_, t)| {
+            .filter(|(i, t)| {
                 if favorites_only {
                     if t.rating < 1 && !fav_albums.contains(&t.album_key()) {
                         return false;
@@ -464,10 +480,10 @@ impl Library {
                 }
                 if q.is_empty() {
                     true
+                } else if let Some(blobs) = blobs {
+                    blobs.get(*i).is_some_and(|blob| blob.contains(&q))
                 } else {
-                    format!("{} {} {} {}", t.title, t.artist, t.album, t.folder)
-                        .to_lowercase()
-                        .contains(&q)
+                    search_text(t).contains(&q)
                 }
             })
             .map(|(i, _)| i)
@@ -486,6 +502,9 @@ impl Library {
                 t.rating = stars;
                 n += 1;
             }
+        }
+        if n > 0 {
+            self.note_tracks_changed();
         }
         n
     }
@@ -610,6 +629,22 @@ fn is_subpath(child: &Path, parent: &Path) -> bool {
         || child_s.to_lowercase().starts_with(&prefix.to_lowercase())
 }
 
+/// Lowercased `title artist album folder`, same text the playlist search has always used.
+pub fn search_text(track: &Track) -> String {
+    format!(
+        "{} {} {} {}",
+        track.title, track.artist, track.album, track.folder
+    )
+    .to_lowercase()
+}
+
+fn track_ord(a: &Track, b: &Track) -> std::cmp::Ordering {
+    natural_cmp(&a.folder, &b.folder)
+        .then_with(|| natural_cmp(&a.artist, &b.artist))
+        .then_with(|| natural_cmp(&a.title, &b.title))
+        .then_with(|| a.path.cmp(&b.path))
+}
+
 /// Natural order: `"track2"` < `"track10"`, not lexicographic `"track10"` < `"track2"`.
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let mut a_chars = a.chars().peekable();
@@ -696,4 +731,53 @@ fn relative_components(folder: &Path, root: &Path) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(folder: &str, title: &str, artist: &str, album: &str) -> Track {
+        let mut track = Track::from_path(PathBuf::from(format!("{folder}/{title}.flac")));
+        track.folder = folder.to_string();
+        track.title = title.to_string();
+        track.artist = artist.to_string();
+        track.album = album.to_string();
+        track
+    }
+
+    #[test]
+    fn search_text_spans_artist_and_album() {
+        let track = named("D:/a", "Come Together", "The Beatles", "Abbey Road");
+        assert!(search_text(&track).contains("beatles abbey"));
+    }
+
+    #[test]
+    fn filtered_with_uses_cached_blob() {
+        let mut lib = Library::default();
+        lib.tracks
+            .push(named("D:/a", "Come Together", "The Beatles", "Abbey Road"));
+        lib.tracks.push(named("D:/b", "Other", "Someone", "Else"));
+        let blobs: Vec<String> = lib.tracks.iter().map(search_text).collect();
+        let hit = lib.filtered_with("BEATLES", None, false, Some(&blobs));
+        assert_eq!(hit, vec![0]);
+        assert!(lib
+            .filtered_with("no-such-track", None, false, Some(&blobs))
+            .is_empty());
+    }
+
+    #[test]
+    fn sort_leaves_an_ordered_library_alone() {
+        let mut lib = Library::default();
+        lib.tracks
+            .push(named("D:/a", "Track 10", "X", "Y"));
+        lib.tracks.push(named("D:/a", "Track 2", "X", "Y"));
+        lib.sort_tracks();
+        assert_eq!(lib.tracks[0].title, "Track 2");
+        let gen = lib.generation();
+        lib.sort_tracks();
+        assert_eq!(lib.generation(), gen);
+        assert_eq!(lib.tracks[0].title, "Track 2");
+        assert_eq!(lib.tracks[1].title, "Track 10");
+    }
 }

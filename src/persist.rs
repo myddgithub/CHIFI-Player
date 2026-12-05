@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use crate::engine::dsd_out::DsdModePersist;
 use crate::engine::dsp::DspSettings;
@@ -161,14 +162,57 @@ fn state_path() -> PathBuf {
     data_dir().join("library.json")
 }
 
+/// Playback position, separate from the large library file.
+/// Playing updates this every few seconds and leaves `library.json` alone.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionState {
+    #[serde(default)]
+    pub last_track_path: Option<String>,
+    #[serde(default)]
+    pub last_position_secs: f64,
+}
+
+fn session_path() -> PathBuf {
+    data_dir().join("session.json")
+}
+
+pub(crate) fn apply_session(state: &mut AppState, session: SessionState) {
+    if session.last_track_path.is_some() {
+        state.last_track_path = session.last_track_path;
+        state.last_position_secs = session.last_position_secs.max(0.0);
+    }
+}
+
+/// When a full library write should start.
+/// A quiet 1.5s after the last edit, or at least every 8s while edits keep coming.
+/// `inflight` blocks a second write so two threads cannot rename the same file.
+pub(crate) fn library_save_due(
+    dirty: bool,
+    inflight: bool,
+    dirty_since: Option<Instant>,
+    save_after: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !dirty || inflight {
+        return false;
+    }
+    if dirty_since.is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(8)) {
+        return true;
+    }
+    save_after.is_some_and(|t| now >= t)
+}
+
 pub fn load() -> Option<AppState> {
     let path = state_path();
     let bytes = fs::read(&path).ok()?;
     match serde_json::from_slice::<AppState>(&bytes) {
-        Ok(state) => {
+        Ok(mut state) => {
             // Do NOT call Path::is_file / exists here — on slow / offline / network
             // volumes a large library can stall startup for a minute+. Missing files
             // are pruned later via `prune_missing_tracks` on a background thread.
+            if let Some(session) = load_session() {
+                apply_session(&mut state, session);
+            }
             Some(state)
         }
         Err(e) => {
@@ -176,6 +220,26 @@ pub fn load() -> Option<AppState> {
             None
         }
     }
+}
+
+fn load_session() -> Option<SessionState> {
+    let bytes = fs::read(session_path()).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub fn save_session(path: Option<&str>, secs: f64) -> Result<()> {
+    let dir = data_dir();
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let session = SessionState {
+        last_track_path: path.filter(|s| !s.is_empty()).map(|s| s.to_string()),
+        last_position_secs: secs.max(0.0),
+    };
+    let tmp = dir.join("session.json.tmp");
+    let dest = session_path();
+    let json = serde_json::to_vec(&session).context("serialize session")?;
+    fs::write(&tmp, &json).with_context(|| format!("write {}", tmp.display()))?;
+    fs::rename(&tmp, &dest).with_context(|| format!("rename to {}", dest.display()))?;
+    Ok(())
 }
 
 /// Drop tracks whose files no longer exist. Safe to run off the UI thread; returns
@@ -200,8 +264,69 @@ pub fn save(state: &AppState) -> Result<()> {
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = state_path();
     let tmp = dir.join("library.json.tmp");
-    let json = serde_json::to_vec_pretty(state).context("serialize state")?;
+    // Compact JSON. Pretty-printing the whole catalog was the slow part of each save.
+    let json = serde_json::to_vec(state).context("serialize state")?;
     fs::write(&tmp, &json).with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_waits_out_a_quiet_gap_unless_edits_keep_coming() {
+        let t0 = Instant::now();
+        assert!(!library_save_due(true, false, Some(t0), Some(t0 + Duration::from_millis(1500)), t0));
+        assert!(library_save_due(
+            true,
+            false,
+            Some(t0),
+            Some(t0 + Duration::from_millis(1500)),
+            t0 + Duration::from_millis(1500)
+        ));
+        assert!(!library_save_due(
+            true,
+            true,
+            Some(t0),
+            Some(t0),
+            t0 + Duration::from_secs(30)
+        ));
+        assert!(library_save_due(
+            true,
+            false,
+            Some(t0),
+            Some(t0 + Duration::from_secs(30)),
+            t0 + Duration::from_secs(8)
+        ));
+    }
+
+    #[test]
+    fn session_position_overrides_the_library_copy() {
+        let mut state = AppState {
+            library: crate::library::Library::default(),
+            lang: LangPersist::default(),
+            theme: ThemePersist::default(),
+            show_lyrics: true,
+            viz_mode: VizModePersist::default(),
+            lyrics_font_size: 15.0,
+            dsp: crate::engine::dsp::DspSettings::default(),
+            eq_preset: None,
+            last_track_path: Some("old.flac".into()),
+            last_position_secs: 1.0,
+            dsd_mode: crate::engine::dsd_out::DsdModePersist::default(),
+            output_device: String::new(),
+            lyrics_offsets: HashMap::new(),
+        };
+        apply_session(
+            &mut state,
+            SessionState {
+                last_track_path: Some("live.flac".into()),
+                last_position_secs: 42.5,
+            },
+        );
+        assert_eq!(state.last_track_path.as_deref(), Some("live.flac"));
+        assert_eq!(state.last_position_secs, 42.5);
+    }
 }

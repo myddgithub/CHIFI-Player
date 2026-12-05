@@ -15,6 +15,8 @@ mod persist;
 mod queue;
 mod theme;
 #[cfg(target_os = "windows")]
+mod tray;
+#[cfg(target_os = "windows")]
 mod win_icon;
 
 use app::HiFiApp;

@@ -1,6 +1,6 @@
 [package]
 name = "hifi_player"
-version = "0.1.53"
+version = "0.1.54"
 edition = "2021"
 description = "B-tier HiFi music player (Windows WASAPI/DoP + macOS CoreAudio shared)"
 license = "MIT"
@@ -46,6 +46,7 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

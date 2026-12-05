@@ -1,11 +1,14 @@
 # Build a per-user MSI with WiX Toolset v3 (candle/light).
 # Prerequisites (Windows):
 #   - WiX Toolset 3.11+ on PATH (candle.exe / light.exe)
-#   - Release exe already built (run ..\build-asio.ps1 or cargo build --release)
+#   - Release exe already built. Default search order:
+#       $env:CARGO_TARGET_DIR\release\hifi_player.exe
+#       target\release\hifi_player.exe
+#       dist\HiFiPlayer-windows-x64\HiFiPlayer.exe
 #
 # Usage:
 #   .\packaging\build-msi.ps1
-#   .\packaging\build-msi.ps1 -ExePath .\target\release\hifi_player.exe
+#   .\packaging\build-msi.ps1 -ExePath D:\mypy\hifi-target\release\hifi_player.exe
 
 param(
     [string]$ExePath = "",
@@ -14,8 +17,41 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
+
+function Resolve-ReleaseExe([string]$Root) {
+    $candidates = @()
+    if ($env:CARGO_TARGET_DIR) {
+        $candidates += (Join-Path $env:CARGO_TARGET_DIR "release\hifi_player.exe")
+    }
+    $candidates += (Join-Path $Root "target\release\hifi_player.exe")
+    $candidates += (Join-Path $Root "dist\HiFiPlayer-windows-x64\HiFiPlayer.exe")
+    foreach ($candidate in $candidates) {
+        if (Test-Path $candidate) { return $candidate }
+    }
+    if ($candidates.Count -gt 0) { return $candidates[0] }
+    return (Join-Path $Root "target\release\hifi_player.exe")
+}
+
+function Resolve-WixTool([string]$Name) {
+    $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $roots = @()
+    if (${env:ProgramFiles(x86)}) { $roots += ${env:ProgramFiles(x86)} }
+    if ($env:ProgramFiles) { $roots += $env:ProgramFiles }
+    if ($env:LOCALAPPDATA) { $roots += $env:LOCALAPPDATA }
+    foreach ($root in $roots) {
+        if (-not (Test-Path $root)) { continue }
+        $kits = @(Get-ChildItem -Path $root -Directory -Filter "WiX Toolset v3*" -ErrorAction SilentlyContinue)
+        foreach ($kit in $kits) {
+            $candidate = Join-Path $kit.FullName "bin\$Name"
+            if (Test-Path $candidate) { return $candidate }
+        }
+    }
+    return $null
+}
+
 if (-not $ExePath) {
-    $ExePath = Join-Path $Root "target\release\hifi_player.exe"
+    $ExePath = Resolve-ReleaseExe $Root
 }
 if (-not (Test-Path $ExePath)) {
     Write-Host "ERROR: exe not found: $ExePath"
@@ -36,18 +72,20 @@ $stage = Join-Path $OutDir "stage"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item $ExePath (Join-Path $stage "HiFiPlayer.exe")
+Write-Host "exe: $ExePath"
 $readme = Join-Path $stage "README.txt"
 @"
 HiFi Player v$Ver
 Double-click HiFiPlayer.exe or use the Start Menu shortcut.
+Closing the window keeps playback in the notification area. Choose 退出 to quit.
 Data: %APPDATA%\HiFiPlayer\
 "@ | Set-Content -Encoding UTF8 $readme
 
-$candle = Get-Command candle.exe -ErrorAction SilentlyContinue
-$light = Get-Command light.exe -ErrorAction SilentlyContinue
+$candle = Resolve-WixTool "candle.exe"
+$light = Resolve-WixTool "light.exe"
 if (-not $candle -or -not $light) {
-    Write-Host "ERROR: WiX candle/light not on PATH."
-    Write-Host "Install WiX Toolset 3.x: https://wixtoolset.org/"
+    Write-Host "ERROR: WiX candle/light not on PATH and not under WiX Toolset v3*."
+    Write-Host "Install WiX Toolset 3.11+ (candle.exe / light.exe): https://wixtoolset.org/"
     exit 1
 }
 
@@ -61,7 +99,7 @@ if (-not (Test-Path $icon)) {
     exit 1
 }
 
-& candle.exe -nologo `
+& $candle -nologo `
     "-dProductVersion=$Ver" `
     "-dExeSource=$stage\HiFiPlayer.exe" `
     "-dReadmeSource=$readme" `
@@ -70,7 +108,7 @@ if (-not (Test-Path $icon)) {
     $wxs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& light.exe -nologo -o $msi $wixobj
+& $light -nologo -o $msi $wixobj
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "OK: $msi"

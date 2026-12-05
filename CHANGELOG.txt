@@ -1,6 +1,15 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.54
+------
+- 托盘：点窗口关闭会收到通知区域，播放继续
+  · 左键或双击图标重新显示窗口
+  · 右键：显示、播放/暂停、上一首、下一首；退出才结束并保存
+- 安装包：.\packaging\build-msi.ps1 打当前用户的 WiX MSI
+  · exe 取自 CARGO_TARGET_DIR 的 release，或已打包的 dist\HiFiPlayer-windows-x64\HiFiPlayer.exe
+  · 产物：dist\msi\HiFiPlayer-<版本>-win64.msi（本机需 WiX 3 的 candle / light）
+
 0.1.53
 ------
 - 大资料库：播放进度写到 session.json，不再每几秒重写整个资料库

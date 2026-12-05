@@ -173,6 +173,12 @@ pub struct HiFiApp {
     upnp_browse_rx: Option<mpsc::Receiver<Result<UpnpBrowseMsg, String>>>,
     /// OS media keys / Now Playing (SMTC / Control Center).
     os_media: OsMedia,
+    /// Notification area. Close hides the window while this icon is up.
+    #[cfg(target_os = "windows")]
+    tray: crate::tray::Tray,
+    /// Tray menu 退出: the next close request ends the process.
+    #[cfg(target_os = "windows")]
+    tray_quit: bool,
 }
 
 enum UpnpBrowseMsg {
@@ -194,6 +200,9 @@ impl HiFiApp {
             .as_ref()
             .map(|s| Lang::from(s.lang))
             .unwrap_or(Lang::Zh);
+        // Start the icon before the library load so Close can hide once the window paints.
+        #[cfg(target_os = "windows")]
+        let tray = crate::tray::Tray::start(lang == Lang::Zh);
         let theme_id = saved
             .as_ref()
             .map(|s| ThemeId::from(s.theme))
@@ -454,6 +463,10 @@ impl HiFiApp {
             upnp_browse_busy: false,
             upnp_browse_rx: None,
             os_media: OsMedia::new(),
+            #[cfg(target_os = "windows")]
+            tray,
+            #[cfg(target_os = "windows")]
+            tray_quit: false,
         }
     }
 
@@ -1856,6 +1869,35 @@ impl HiFiApp {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        self.tray.set_lang_zh(self.lang == Lang::Zh);
+        for cmd in self.tray.poll() {
+            match cmd {
+                crate::tray::TrayCmd::Show => {
+                    let _ = crate::tray::set_player_cloaked(false);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::tray::TrayCmd::Toggle => self.toggle_play_pause(),
+                crate::tray::TrayCmd::Prev => self.play_next(-1),
+                crate::tray::TrayCmd::Next => self.play_next(1),
+                crate::tray::TrayCmd::Quit => {
+                    self.tray_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested
+            && crate::tray::hide_instead_of_quit(self.tray.ready(), self.tray_quit)
+            && crate::tray::set_player_cloaked(true)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+    }
+
     fn apply_dsp(&mut self) {
         self.engine.send(EngineCommand::SetDsp(self.dsp.clone()));
         self.mark_persist();
@@ -3050,6 +3092,8 @@ impl HiFiApp {
 
 impl eframe::App for HiFiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "windows")]
+        self.handle_tray(ctx);
         self.os_media.ensure_attached();
         self.handle_dropped_files(ctx);
         self.handle_keyboard_shortcuts(ctx);
@@ -4570,6 +4614,8 @@ impl eframe::App for HiFiApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "windows")]
+        self.tray.shutdown();
         if let Some(rx) = self.library_save_rx.take() {
             let _ = rx.recv_timeout(Duration::from_secs(120));
         }

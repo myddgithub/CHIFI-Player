@@ -1,4 +1,5 @@
-# Create/update a GitHub Release from local dist/*.zip (no Actions minutes).
+# Create/update a GitHub Release from local dist/*.zip and the per-user MSI
+# when dist\msi\HiFiPlayer-<version>-win64.msi exists (no Actions minutes).
 # Prerequisites: gh auth login; pack scripts already produced zips.
 #
 #   pwsh ./packaging/pack-windows.ps1
@@ -34,6 +35,10 @@ if (-not $existing) {
 }
 
 $files = @($zips | ForEach-Object { $_.FullName })
+$msi = Join-Path $Root "dist\msi\HiFiPlayer-$ver-win64.msi"
+if (Test-Path $msi) {
+    $files += $msi
+}
 Write-Host "==> assets:"
 $files | ForEach-Object { Write-Host "    $_" }
 

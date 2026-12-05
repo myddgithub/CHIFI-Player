@@ -27,8 +27,10 @@ HiFi Player · B 档（Windows / macOS）· 本机优先
   macOS：  ./packaging/release-local.sh
   （会按 Cargo.toml 版本打 tag hifi-player-v* 并上传 dist 里的 zip）
 
-可选 MSI / 签名（仅 Windows）：
+可选 MSI / 签名（仅 Windows，需本机 WiX 3 的 candle.exe / light.exe）：
   .\packaging\build-msi.ps1
+  默认用 CARGO_TARGET_DIR\release\hifi_player.exe，否则用 dist\HiFiPlayer-windows-x64\HiFiPlayer.exe
+  产物：dist\msi\HiFiPlayer-<版本>-win64.msi
   .\packaging\sign.ps1 -Path <exe或msi> [-PfxPath …]
 
 
@@ -77,6 +79,7 @@ SDK 示例：D:\SDKs\ASIO-SDK_2.3.4（需含 common\asio.h）
 睡眠定时与播放队列在右侧「队列」页和播放列表右键。定时到点暂停；队列只在本次运行有效。
 输出设备在设置里选择，会记住。保存的设备接上后会切过去；选系统默认时跟随系统默认。找不到时用系统默认。
 播放进度写在 %APPDATA%\HiFiPlayer\session.json。曲目和设置仍在 library.json，有变化时才保存。
+点窗口关闭会收到托盘并继续播放；托盘菜单里的「退出」才结束。当前用户安装包：.\packaging\build-msi.ps1，生成 dist\msi\HiFiPlayer-<版本>-win64.msi。
 无缝：PCM 顺序/单曲/列表循环预加载；随机与 DoP 仍曲间切换。
 进阶：AutoEq 导入、UPnP 浏览缓存、ASIO 原生 1-bit（本机 SDK）。
 

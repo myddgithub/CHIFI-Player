@@ -4,6 +4,7 @@ use anyhow::{anyhow, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::dsp::DspChain;
@@ -21,6 +22,8 @@ pub struct SharedBuffer {
     pub rate_frac: f32,
     /// Pitch-preserving time stretcher for rate ≠ 1.
     pub stretch: WsolaStretch,
+    /// Cleared by the cpal stream error callback (device unplugged / monitor sleep).
+    pub stream_ok: Arc<AtomicBool>,
 }
 
 impl SharedBuffer {
@@ -35,6 +38,7 @@ impl SharedBuffer {
             playback_rate: 1.0,
             rate_frac: 0.0,
             stretch: WsolaStretch::new(1.0),
+            stream_ok: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -91,12 +95,24 @@ impl OutputDevice {
         let config = device.default_output_config().context("output config")?;
         let sample_rate = config.sample_rate().0;
         let channels = config.channels();
-        {
+        let stream_ok = {
             let mut b = buffer.lock();
             b.dsp = DspChain::new(sample_rate as f32);
-        }
+            b.stream_ok.store(true, Ordering::SeqCst);
+            b.stream_ok.clone()
+        };
 
-        let err_fn = |e| eprintln!("output stream error: {e}");
+        let buffer_err = buffer.clone();
+        let stream_ok_err = stream_ok.clone();
+        let err_fn = move |e| {
+            eprintln!("output stream error: {e}");
+            // HDMI/DP sinks disappear when the monitor sleeps; mark the stream dead so
+            // Resume / LoadAndPlay will reopen WASAPI instead of a silent "playing" state.
+            stream_ok_err.store(false, Ordering::SeqCst);
+            if let Some(mut g) = buffer_err.try_lock() {
+                g.playing = false;
+            }
+        };
         let stream = match config.sample_format() {
             SampleFormat::F32 => build_stream::<f32>(&device, &config.into(), buffer.clone(), err_fn)?,
             SampleFormat::I16 => build_stream::<i16>(&device, &config.into(), buffer.clone(), err_fn)?,
@@ -104,6 +120,7 @@ impl OutputDevice {
             _ => return Err(anyhow!("unsupported sample format")),
         };
         stream.play()?;
+        let _ = stream_ok; // kept alive via SharedBuffer + err_fn
         Ok(Self {
             sample_rate,
             channels,

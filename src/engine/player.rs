@@ -187,11 +187,14 @@ fn reopen_shared(
     output_open: &mut bool,
 ) -> bool {
     *output_open = false;
+    buffer.lock().stream_ok.store(false, Ordering::SeqCst);
     snap.lock().status = "正在打开音频设备…".into();
     match worker.open_timeout(buffer.clone(), Duration::from_secs(8)) {
         Ok(info) => {
             *pcm_sr = info.sample_rate;
             *output_open = true;
+            // start_shared already sets stream_ok=true; reinforce after open settles.
+            buffer.lock().stream_ok.store(true, Ordering::SeqCst);
             let mut s = snap.lock();
             s.sample_rate = info.sample_rate;
             s.device_name = info.device_name.clone();
@@ -204,6 +207,7 @@ fn reopen_shared(
             true
         }
         Err(e) => {
+            buffer.lock().stream_ok.store(false, Ordering::SeqCst);
             let mut s = snap.lock();
             s.error = Some(format!("音频设备打开失败: {e}"));
             s.status = "output error".into();
@@ -232,6 +236,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut pcm_sr: u32 = 48000;
     let mut target_sr = pcm_sr;
     let mut shared_needs_reopen = false;
+    // Detect silent "playing" when HDMI/DP dies without a cpal error callback.
+    let mut stall_cursor: usize = usize::MAX;
+    let mut stall_ticks: u32 = 0;
     let mut mode = PlaybackMode::Sequential;
     let mut dsd_mode = DsdOutputMode::Pcm;
     let mut current_path: Option<PathBuf> = None;
@@ -384,6 +391,30 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             d.finished = false;
                         }
                     } else {
+                        // Monitor sleep often drops HDMI/DP audio. cpal may or may not
+                        // fire DeviceNotAvailable — on Windows always re-open shared
+                        // WASAPI on resume so play is never a silent "playing" lie.
+                        let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
+                        let must_reopen = !output_open || stream_dead || cfg!(windows);
+                        if must_reopen {
+                            snap.lock().status = "正在重新打开音频设备…".into();
+                            if !reopen_shared(
+                                &output_worker,
+                                &buffer,
+                                &snap,
+                                &mut pcm_sr,
+                                &mut output_open,
+                            ) {
+                                shared_needs_reopen = true;
+                                elog("resume: reopen output failed");
+                                continue;
+                            }
+                            shared_needs_reopen = false;
+                            target_sr = pcm_sr;
+                            stall_ticks = 0;
+                            stall_cursor = usize::MAX;
+                            elog("resume: output reopened");
+                        }
                         let mut b = buffer.lock();
                         if !b.samples.is_empty() {
                             if b.finished || b.cursor >= b.samples.len() {
@@ -391,6 +422,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             }
                             b.playing = true;
                             b.finished = false;
+                            stall_ticks = 0;
+                            stall_cursor = b.cursor;
                         }
                     }
                 }
@@ -476,6 +509,22 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     elog(&format!("LoadAndPlay begin {name}"));
 
                     if let Some(decoded) = reused {
+                        // Primed path used to skip device open — still must have a live stream.
+                        let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
+                        if !output_open || stream_dead || shared_needs_reopen {
+                            shared_needs_reopen = false;
+                            snap.lock().status = format!("正在打开音频设备… ({name})");
+                            if !reopen_shared(
+                                &output_worker,
+                                &buffer,
+                                &snap,
+                                &mut pcm_sr,
+                                &mut output_open,
+                            ) {
+                                elog("open output failed (primed)");
+                                continue;
+                            }
+                        }
                         duration = decoded.duration_secs;
                         current_path = Some(path.clone());
                         target_sr = pcm_sr;
@@ -514,7 +563,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
                     // Open (or reopen) shared output before decode. Runs on the
                     // output worker thread so a sticky DAC cannot freeze this loop.
-                    if !output_open || was_exclusive || shared_needs_reopen {
+                    let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
+                    if !output_open || was_exclusive || shared_needs_reopen || stream_dead {
                         shared_needs_reopen = false;
                         snap.lock().status = format!("正在打开音频设备… ({name})");
                         if !reopen_shared(
@@ -741,6 +791,63 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
         tick = tick.wrapping_add(1);
         snap.lock().engine_tick = tick;
+
+        // Shared WASAPI stream died (monitor sleep / cable yank) — clear the lying
+        // "playing" flag and force a reopen on the next Resume / LoadAndPlay.
+        // Also treat a frozen cursor (~1.5s with playing=true) as death: some drivers
+        // drop the sink without firing cpal's DeviceNotAvailable callback.
+        if !dsd_direct && output_open {
+            let (ok, playing_buf, cursor_now, finished_buf, empty) = {
+                let b = buffer.lock();
+                (
+                    b.stream_ok.load(Ordering::SeqCst),
+                    b.playing,
+                    b.cursor,
+                    b.finished,
+                    b.samples.is_empty(),
+                )
+            };
+            let stalled = if playing_buf && !finished_buf && !empty {
+                if cursor_now == stall_cursor {
+                    stall_ticks = stall_ticks.saturating_add(1);
+                } else {
+                    stall_cursor = cursor_now;
+                    stall_ticks = 0;
+                }
+                // ~16ms/tick → 90 ≈ 1.5s of silence while "playing"
+                stall_ticks >= 90
+            } else {
+                stall_cursor = cursor_now;
+                stall_ticks = 0;
+                false
+            };
+            if !ok || stalled {
+                output_open = false;
+                shared_needs_reopen = true;
+                stall_ticks = 0;
+                {
+                    let mut b = buffer.lock();
+                    b.playing = false;
+                    b.stream_ok.store(false, Ordering::SeqCst);
+                }
+                {
+                    let mut s = snap.lock();
+                    s.playing = false;
+                    s.error = Some(
+                        "输出设备已断开（常见于显示器休眠关闭 HDMI/DP 音频）— 点播放即可重连"
+                            .into(),
+                    );
+                    s.status = "音频设备已断开".into();
+                }
+                elog(if stalled {
+                    "shared stream stalled — await resume reopen"
+                } else {
+                    "shared stream dead — await resume reopen"
+                });
+            }
+        } else {
+            stall_ticks = 0;
+        }
 
         {
             if let Some(ref sess) = native_dsd {

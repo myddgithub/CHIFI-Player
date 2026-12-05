@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use crate::cover;
-use crate::engine::dsp::{DspSettings, EQ_BANDS, EQ_FREQS};
+use crate::engine::dsp::{DspSettings, ReplayGainMode, EQ_BANDS, EQ_FREQS};
 use crate::engine::{EngineCommand, PlaybackEngine, PlaybackMode};
 use crate::fonts::{self, FontLoadRx};
 use crate::i18n::{Lang, Tr};
 use crate::library::{FolderNode, Library};
 use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
+use crate::media_keys::{MediaCmd, OsMedia};
 use crate::persist::{self, AppState, VizModePersist};
 use crate::theme::{self, ThemeId};
 
@@ -130,6 +131,8 @@ pub struct HiFiApp {
     upnp_entries: Vec<crate::network::DidlEntry>,
     upnp_browse_busy: bool,
     upnp_browse_rx: Option<mpsc::Receiver<Result<UpnpBrowseMsg, String>>>,
+    /// OS media keys / Now Playing (SMTC / Control Center).
+    os_media: OsMedia,
 }
 
 enum UpnpBrowseMsg {
@@ -380,6 +383,7 @@ impl HiFiApp {
             upnp_entries: Vec::new(),
             upnp_browse_busy: false,
             upnp_browse_rx: None,
+            os_media: OsMedia::new(),
         }
     }
 
@@ -631,6 +635,7 @@ impl HiFiApp {
     }
 
     fn poll_duration_probes(&mut self) {
+        let mut reapply_rg_idx: Option<usize> = None;
         while let Ok((idx, info)) = self.duration_probe_rx.try_recv() {
             self.duration_probe_inflight.remove(&idx);
             if let Some(t) = self.library.tracks.get_mut(idx) {
@@ -651,14 +656,30 @@ impl HiFiApp {
                     t.bit_depth = info.bit_depth;
                     changed = true;
                 }
+                if info.rg_probed && !t.rg_probed {
+                    t.rg_track_gain_db = info.rg_track_gain_db;
+                    t.rg_album_gain_db = info.rg_album_gain_db;
+                    t.rg_track_peak = info.rg_track_peak;
+                    t.rg_album_peak = info.rg_album_peak;
+                    t.rg_probed = true;
+                    changed = true;
+                    if self.selected == Some(idx) {
+                        reapply_rg_idx = Some(idx);
+                    }
+                }
                 if changed {
                     self.mark_persist();
                 }
             }
         }
+        if let Some(idx) = reapply_rg_idx {
+            if let Some(t) = self.library.tracks.get(idx).cloned() {
+                self.apply_replaygain_for_track(&t);
+            }
+        }
     }
 
-    /// Probe a few visible tracks that still lack duration (non-blocking).
+    /// Probe a few visible tracks that still lack duration / ReplayGain (non-blocking).
     fn kick_duration_probes(&mut self, indices: &[usize]) {
         let mut kicked = 0usize;
         for &idx in indices {
@@ -671,8 +692,8 @@ impl HiFiApp {
             let Some(t) = self.library.tracks.get(idx) else {
                 continue;
             };
-            // Probe when duration OR bit-depth still unknown.
-            if t.duration_secs > 0.05 && t.bit_depth > 0 {
+            // Probe when duration, bit-depth, or ReplayGain still unknown.
+            if t.duration_secs > 0.05 && t.bit_depth > 0 && t.rg_probed {
                 continue;
             }
             let path = t.path.clone();
@@ -683,6 +704,41 @@ impl HiFiApp {
                 let _ = tx.send((idx, info));
             });
             kicked += 1;
+        }
+    }
+
+    fn apply_replaygain_for_track(&mut self, track: &crate::library::Track) {
+        let (gain, peak) = match self.dsp.replaygain_mode {
+            ReplayGainMode::Off => (0.0_f32, 1.0_f32),
+            ReplayGainMode::Track => (
+                track
+                    .rg_track_gain_db
+                    .or(track.rg_album_gain_db)
+                    .unwrap_or(0.0),
+                track
+                    .rg_track_peak
+                    .or(track.rg_album_peak)
+                    .unwrap_or(1.0)
+                    .max(0.01),
+            ),
+            ReplayGainMode::Album => (
+                track
+                    .rg_album_gain_db
+                    .or(track.rg_track_gain_db)
+                    .unwrap_or(0.0),
+                track
+                    .rg_album_peak
+                    .or(track.rg_track_peak)
+                    .unwrap_or(1.0)
+                    .max(0.01),
+            ),
+        };
+        if (self.dsp.replaygain_gain_db - gain).abs() > 0.001
+            || (self.dsp.replaygain_peak - peak).abs() > 0.001
+        {
+            self.dsp.replaygain_gain_db = gain;
+            self.dsp.replaygain_peak = peak;
+            self.engine.send(EngineCommand::SetDsp(self.dsp.clone()));
         }
     }
 
@@ -700,6 +756,7 @@ impl HiFiApp {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| t.title.clone());
             self.status_line = format!("▶ 发送播放: {name}");
+            self.apply_replaygain_for_track(&t);
             self.engine
                 .send(EngineCommand::LoadAndPlay(t.path.clone()));
             // Defer gapless prime so LoadAndPlay is not followed by another full decode
@@ -940,24 +997,191 @@ impl HiFiApp {
             )
             .pick_files()
         {
-            let n = self.library.add_files(files);
-            self.status_line = self.tr().tf("imported_files", n);
-            if n > 0 {
-                self.mark_persist();
-                self.flush_persist_if_dirty();
-            }
+            self.import_paths(files, Vec::new());
         }
     }
 
     fn import_folder(&mut self) {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
             self.status_line = self.tr().t("importing");
-            let n = self.library.add_folder(&folder);
+            self.import_paths(Vec::new(), vec![folder]);
+        }
+    }
+
+    /// Shared import path for file dialogs and drag-drop.
+    fn import_paths(&mut self, files: Vec<PathBuf>, folders: Vec<PathBuf>) {
+        let mut n = 0usize;
+        if !files.is_empty() {
+            n += self.library.add_files(files);
+        }
+        for folder in folders {
+            n += self.library.add_folder(&folder);
             self.reveal_library_folder(folder);
-            self.status_line = self.tr().tf("imported_folder", n);
-            if n > 0 {
-                self.mark_persist();
-                self.flush_persist_if_dirty();
+        }
+        if n > 0 {
+            self.status_line = self.tr().tf("imported_files", n);
+            self.mark_persist();
+            self.flush_persist_if_dirty();
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() {
+            return;
+        }
+        let mut files = Vec::new();
+        let mut folders = Vec::new();
+        for f in dropped {
+            let Some(path) = f.path else {
+                continue;
+            };
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+        if files.is_empty() && folders.is_empty() {
+            return;
+        }
+        self.status_line = self.tr().t("importing");
+        self.import_paths(files, folders);
+    }
+
+    fn seek_by(&mut self, delta_secs: f64) {
+        let snap = self.engine.snapshot();
+        if snap.path.is_none() {
+            return;
+        }
+        let dur = snap.duration_secs.max(0.0);
+        let pos = (snap.position_secs + delta_secs).clamp(0.0, (dur - 0.05).max(0.0));
+        self.engine.send(EngineCommand::Seek(pos));
+    }
+
+    fn nudge_volume(&mut self, delta: f32) {
+        let v = (self.dsp.volume + delta).clamp(0.0, 1.0);
+        if (v - self.dsp.volume).abs() > f32::EPSILON {
+            self.dsp.volume = v;
+            self.apply_dsp();
+        }
+    }
+
+    fn toggle_play_pause(&mut self) {
+        let snap = self.engine.snapshot();
+        if snap.playing {
+            self.engine.send(EngineCommand::Pause);
+            return;
+        }
+        if snap.finished {
+            if let Some(i) = self.selected {
+                self.play_index(i);
+            } else {
+                self.engine.send(EngineCommand::Resume);
+            }
+            return;
+        }
+        if snap.path.is_some() {
+            self.engine.send(EngineCommand::Resume);
+        } else if let Some(i) = self.selected {
+            self.play_index(i);
+        }
+    }
+
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let mut space = false;
+        let mut left = false;
+        let mut right = false;
+        let mut shift_left = false;
+        let mut shift_right = false;
+        let mut up = false;
+        let mut down = false;
+        let mut next = false;
+        let mut prev = false;
+        let mut stop = false;
+        ctx.input(|i| {
+            let shift = i.modifiers.shift;
+            space = i.key_pressed(egui::Key::Space);
+            if i.key_pressed(egui::Key::ArrowLeft) {
+                if shift {
+                    shift_left = true;
+                } else {
+                    left = true;
+                }
+            }
+            if i.key_pressed(egui::Key::ArrowRight) {
+                if shift {
+                    shift_right = true;
+                } else {
+                    right = true;
+                }
+            }
+            up = i.key_pressed(egui::Key::ArrowUp);
+            down = i.key_pressed(egui::Key::ArrowDown);
+            next = i.key_pressed(egui::Key::N) || i.key_pressed(egui::Key::CloseBracket);
+            prev = i.key_pressed(egui::Key::P) || i.key_pressed(egui::Key::OpenBracket);
+            stop = i.key_pressed(egui::Key::S);
+        });
+        if space {
+            self.toggle_play_pause();
+        }
+        if left {
+            self.seek_by(-5.0);
+        }
+        if right {
+            self.seek_by(5.0);
+        }
+        if shift_left {
+            self.seek_by(-30.0);
+        }
+        if shift_right {
+            self.seek_by(30.0);
+        }
+        if up {
+            self.nudge_volume(0.05);
+        }
+        if down {
+            self.nudge_volume(-0.05);
+        }
+        if next {
+            self.play_next(1);
+        }
+        if prev {
+            self.play_next(-1);
+        }
+        if stop {
+            self.advance_armed = false;
+            self.engine.send(EngineCommand::Stop);
+        }
+    }
+
+    fn handle_os_media_cmds(&mut self) {
+        let cmds = self.os_media.poll();
+        for cmd in cmds {
+            match cmd {
+                MediaCmd::Toggle => self.toggle_play_pause(),
+                MediaCmd::Play => {
+                    let snap = self.engine.snapshot();
+                    if !snap.playing {
+                        self.toggle_play_pause();
+                    }
+                }
+                MediaCmd::Pause => {
+                    self.engine.send(EngineCommand::Pause);
+                }
+                MediaCmd::Next => self.play_next(1),
+                MediaCmd::Previous => self.play_next(-1),
+                MediaCmd::Stop => {
+                    self.advance_armed = false;
+                    self.engine.send(EngineCommand::Stop);
+                }
+                MediaCmd::SeekBy(delta) => self.seek_by(delta),
+                MediaCmd::SetPosition(pos) => {
+                    self.engine.send(EngineCommand::Seek(pos.max(0.0)));
+                }
             }
         }
     }
@@ -1301,6 +1525,42 @@ impl HiFiApp {
                     .text_color(theme::TEXT_BRIGHT()),
             )
             .changed();
+        ui.horizontal(|ui| {
+            ui.label(bright(&tr.t("replaygain")));
+            let mut mode = self.dsp.replaygain_mode;
+            if ui
+                .selectable_value(&mut mode, ReplayGainMode::Off, compact(&tr.t("rg_off")))
+                .changed()
+                || ui
+                    .selectable_value(&mut mode, ReplayGainMode::Track, compact(&tr.t("rg_track")))
+                    .changed()
+                || ui
+                    .selectable_value(&mut mode, ReplayGainMode::Album, compact(&tr.t("rg_album")))
+                    .changed()
+            {
+                self.dsp.replaygain_mode = mode;
+                changed = true;
+                if let Some(idx) = self.selected {
+                    if let Some(t) = self.library.tracks.get(idx).cloned() {
+                        self.apply_replaygain_for_track(&t);
+                    }
+                } else {
+                    self.dsp.replaygain_gain_db = 0.0;
+                    self.dsp.replaygain_peak = 1.0;
+                }
+            }
+        });
+        if self.dsp.replaygain_mode != ReplayGainMode::Off {
+            ui.label(
+                egui::RichText::new(tr.tf2(
+                    "rg_applied",
+                    format!("{:.2}", self.dsp.replaygain_gain_db),
+                    format!("{:.3}", self.dsp.replaygain_peak),
+                ))
+                .size(11.0)
+                .color(theme::TEXT_DIM()),
+            );
+        }
         ui.separator();
         let pal = theme::palette();
         let eq_btn = |label: &str, selected: bool| {
@@ -1730,6 +1990,7 @@ impl HiFiApp {
                         ))
                         .small(),
                     );
+                    ui.label(bright(&tr.t("shortcuts")).small());
                     // Only surface font status when still loading or failed.
                     let font_ok = self.font_status.contains("已加载")
                         || self.font_status.contains("CJK font loaded");
@@ -1990,6 +2251,11 @@ impl HiFiApp {
 
 impl eframe::App for HiFiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.os_media.ensure_attached();
+        self.handle_dropped_files(ctx);
+        self.handle_keyboard_shortcuts(ctx);
+        self.handle_os_media_cmds();
+
         // Taskbar button uses shell/.exe icons; re-apply once the HWND exists.
         #[cfg(target_os = "windows")]
         crate::win_icon::apply_exe_icons_to_window();
@@ -2098,10 +2364,50 @@ impl eframe::App for HiFiApp {
                     .map(|(i, t)| (i, t.clone()))
                 {
                     self.selected = Some(idx);
+                    self.apply_replaygain_for_track(&track);
                     self.begin_lyrics_for(&track);
                     self.prime_following_track();
                 }
             }
+        }
+
+        // Publish Now Playing / SMTC metadata for OS media keys.
+        {
+            let (title, artist, album, cover) = if let Some(path) = snap.path.as_ref() {
+                self.library
+                    .tracks
+                    .iter()
+                    .find(|t| &t.path == path)
+                    .map(|t| {
+                        (
+                            t.title.clone(),
+                            t.artist.clone(),
+                            t.album.clone(),
+                            t.cover.clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            path.file_stem()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                            String::new(),
+                            String::new(),
+                            None,
+                        )
+                    })
+            } else {
+                (String::new(), String::new(), String::new(), None)
+            };
+            self.os_media.sync(
+                &title,
+                &artist,
+                &album,
+                snap.duration_secs,
+                snap.position_secs,
+                snap.playing,
+                cover.as_deref(),
+            );
         }
         // RepeatOne gapless keeps the same path — re-prime on falling edge of gapless_armed.
         if self.prev_gapless_armed && !snap.gapless_armed && snap.playing {

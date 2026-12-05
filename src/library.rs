@@ -39,6 +39,18 @@ pub struct Track {
     /// Bits per sample (1 = DSD, 16/24/32 = PCM). 0 = unknown.
     #[serde(default)]
     pub bit_depth: u8,
+    /// ReplayGain track gain (dB). `None` = absent / not yet known.
+    #[serde(default)]
+    pub rg_track_gain_db: Option<f32>,
+    #[serde(default)]
+    pub rg_album_gain_db: Option<f32>,
+    #[serde(default)]
+    pub rg_track_peak: Option<f32>,
+    #[serde(default)]
+    pub rg_album_peak: Option<f32>,
+    /// Metadata probe has inspected ReplayGain tags for this track.
+    #[serde(default)]
+    pub rg_probed: bool,
 }
 
 impl Track {
@@ -69,6 +81,11 @@ impl Track {
             sample_rate_hz: 0,
             channels: 0,
             bit_depth: 0,
+            rg_track_gain_db: None,
+            rg_album_gain_db: None,
+            rg_track_peak: None,
+            rg_album_peak: None,
+            rg_probed: false,
         }
     }
 
@@ -303,6 +320,11 @@ impl Library {
                 sample_rate_hz: 0,
                 channels: 2,
                 bit_depth: 1,
+                rg_track_gain_db: None,
+                rg_album_gain_db: None,
+                rg_track_peak: None,
+                rg_album_peak: None,
+                rg_probed: true,
             });
             new_idxs.push(self.tracks.len() - 1);
             n += 1;

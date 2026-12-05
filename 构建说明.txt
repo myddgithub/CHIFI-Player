@@ -95,7 +95,8 @@ ASIO 原生 1-bit（设置项「ASIO 原生 1-bit」）：
 1. ASIO 原生 1-bit（仅 Windows）：build-asio.ps1 + SDK → 设置选「ASIO 原生」
 2. AutoEq：设置 → DSP「导入 AutoEq」
 3. UPnP：设置 → 扫描 → MediaServer 浏览 → 缓存播放
-4. 发行：CI Windows + macOS zip / tag Release；本机 MSI + 签名见下
+4. 快捷键 / 拖放入库 / ReplayGain（DSP 页）/ 系统媒体键（SMTC·Now Playing）
+5. 发行：CI Windows + macOS zip / tag Release；本机 MSI + 签名见下
 
 
 五、发版（zip / GitHub Release / MSI / 签名）

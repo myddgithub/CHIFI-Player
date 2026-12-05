@@ -9,7 +9,7 @@ use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, StandardTagKey, Value};
 use symphonia::core::probe::Hint;
 
 pub struct DecodedTrack {
@@ -27,6 +27,13 @@ pub struct ProbeInfo {
     pub channels: u8,
     /// Bits per sample when known (1 = DSD, 16/24/32 = PCM). 0 = unknown.
     pub bit_depth: u8,
+    /// ReplayGain track gain in dB (None = tag absent).
+    pub rg_track_gain_db: Option<f32>,
+    pub rg_album_gain_db: Option<f32>,
+    pub rg_track_peak: Option<f32>,
+    pub rg_album_peak: Option<f32>,
+    /// True once metadata was inspected (even if no RG tags).
+    pub rg_probed: bool,
 }
 
 pub fn decode_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
@@ -217,7 +224,7 @@ fn resample_stereo(
     Ok((out_l, out_r, dst_sr))
 }
 
-/// Lightweight duration probe (headers only — no full decode).
+/// Lightweight duration + ReplayGain probe (headers/tags only — no full decode).
 pub fn probe_info(path: &Path) -> Option<ProbeInfo> {
     if super::dsd::parse_sacd_path(path).is_some() {
         return None; // SACD virtual paths already store duration at import.
@@ -231,7 +238,7 @@ pub fn probe_info(path: &Path) -> Option<ProbeInfo> {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
-    let probed = symphonia::default::get_probe()
+    let mut probed = symphonia::default::get_probe()
         .format(
             &hint,
             mss,
@@ -239,6 +246,19 @@ pub fn probe_info(path: &Path) -> Option<ProbeInfo> {
             &MetadataOptions::default(),
         )
         .ok()?;
+    let mut rg = RgScratch::default();
+    if let Some(meta) = probed.metadata.get() {
+        if let Some(rev) = meta.current() {
+            ingest_rg_tags(rev.tags(), &mut rg);
+        }
+    }
+    {
+        let mut md = probed.format.metadata();
+        let _ = md.skip_to_latest();
+        if let Some(rev) = md.current() {
+            ingest_rg_tags(rev.tags(), &mut rg);
+        }
+    }
     let track = probed
         .format
         .tracks()
@@ -257,27 +277,101 @@ pub fn probe_info(path: &Path) -> Option<ProbeInfo> {
         .or(track.codec_params.bits_per_coded_sample)
         .map(|b| b as u8)
         .unwrap_or(0);
-    if let Some(n) = track.codec_params.n_frames {
-        let secs = n as f64 / sr;
-        if secs.is_finite() && secs > 0.0 {
-            return Some(ProbeInfo {
-                duration_secs: secs,
-                sample_rate: sr_u32,
-                channels,
-                bit_depth,
-            });
+    let duration_secs = track
+        .codec_params
+        .n_frames
+        .map(|n| n as f64 / sr)
+        .filter(|secs| secs.is_finite() && *secs > 0.0)
+        .unwrap_or(0.0);
+    if sr_u32 == 0 && duration_secs <= 0.0 && !rg.any() {
+        return None;
+    }
+    Some(ProbeInfo {
+        duration_secs,
+        sample_rate: sr_u32,
+        channels,
+        bit_depth,
+        rg_track_gain_db: rg.track_gain,
+        rg_album_gain_db: rg.album_gain,
+        rg_track_peak: rg.track_peak,
+        rg_album_peak: rg.album_peak,
+        rg_probed: true,
+    })
+}
+
+#[derive(Default)]
+struct RgScratch {
+    track_gain: Option<f32>,
+    album_gain: Option<f32>,
+    track_peak: Option<f32>,
+    album_peak: Option<f32>,
+}
+
+impl RgScratch {
+    fn any(&self) -> bool {
+        self.track_gain.is_some()
+            || self.album_gain.is_some()
+            || self.track_peak.is_some()
+            || self.album_peak.is_some()
+    }
+}
+
+fn ingest_rg_tags(tags: &[symphonia::core::meta::Tag], rg: &mut RgScratch) {
+    for tag in tags {
+        match tag.std_key {
+            Some(StandardTagKey::ReplayGainTrackGain) => {
+                rg.track_gain = parse_rg_number(&tag.value);
+            }
+            Some(StandardTagKey::ReplayGainAlbumGain) => {
+                rg.album_gain = parse_rg_number(&tag.value);
+            }
+            Some(StandardTagKey::ReplayGainTrackPeak) => {
+                rg.track_peak = parse_rg_number(&tag.value);
+            }
+            Some(StandardTagKey::ReplayGainAlbumPeak) => {
+                rg.album_peak = parse_rg_number(&tag.value);
+            }
+            _ => {
+                let key = tag.key.to_ascii_lowercase();
+                if key.contains("replaygain_track_gain") {
+                    rg.track_gain = parse_rg_number(&tag.value);
+                } else if key.contains("replaygain_album_gain") {
+                    rg.album_gain = parse_rg_number(&tag.value);
+                } else if key.contains("replaygain_track_peak") {
+                    rg.track_peak = parse_rg_number(&tag.value);
+                } else if key.contains("replaygain_album_peak") {
+                    rg.album_peak = parse_rg_number(&tag.value);
+                }
+            }
         }
     }
-    // Still useful when duration is unknown (VBR etc.): return rate/channels/depth.
-    if sr_u32 > 0 {
-        return Some(ProbeInfo {
-            duration_secs: 0.0,
-            sample_rate: sr_u32,
-            channels,
-            bit_depth,
-        });
+}
+
+fn parse_rg_number(value: &Value) -> Option<f32> {
+    match value {
+        Value::Float(f) => Some(*f as f32),
+        Value::SignedInt(i) => Some(*i as f32),
+        Value::UnsignedInt(u) => Some(*u as f32),
+        Value::String(s) => {
+            let cleaned = s
+                .trim()
+                .trim_end_matches("dB")
+                .trim_end_matches("db")
+                .trim_end_matches("DB")
+                .trim();
+            cleaned.parse::<f32>().ok()
+        }
+        _ => {
+            let s = value.to_string();
+            let cleaned = s
+                .trim()
+                .trim_end_matches("dB")
+                .trim_end_matches("db")
+                .trim_end_matches("DB")
+                .trim();
+            cleaned.parse::<f32>().ok()
+        }
     }
-    None
 }
 
 fn probe_dsd_info(path: &Path) -> Option<ProbeInfo> {
@@ -305,6 +399,11 @@ fn probe_dsd_info(path: &Path) -> Option<ProbeInfo> {
             sample_rate: sample_rate_u32,
             channels: 2,
             bit_depth: 1, // DSD 1-bit
+            rg_track_gain_db: None,
+            rg_album_gain_db: None,
+            rg_track_peak: None,
+            rg_album_peak: None,
+            rg_probed: true, // DSD typically has no RG tags
         })
     } else {
         None

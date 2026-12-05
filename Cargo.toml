@@ -1,6 +1,6 @@
 [package]
 name = "hifi_player"
-version = "0.1.45"
+version = "0.1.46"
 edition = "2021"
 description = "B-tier HiFi music player (Windows WASAPI/DoP + macOS CoreAudio shared)"
 license = "MIT"
@@ -35,6 +35,10 @@ symphonia = { version = "0.5", features = ["all"] }
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 urlencoding = "2"
 walkdir = "2"
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+# SMTC (Windows) / Now Playing (macOS). No dbus — Linux CI uses the stub backend.
+souvlaki = { version = "0.8.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [

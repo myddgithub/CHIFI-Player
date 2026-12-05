@@ -8,6 +8,7 @@ mod fonts;
 mod i18n;
 mod library;
 mod lyrics;
+mod media_keys;
 mod network;
 mod persist;
 mod theme;

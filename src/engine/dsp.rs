@@ -6,6 +6,16 @@ use serde::{Deserialize, Serialize};
 pub const EQ_BANDS: usize = 10;
 pub const EQ_FREQS: [f32; EQ_BANDS] = [32.0, 64.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
 
+/// How ReplayGain tags are applied (B-tier: tag-based only, no online scan).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplayGainMode {
+    #[default]
+    Off,
+    Track,
+    Album,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DspSettings {
     pub preamp_db: f32,
@@ -24,6 +34,19 @@ pub struct DspSettings {
     pub ultrasonic: bool,
     pub volume: f32,
     pub balance: f32,
+    /// User preference: Off / Track / Album.
+    #[serde(default)]
+    pub replaygain_mode: ReplayGainMode,
+    /// Live gain taken from the current track's tags (not persisted meaningfully).
+    #[serde(default, skip_serializing)]
+    pub replaygain_gain_db: f32,
+    /// Peak of the current track (1.0 = full scale). Used to avoid clipping after gain.
+    #[serde(default = "default_peak", skip_serializing)]
+    pub replaygain_peak: f32,
+}
+
+fn default_peak() -> f32 {
+    1.0
 }
 
 impl Default for DspSettings {
@@ -45,6 +68,9 @@ impl Default for DspSettings {
             ultrasonic: true,
             volume: 0.85,
             balance: 0.0,
+            replaygain_mode: ReplayGainMode::Off,
+            replaygain_gain_db: 0.0,
+            replaygain_peak: 1.0,
         }
     }
 }
@@ -336,7 +362,17 @@ impl DspChain {
     /// Process interleaved stereo f32 in-place.
     pub fn process_interleaved(&mut self, frames: &mut [f32]) {
         let s = self.settings.clone();
-        let pre = db_to_gain(s.preamp_db) * s.volume.clamp(0.0, 1.0);
+        let mut rg = if s.replaygain_mode == ReplayGainMode::Off {
+            1.0
+        } else {
+            db_to_gain(s.replaygain_gain_db)
+        };
+        let peak = s.replaygain_peak.max(0.01);
+        // Prevent post-RG clipping when peak metadata is present.
+        if s.replaygain_mode != ReplayGainMode::Off && rg * peak > 1.0 {
+            rg = 1.0 / peak;
+        }
+        let pre = db_to_gain(s.preamp_db) * s.volume.clamp(0.0, 1.0) * rg;
         let mix = if s.crossfeed { s.crossfeed_mix.clamp(0.0, 0.7) } else { 0.0 };
         let dry = 1.0 - mix * 0.5;
         let bal = s.balance.clamp(-1.0, 1.0);

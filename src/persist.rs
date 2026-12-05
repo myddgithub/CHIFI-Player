@@ -6,6 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::engine::dsd_out::DsdModePersist;
+use crate::engine::dsp::DspSettings;
 use crate::i18n::Lang;
 use crate::library::Library;
 use crate::theme::ThemeId;
@@ -25,6 +26,12 @@ pub struct AppState {
     /// Active lyric line font size (points). Inactive lines use size − 2.
     #[serde(default = "default_lyrics_font_size")]
     pub lyrics_font_size: f32,
+    /// Full DSP / EQ chain (restored on next launch).
+    #[serde(default)]
+    pub dsp: DspSettings,
+    /// Named EQ preset key (`flat` / `bass` / …); `None` if bands were edited manually.
+    #[serde(default)]
+    pub eq_preset: Option<String>,
     /// Last played track path (resume on next launch).
     #[serde(default)]
     pub last_track_path: Option<String>,

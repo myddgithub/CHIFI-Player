@@ -143,27 +143,49 @@ impl HiFiApp {
             .as_ref()
             .map(|s| ThemeId::from(s.theme))
             .unwrap_or(ThemeId::Black);
-        let (mut library, show_lyrics, viz_mode, lyrics_font_size, last_track_path, last_position_secs, mut dsd_mode) =
-            match saved {
-                Some(s) => (
-                    s.library,
-                    s.show_lyrics,
-                    s.viz_mode,
-                    s.lyrics_font_size.clamp(12.0, 36.0),
-                    s.last_track_path.map(PathBuf::from),
-                    s.last_position_secs.max(0.0),
-                    crate::engine::dsd_out::DsdOutputMode::from(s.dsd_mode),
-                ),
-                None => (
-                    Library::default(),
-                    true,
-                    VizModePersist::Spectrogram,
-                    15.0,
-                    None,
-                    0.0,
-                    crate::engine::dsd_out::DsdOutputMode::Pcm,
-                ),
-            };
+        let (
+            mut library,
+            show_lyrics,
+            viz_mode,
+            lyrics_font_size,
+            dsp,
+            eq_preset,
+            last_track_path,
+            last_position_secs,
+            mut dsd_mode,
+        ) = match saved {
+            Some(s) => (
+                s.library,
+                s.show_lyrics,
+                s.viz_mode,
+                s.lyrics_font_size.clamp(12.0, 36.0),
+                s.dsp,
+                s.eq_preset.as_deref().and_then(|k| match k {
+                    "flat" => Some("flat"),
+                    "bass" => Some("bass"),
+                    "rock" => Some("rock"),
+                    "vocal" => Some("vocal"),
+                    "classical" => Some("classical"),
+                    "jazz" => Some("jazz"),
+                    "pop" => Some("pop"),
+                    _ => None,
+                }),
+                s.last_track_path.map(PathBuf::from),
+                s.last_position_secs.max(0.0),
+                crate::engine::dsd_out::DsdOutputMode::from(s.dsd_mode),
+            ),
+            None => (
+                Library::default(),
+                true,
+                VizModePersist::Spectrogram,
+                15.0,
+                DspSettings::default(),
+                Some("flat"),
+                None,
+                0.0,
+                crate::engine::dsd_out::DsdOutputMode::Pcm,
+            ),
+        };
         // Stub builds cannot do ASIO native — avoid a persisted mode that used to
         // re-enumerate the registry on every click (felt like "nothing plays").
         if dsd_mode == crate::engine::dsd_out::DsdOutputMode::AsioNative
@@ -236,7 +258,6 @@ impl HiFiApp {
                 .ok();
             Some(rx)
         };
-        let dsp = DspSettings::default();
         engine.send(EngineCommand::SetDsdMode(dsd_mode));
         engine.send(EngineCommand::SetDsp(dsp.clone()));
 
@@ -311,7 +332,7 @@ impl HiFiApp {
             cover_decoded: HashMap::new(),
             right_tab: RightTab::Playlist,
             theme_id,
-            eq_preset: Some("flat"),
+            eq_preset,
             persist_dirty: false,
             lyrics: LyricsDoc::default(),
             lyrics_key: None,
@@ -350,6 +371,8 @@ impl HiFiApp {
             show_lyrics: self.show_lyrics,
             viz_mode: self.viz_mode,
             lyrics_font_size: self.lyrics_font_size,
+            dsp: self.dsp.clone(),
+            eq_preset: self.eq_preset.map(|s| s.to_string()),
             last_track_path: self
                 .last_track_path
                 .as_ref()
@@ -870,6 +893,7 @@ impl HiFiApp {
 
     fn apply_dsp(&mut self) {
         self.engine.send(EngineCommand::SetDsp(self.dsp.clone()));
+        self.mark_persist();
     }
 
     fn set_lang(&mut self, lang: Lang) {
@@ -1966,25 +1990,6 @@ impl eframe::App for HiFiApp {
                             .color(theme::TEXT_DIM())
                             .small(),
                     );
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(tr.t("app_subtitle"))
-                            .color(theme::TEXT_DIM())
-                            .small(),
-                    );
-                    ui.separator();
-                    if ui
-                        .selectable_label(self.lang == Lang::Zh, "中文")
-                        .clicked()
-                    {
-                        self.set_lang(Lang::Zh);
-                    }
-                    if ui
-                        .selectable_label(self.lang == Lang::En, "EN")
-                        .clicked()
-                    {
-                        self.set_lang(Lang::En);
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(tr.t("import_folder")).clicked() {
                             self.import_folder();

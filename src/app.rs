@@ -1798,6 +1798,10 @@ impl HiFiApp {
 
 impl eframe::App for HiFiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Taskbar button uses shell/.exe icons; re-apply once the HWND exists.
+        #[cfg(target_os = "windows")]
+        crate::win_icon::apply_exe_icons_to_window();
+
         // Apply CJK font when background read finishes (keeps first paint instant).
         if let Some(rx) = self.font_load_rx.take() {
             match rx.try_recv() {

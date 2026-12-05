@@ -11,6 +11,8 @@ mod lyrics;
 mod network;
 mod persist;
 mod theme;
+#[cfg(target_os = "windows")]
+mod win_icon;
 
 use app::HiFiApp;
 use engine::dsp::DspSettings;
@@ -47,6 +49,11 @@ fn load_app_icon() -> Option<eframe::egui::IconData> {
 fn main() -> eframe::Result<()> {
     let t0 = Instant::now();
     startup_log(&format!("=== start pid={} ===", std::process::id()));
+
+    // Before the first HWND: pin a stable AppUserModelID so the taskbar does not
+    // keep a generic icon cached against an older same-path build.
+    #[cfg(target_os = "windows")]
+    win_icon::set_app_user_model_id();
 
     let engine = match PlaybackEngine::start() {
         Ok(e) => e,

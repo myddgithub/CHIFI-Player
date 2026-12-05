@@ -10,6 +10,8 @@ HiFi Player · B 档（Windows / macOS）
 3. 若打了形如 hifi-player-v0.1.8 的 tag，也可在 Releases 页直接下载对应 zip。
 
 Windows 首次运行若出现 SmartScreen：「更多信息」→「仍要运行」。
+任务栏若仍显示通用图标（窗口预览里却有 E 标）：请用最新 zip 解压到新目录再运行；
+仍不对时，可结束 HiFiPlayer.exe 后重启一次「Windows 资源管理器」以刷新图标缓存。
 macOS：
 - 请按芯片选包：M 系列 → arm64；Intel → x86_64（不再提供 universal 单包）。
 - 若提示「已损坏，无法打开」：不是真坏，是隔离属性。终端执行：

@@ -82,6 +82,8 @@ pub struct HiFiApp {
     /// Library sidebar filter: all / favorites / folder.
     lib_filter: LibFilter,
     cover_textures: HashMap<PathBuf, egui::TextureHandle>,
+    /// App mark (E logo) — used on macOS where the title bar is traffic lights only.
+    app_logo: Option<egui::TextureHandle>,
     /// Tracks (audio paths) already probed with no art found.
     cover_miss: HashSet<PathBuf>,
     /// Image paths that failed to decode.
@@ -321,6 +323,7 @@ impl HiFiApp {
             duration_probe_inflight: HashSet::new(),
             lib_filter,
             cover_textures: HashMap::new(),
+            app_logo: None,
             cover_miss: HashSet::new(),
             cover_decode_miss: HashSet::new(),
             cover_resolve_inflight: HashSet::new(),
@@ -945,6 +948,20 @@ impl HiFiApp {
             }
             ctx.request_repaint();
         }
+    }
+
+    /// Lazy-load the E fidelity mark for in-app chrome (macOS brand strip).
+    fn app_logo_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        if let Some(tex) = self.app_logo.as_ref() {
+            return Some(tex.clone());
+        }
+        const PNG: &[u8] = include_bytes!("../assets/icon.png");
+        let img = image::load_from_memory(PNG).ok()?.into_rgba8();
+        let size = [img.width() as usize, img.height() as usize];
+        let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+        let tex = ctx.load_texture("app_logo_e", color, egui::TextureOptions::LINEAR);
+        self.app_logo = Some(tex.clone());
+        Some(tex)
     }
 
     fn cover_texture(
@@ -1973,26 +1990,71 @@ impl eframe::App for HiFiApp {
             .and_then(|p| self.cover_texture(ctx, p));
 
         // —— Top chrome ——
+        // macOS: native title bar is traffic lights only (no app glyph), so brand the
+        // content chrome with the E mark. Windows/Linux: taskbar/title already carry it.
+        let mac_brand = cfg!(target_os = "macos");
+        let top_h = if mac_brand { 44.0 } else { 36.0 };
+        let app_logo = if mac_brand {
+            self.app_logo_texture(ctx)
+        } else {
+            None
+        };
         egui::TopBottomPanel::top("top")
-            .exact_height(36.0)
+            .exact_height(top_h)
             .frame(
                 egui::Frame::none()
                     .fill(theme::BG_PANEL())
                     .stroke(egui::Stroke::new(1.0_f32, theme::BORDER()))
-                    .inner_margin(egui::Margin::symmetric(10.0, 6.0)),
+                    .inner_margin(egui::Margin::symmetric(10.0, if mac_brand { 8.0 } else { 6.0 })),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    // Window/taskbar already carries the E icon — skip a second mark here.
-                    ui.label(
-                        egui::RichText::new("HiFi Player")
-                            .color(theme::TEXT_BRIGHT())
-                            .strong(),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                            .color(theme::TEXT_DIM())
-                            .small(),
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width() * 0.45, ui.available_height()),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            if let Some(tex) = app_logo.as_ref() {
+                                let side = 28.0_f32;
+                                let logo_resp = ui.add(
+                                    egui::Image::new(tex)
+                                        .fit_to_exact_size(egui::vec2(side, side))
+                                        .rounding(egui::Rounding::same(6.0)),
+                                );
+                                logo_resp.on_hover_text("HiFi Player");
+                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.add_space(1.0);
+                                    ui.label(
+                                        egui::RichText::new("HiFi Player")
+                                            .color(theme::TEXT_BRIGHT())
+                                            .size(14.0)
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "v{}",
+                                            env!("CARGO_PKG_VERSION")
+                                        ))
+                                        .color(theme::TEXT_DIM())
+                                        .size(10.0),
+                                    );
+                                });
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("HiFi Player")
+                                        .color(theme::TEXT_BRIGHT())
+                                        .strong(),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "v{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .color(theme::TEXT_DIM())
+                                    .small(),
+                                );
+                            }
+                        },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button(tr.t("import_folder")).clicked() {

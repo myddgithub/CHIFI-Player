@@ -1,0 +1,57 @@
+# Create/update a GitHub Release from local dist/*.zip (no Actions minutes).
+# Prerequisites: gh auth login; pack scripts already produced zips.
+#
+#   pwsh ./packaging/pack-windows.ps1
+#   pwsh ./packaging/release-local.ps1
+#   pwsh ./packaging/release-local.ps1 -Tag hifi-player-v0.1.46
+
+param(
+    [string]$Tag = "",
+    [string]$Repo = "myddgithub/mypy"
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot
+Set-Location $Root
+
+$ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches.Groups[1].Value
+if (-not $ver) { throw "Cannot read version from Cargo.toml" }
+if (-not $Tag) { $Tag = "hifi-player-v$ver" }
+
+$zips = @(Get-ChildItem -Path dist -Filter "HiFiPlayer-*.zip" -ErrorAction SilentlyContinue)
+if ($zips.Count -eq 0) {
+    throw "No dist/HiFiPlayer-*.zip found. Run packaging\pack-windows.ps1 first."
+}
+
+Write-Host "==> tag $Tag"
+$existing = git tag -l $Tag
+if (-not $existing) {
+    git tag -a $Tag -m "hifi-player $ver (local release)"
+    git push origin $Tag
+} else {
+    Write-Host "    tag already exists locally"
+    git push origin $Tag 2>$null
+}
+
+$files = @($zips | ForEach-Object { $_.FullName })
+Write-Host "==> assets:"
+$files | ForEach-Object { Write-Host "    $_" }
+
+$notesArgs = @()
+if (Test-Path CHANGELOG.txt) {
+    $notesArgs = @("--notes-file", "CHANGELOG.txt")
+} else {
+    $notesArgs = @("--generate-notes")
+}
+
+gh release view $Tag --repo $Repo 2>$null | Out-Null
+if ($LASTEXITCODE -eq 0) {
+    Write-Host "==> release exists — uploading / replacing assets"
+    & gh release upload $Tag --repo $Repo --clobber @files
+} else {
+    Write-Host "==> creating release"
+    & gh release create $Tag --repo $Repo --title $Tag --verify-tag @notesArgs @files
+}
+
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Write-Host "==> OK  https://github.com/$Repo/releases/tag/$Tag"

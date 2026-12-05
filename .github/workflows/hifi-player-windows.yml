@@ -1,20 +1,15 @@
 name: HiFi Player Build
 
+# Local-first: packaging + Release 默认在本机完成（见 packaging/）。
+# 私有库跑 GitHub-hosted runner 会扣额度；因此不再在 push/tag 时自动构建。
+# 需要云端构建时：Actions → 本工作流 → Run workflow。
 on:
-  push:
-    branches:
-      - main
-      - cursor/hifi-player-windows-b-cfd3
-      - cursor/hifi-player-macos-cfd3
-    # No `paths` here: tag pushes on an existing SHA can have an empty path diff
-    # and would skip the job if filtered — releases need the tag trigger to always run.
-    tags:
-      - "hifi-player-v*"
-  pull_request:
-    paths:
-      - "音频播放器/hifi-player-windows/**"
-      - ".github/workflows/hifi-player-windows.yml"
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Also publish GitHub Release (needs a hifi-player-v* tag checked out)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -40,40 +35,9 @@ jobs:
           workspaces: 音频播放器/hifi-player-windows
           key: windows
 
-      - name: Build release
-        run: cargo build --release
-
-      - name: Stage package
+      - name: Build + pack zip
         shell: pwsh
-        run: |
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches.Groups[1].Value
-          if (-not $ver) { $ver = "0.0.0" }
-          $out = "dist/HiFiPlayer-windows-x64"
-          New-Item -ItemType Directory -Force -Path $out | Out-Null
-          Copy-Item "target/release/hifi_player.exe" "$out/HiFiPlayer.exe"
-          Copy-Item "构建说明.txt" "$out/使用说明.txt"
-          if (Test-Path "CHANGELOG.txt") {
-            Copy-Item "CHANGELOG.txt" "$out/CHANGELOG.txt"
-          }
-          if (Test-Path "assets/icon.ico") {
-            Copy-Item "assets/icon.ico" "$out/HiFiPlayer.ico"
-          }
-          if (Test-Path "assets/icon.png") {
-            Copy-Item "assets/icon.png" "$out/HiFiPlayer.png"
-          }
-          @"
-          HiFi Player v$ver (Windows x64)
-          ===============================
-          双击 HiFiPlayer.exe 即可运行，无需安装 Rust。
-          首次运行若被 Windows SmartScreen 拦截：更多信息 → 仍要运行。
-
-          资料库保存在 %APPDATA%\HiFiPlayer\
-          UPnP 缓存：%APPDATA%\HiFiPlayer\upnp-cache\
-
-          详见 使用说明.txt 与 CHANGELOG.txt。
-          打 tag（例：hifi-player-v$ver）会自动发 GitHub Release。
-          "@ | Set-Content -Encoding UTF8 "$out/README.txt"
-          Compress-Archive -Path $out -DestinationPath "dist/HiFiPlayer-windows-x64.zip" -Force
+        run: ./packaging/pack-windows.ps1
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -83,11 +47,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-  # Separate arm64 / Intel .app zips (no lipo). macos-latest; if the runner pool
-  # cancels again, release still publishes Windows (see soft mac downloads below).
   build-macos:
     name: Build macOS arm64 + Intel apps
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/hifi-player-')
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -99,92 +60,10 @@ jobs:
         with:
           workspaces: 音频播放器/hifi-player-windows
           key: macos-split-arch
-      - name: Build arm64 + x86_64
+      - name: Build + pack zips
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: |
-          set -euo pipefail
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
-      - name: Stage separate .app zips
-        shell: bash
-        run: |
-          set -euo pipefail
-          ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
-          ver=${ver:-0.0.0}
-
-          make_icns() {
-            local dest="$1"
-            mkdir -p "$dest"
-            if [[ -d assets/icon.iconset ]]; then
-              iconutil -c icns assets/icon.iconset -o "$dest/AppIcon.icns"
-            elif [[ -f assets/icon-512.png ]]; then
-              tmpicon=$(mktemp -d)
-              mkdir -p "$tmpicon/AppIcon.iconset"
-              sips -z 512 512 assets/icon-512.png --out "$tmpicon/AppIcon.iconset/icon_512x512.png" >/dev/null
-              sips -z 256 256 assets/icon-512.png --out "$tmpicon/AppIcon.iconset/icon_256x256.png" >/dev/null
-              iconutil -c icns "$tmpicon/AppIcon.iconset" -o "$dest/AppIcon.icns"
-              rm -rf "$tmpicon"
-            fi
-          }
-
-          package_one() {
-            local target="$1" zip_name="$2" arch_label="$3"
-            local bin="target/${target}/release/hifi_player"
-            test -f "$bin"
-            file "$bin" || true
-            local app="dist/${zip_name}/HiFiPlayer.app"
-            rm -rf "dist/${zip_name}"
-            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-            cp "$bin" "$app/Contents/MacOS/HiFiPlayer"
-            chmod +x "$app/Contents/MacOS/HiFiPlayer"
-            make_icns "$app/Contents/Resources"
-            cp 构建说明.txt "dist/${zip_name}/使用说明.txt"
-            if [[ -f CHANGELOG.txt ]]; then cp CHANGELOG.txt "dist/${zip_name}/CHANGELOG.txt"; fi
-            cat > "$app/Contents/Info.plist" <<PLIST
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-            <key>CFBundleExecutable</key><string>HiFiPlayer</string>
-            <key>CFBundleIdentifier</key><string>com.hifiplayer.app</string>
-            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-            <key>CFBundleName</key><string>HiFi Player</string>
-            <key>CFBundleDisplayName</key><string>HiFi Player</string>
-            <key>CFBundleIconFile</key><string>AppIcon</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>${ver}</string>
-            <key>CFBundleVersion</key><string>${ver}</string>
-            <key>LSMinimumSystemVersion</key><string>11.0</string>
-            <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
-            <key>NSHighResolutionCapable</key><true/>
-            <key>NSHumanReadableCopyright</key><string>Copyright © HiFi Player</string>
-          </dict>
-          </plist>
-          PLIST
-            sed -i.bak 's/^          //' "$app/Contents/Info.plist" && rm -f "$app/Contents/Info.plist.bak"
-            plutil -lint "$app/Contents/Info.plist"
-            codesign --force --deep --sign - "$app"
-            codesign --verify --verbose=2 "$app" || true
-            xattr -cr "$app" || true
-            cat > "dist/${zip_name}/README.txt" <<EOF
-          HiFi Player v${ver} (macOS ${arch_label})
-          =========================================
-          请下载与本机芯片匹配的包：Apple Silicon 用 arm64，Intel 用 x86_64。
-          1. 解压后打开 HiFiPlayer.app
-          2. 若提示「已损坏」：xattr -cr ~/Downloads/${zip_name}/HiFiPlayer.app
-          3. 若提示身份不明：系统设置 → 隐私与安全性 → 仍要打开
-
-          资料库：~/Library/Application Support/HiFiPlayer/
-          详见 使用说明.txt 与 CHANGELOG.txt。
-          EOF
-            sed -i.bak 's/^          //' "dist/${zip_name}/README.txt" && rm -f "dist/${zip_name}/README.txt.bak"
-            ( cd dist && ditto -c -k --sequesterRsrc --keepParent "${zip_name}" "${zip_name}.zip" )
-          }
-
-          package_one aarch64-apple-darwin HiFiPlayer-macos-arm64 "Apple Silicon / arm64"
-          package_one x86_64-apple-darwin HiFiPlayer-macos-x86_64 "Intel / x86_64"
+        run: ./packaging/pack-macos.sh --all
       - uses: actions/upload-artifact@v4
         with:
           name: HiFiPlayer-macos-arm64
@@ -201,10 +80,9 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [build-windows, build-macos]
-    # Always ship Windows if it built; attach macOS zips when that job succeeded.
     if: >-
       always()
-      && startsWith(github.ref, 'refs/tags/hifi-player-')
+      && inputs.publish_release
       && needs.build-windows.result == 'success'
     runs-on: ubuntu-latest
     steps:
@@ -226,9 +104,19 @@ jobs:
       - name: List release assets
         working-directory: ${{ github.workspace }}
         run: ls -la release-assets
+      - name: Resolve tag
+        id: tag
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/hifi-player-* ]]; then
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "音频播放器/hifi-player-windows/Cargo.toml" | head -1)
+            echo "name=hifi-player-v${ver}" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
         with:
-          # Paths are from repo root (not the job default working-directory).
+          tag_name: ${{ steps.tag.outputs.name }}
           files: release-assets/*.zip
           body_path: 音频播放器/hifi-player-windows/CHANGELOG.txt
           generate_release_notes: true

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Create/update a GitHub Release from local dist/*.zip (no Actions minutes).
+#   ./packaging/pack-macos.sh
+#   ./packaging/release-local.sh
+#   ./packaging/release-local.sh hifi-player-v0.1.46
+
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+REPO="${REPO:-myddgithub/mypy}"
+ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+ver=${ver:-0.0.0}
+TAG="${1:-hifi-player-v${ver}}"
+
+shopt -s nullglob
+zips=(dist/HiFiPlayer-*.zip)
+if [[ ${#zips[@]} -eq 0 ]]; then
+  echo "No dist/HiFiPlayer-*.zip — run ./packaging/pack-macos.sh (or pack-windows) first" >&2
+  exit 1
+fi
+
+echo "==> tag $TAG"
+if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+  git tag -a "$TAG" -m "hifi-player ${ver} (local release)"
+fi
+git push origin "$TAG" || true
+
+notes_args=(--generate-notes)
+if [[ -f CHANGELOG.txt ]]; then
+  notes_args=(--notes-file CHANGELOG.txt)
+fi
+
+echo "==> assets: ${zips[*]}"
+if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+  echo "==> release exists — uploading / replacing assets"
+  gh release upload "$TAG" --repo "$REPO" --clobber "${zips[@]}"
+else
+  echo "==> creating release"
+  gh release create "$TAG" --repo "$REPO" --title "$TAG" --verify-tag "${notes_args[@]}" "${zips[@]}"
+fi
+
+echo "==> OK  https://github.com/${REPO}/releases/tag/${TAG}"

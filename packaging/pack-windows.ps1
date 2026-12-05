@@ -1,0 +1,63 @@
+# Build + zip HiFi Player for Windows (local, no GitHub Actions).
+# Run from anywhere:
+#   pwsh ./packaging/pack-windows.ps1
+# Optional:
+#   pwsh ./packaging/pack-windows.ps1 -SkipBuild
+#   pwsh ./packaging/pack-windows.ps1 -Features asio
+
+param(
+    [switch]$SkipBuild,
+    [string]$Features = ""
+)
+
+$ErrorActionPreference = "Stop"
+$Root = Split-Path -Parent $PSScriptRoot
+Set-Location $Root
+
+$ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches.Groups[1].Value
+if (-not $ver) { $ver = "0.0.0" }
+
+if (-not $SkipBuild) {
+    Write-Host "==> cargo build --release $Features"
+    if ($Features) {
+        cargo build --release --features $Features
+    } else {
+        cargo build --release
+    }
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+$exe = "target/release/hifi_player.exe"
+if (-not (Test-Path $exe)) {
+    Write-Error "Missing $exe — build first or drop -SkipBuild"
+}
+
+$out = "dist/HiFiPlayer-windows-x64"
+Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $out | Out-Null
+Copy-Item $exe "$out/HiFiPlayer.exe"
+Copy-Item "构建说明.txt" "$out/使用说明.txt"
+if (Test-Path "CHANGELOG.txt") { Copy-Item "CHANGELOG.txt" "$out/CHANGELOG.txt" }
+if (Test-Path "assets/icon.ico") { Copy-Item "assets/icon.ico" "$out/HiFiPlayer.ico" }
+if (Test-Path "assets/icon.png") { Copy-Item "assets/icon.png" "$out/HiFiPlayer.png" }
+
+@"
+HiFi Player v$ver (Windows x64)
+===============================
+双击 HiFiPlayer.exe 即可运行，无需安装 Rust。
+首次运行若被 Windows SmartScreen 拦截：更多信息 → 仍要运行。
+
+资料库保存在 %APPDATA%\HiFiPlayer\
+UPnP 缓存：%APPDATA%\HiFiPlayer\upnp-cache\
+
+详见 使用说明.txt 与 CHANGELOG.txt。
+本机打包：.\packaging\pack-windows.ps1
+发版：.\packaging\release-local.ps1
+"@ | Set-Content -Encoding UTF8 "$out/README.txt"
+
+New-Item -ItemType Directory -Force -Path dist | Out-Null
+$zip = "dist/HiFiPlayer-windows-x64.zip"
+if (Test-Path $zip) { Remove-Item -Force $zip }
+Compress-Archive -Path $out -DestinationPath $zip -Force
+Write-Host "==> OK  $zip  (v$ver)"
+Write-Host "    解压后运行: $out\HiFiPlayer.exe"

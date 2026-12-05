@@ -1,113 +1,82 @@
-HiFi Player · B 档（Windows / macOS）
-====================================
+HiFi Player · B 档（Windows / macOS）· 本机优先
+===============================================
 
-一、普通使用（推荐：不用装任何开发工具）
-----------------------------------------
-1. 打开仓库 GitHub → Actions →「HiFi Player Build」
-2. 选最新成功的一次运行 → Artifacts：
-   - Windows：HiFiPlayer-windows-x64 → 解压后双击 HiFiPlayer.exe
-   - macOS：分别下载 HiFiPlayer-macos-arm64（Apple Silicon）或 HiFiPlayer-macos-x86_64（Intel）
-3. 若打了形如 hifi-player-v0.1.8 的 tag，也可在 Releases 页直接下载对应 zip。
+一、本机使用（推荐：不依赖 GitHub Actions）
+------------------------------------------
+需要：Rust (https://rustup.rs)
+- Windows：Visual Studio Build Tools（「使用 C++ 的桌面开发」）
+- macOS：Xcode Command Line Tools（xcode-select --install）
 
-Windows 首次运行若出现 SmartScreen：「更多信息」→「仍要运行」。
-任务栏若仍显示通用图标（窗口预览里却有 E 标）：请用最新 zip 解压到新目录再运行；
-仍不对时，可结束 HiFiPlayer.exe 后重启一次「Windows 资源管理器」以刷新图标缓存。
-macOS：Dock 用 .icns；窗口左上角是系统三色点，E logo 改在内容区顶栏左侧展示。
+  cd 音频播放器/hifi-player-windows
+
+日常运行：
+  cargo run --release
+
+打 zip（与原先 CI 产物同结构）：
+  Windows PowerShell：
+    .\packaging\pack-windows.ps1
+    → dist\HiFiPlayer-windows-x64.zip
+  macOS：
+    ./packaging/pack-macos.sh          # 只打本机芯片
+    ./packaging/pack-macos.sh --all    # arm64 + Intel（较慢）
+    → dist/HiFiPlayer-macos-*.zip
+
+发 GitHub Release（本机 gh，不扣 Actions 额度）：
+  先 gh auth login（一次性）
+  Windows：.\packaging\release-local.ps1
+  macOS：  ./packaging/release-local.sh
+  （会按 Cargo.toml 版本打 tag hifi-player-v* 并上传 dist 里的 zip）
+
+可选 MSI / 签名（仅 Windows）：
+  .\packaging\build-msi.ps1
+  .\packaging\sign.ps1 -Path <exe或msi> [-PfxPath …]
+
+
+二、用现成 zip（别人本机或手动 Actions 打好的）
+----------------------------------------------
+解压后：
+- Windows：双击 HiFiPlayer.exe
+- macOS：打开对应芯片的 HiFiPlayer.app（M 系列 → arm64；Intel → x86_64）
+
+Windows 首次若出现 SmartScreen：「更多信息」→「仍要运行」。
+任务栏若仍是通用图标：解压到新文件夹再开；或重启「Windows 资源管理器」。
 macOS：
-- 请按芯片选包：M 系列 → arm64；Intel → x86_64（不再提供 universal 单包）。
-- 若提示「已损坏，无法打开」：不是真坏，是隔离属性。终端执行：
-    xattr -cr /你的解压路径/HiFiPlayer.app
-  然后再双击打开（已做 ad-hoc 签名，多数情况可直接开）。
+- Dock 用 .icns；窗口左上角是系统三色点，E logo 在内容区顶栏左侧。
+- 若提示「已损坏」：xattr -cr /你的解压路径/HiFiPlayer.app
 - 若提示「无法验证开发者」：系统设置 → 隐私与安全性 → 仍要打开。
 
 平台差异：
 - Windows：WASAPI 共享；可选 DoP 独占 / ASIO（需本机 SDK 编译）
-- macOS：CoreAudio 共享输出；DSD 一律转 PCM（无 DoP / ASIO）
+- macOS：CoreAudio 共享；DSD 一律转 PCM（无 DoP / ASIO）
 - 资料库：Windows → %APPDATA%\HiFiPlayer\ ；macOS → ~/Library/Application Support/HiFiPlayer/
 
-用法：顶部可切换「中文 / EN」；导入文件或文件夹后播放。
-左侧可按文件夹层级展开/点选目录；封面自动读取文件夹内
-cover.jpg 等图片，或从音轨内嵌图片提取。
-支持 DSF/DFF（DSD→PCM）与 SACD ISO（立体声区曲目展开）。
-封面下方有播放进度条与能量条（类似 foobar2000）。
-播放列表分列：序号 / 标题（居左）/ 艺人 / 喜好；三栏始终各占 1/3。
-中央封面铺满上方；波形/能量/歌词固定在下方并横向拉满。
-EQ 预设选中为高亮色、未选中为面板底色。默认窗口 1440×900。
-底部播放控件与设备名分行，避免重叠。
-导入的资料库、星级与主题/语言会保存到 %APPDATA%\HiFiPlayer\library.json，
-下次启动自动恢复（已删除的文件会从列表中剔除）。
-中文曲名依赖系统字体：
-- Windows：微软雅黑 / 黑体等
-- macOS：STHeiti / 宋体 / 冬青黑体等（后台加载；设置页可看「已加载中文字体」）
+
+三、云端构建（可选，会扣私有库 Actions 额度）
+----------------------------------------------
+默认已关闭 push/tag 自动构建，避免意外扣费。
+需要时：GitHub → Actions →「HiFi Player Build」→ Run workflow
+可勾选「Also publish GitHub Release」。
 
 
-二、自己从源码编译（仅开发者需要）
---------------------------------
-需要：Rust (https://rustup.rs)
-- Windows：另需 Visual Studio Build Tools（C++ 桌面开发）
-- macOS：Xcode Command Line Tools（xcode-select --install）
-
-  cd 音频播放器/hifi-player-windows
-  cargo run --release
-
-产物：
-- Windows：target/release/hifi_player.exe
-- macOS：target/release/hifi_player（可用 CI 同款脚本打成 .app）
-
-
-二-B、本机 ASIO 编译（可选，CI 不做）
-------------------------------------
-你的 SDK 路径（已确认可用时请指向含 common\asio.h 的根目录）：
-
-  D:\SDKs\ASIO-SDK_2.3.4
-  压缩包备份：D:\SDKs\ASIO-SDK_2.3.4_2025-10-15.zip
-
-另需安装 LLVM，并设置 LIBCLANG_PATH（例：C:\Program Files\LLVM\bin）。
-
-PowerShell：
+四、本机 ASIO（可选）
+--------------------
+SDK 示例：D:\SDKs\ASIO-SDK_2.3.4（需含 common\asio.h）
+另需 LLVM，设置 LIBCLANG_PATH。
 
   $env:CPAL_ASIO_DIR = "D:\SDKs\ASIO-SDK_2.3.4"
-  # 可选：$env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
   cd 音频播放器\hifi-player-windows
   .\build-asio.ps1
   # 或：cargo build --release --features asio
-
-产物同样在 target\release\hifi_player.exe，启动时优先走 ASIO 主机；
-失败则回退默认共享输出。DSD 仍可用设置里的 DoP。
-
-ASIO 原生 1-bit（设置项「ASIO 原生 1-bit」）：
-  build.rs 在找到 asio.h 时编译 native/asio_dsd_shim.cpp（ASIOFuture DSD）。
-  成功则引擎直出 1-bit；失败或无 SDK 时回退 DoP。
-  若 ASIOStart 因缺 bufferSwitch 失败，需按 SDK host 样例补全 shim 回调。
+  # 打包：.\packaging\pack-windows.ps1 -Features asio
 
 
-三、能力说明（B 档）
+五、能力说明（B 档）
 --------------------
-本地资料库 + float32 DSP。
-- Windows：共享/独占输出探测；DSD 可选 DoP（WASAPI 独占）或 ASIO（需 SDK）。
-- macOS：CoreAudio 共享；DSD 一律转 PCM。
-无缝播放：PCM 顺序/单曲循环/列表循环预解码下一曲；随机与 DoP 仍曲间切换。
-曲目探测：时长 / 采样率 / 声道 / 位深（含 DSD 1-bit）。
-
-
-四、功能清单（进阶）
---------------------
-1. ASIO 原生 1-bit（仅 Windows）：build-asio.ps1 + SDK → 设置选「ASIO 原生」
-2. AutoEq：设置 → DSP「导入 AutoEq」
-3. UPnP：设置 → 扫描 → MediaServer 浏览 → 缓存播放
-4. 快捷键 / 拖放入库 / ReplayGain（DSP 页）/ 系统媒体键（SMTC·Now Playing）
-5. 发行：CI Windows + macOS zip / tag Release；本机 MSI + 签名见下
-
-
-五、发版（zip / GitHub Release / MSI / 签名）
---------------------------------------------
-1. Actions「HiFi Player Build」→ Artifacts（Windows + macOS arm64 / x86_64 zip）
-2. Tag：git tag hifi-player-v0.1.18 && git push origin hifi-player-v0.1.18 → 自动 Release
-3. MSI（本机 WiX 3，仅 Windows）：.\packaging\build-msi.ps1
-4. 签名（本机 SDK signtool，仅 Windows）：.\packaging\sign.ps1 -Path <exe或msi> [-PfxPath …]
+本地资料库 + float32 DSP；快捷键 / 拖放入库 / ReplayGain / 系统媒体键。
+无缝：PCM 顺序/单曲/列表循环预加载；随机与 DoP 仍曲间切换。
+进阶：AutoEq 导入、UPnP 浏览缓存、ASIO 原生 1-bit（本机 SDK）。
 
 
 六、与网页版关系
 ----------------
-同目录上层的「高保真音频播放器.html」仍可双击用浏览器打开，零安装试用交互。
-本 exe 才是原生听感路线。
+同目录上层「高保真音频播放器.html」可浏览器试用交互；本 exe/.app 才是原生听感路线。

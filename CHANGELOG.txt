@@ -1,6 +1,13 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.47
+------
+- 发版改为「本机优先」，避免私有库 Actions 扣费
+  · packaging/pack-windows.ps1、pack-macos.sh 本机打 zip
+  · packaging/release-local.ps1 / .sh 本机用 gh 上传 Release
+  · CI 仅保留手动 Run workflow（默认不再 push/tag 自动构建）
+
 0.1.46
 ------
 - B 档打磨：快捷键 / 拖放入库 / ReplayGain / 系统媒体键

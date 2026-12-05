@@ -2882,12 +2882,6 @@ impl eframe::App for HiFiApp {
                                         13.0,
                                         false,
                                     );
-                                    ui.interact(
-                                        title_rect,
-                                        row_id.with("title"),
-                                        egui::Sense::hover(),
-                                    )
-                                    .on_hover_text(&title);
                                     x += title_w + gap;
                                     ui.painter().vline(
                                         x - gap * 0.5,
@@ -2905,12 +2899,6 @@ impl eframe::App for HiFiApp {
                                         12.0,
                                         false,
                                     );
-                                    ui.interact(
-                                        artist_rect,
-                                        row_id.with("artist"),
-                                        egui::Sense::hover(),
-                                    )
-                                    .on_hover_text(&artist);
                                     x += artist_w + gap;
                                     ui.painter().vline(
                                         x - gap * 0.5,
@@ -3004,6 +2992,23 @@ impl eframe::App for HiFiApp {
                                         .unwrap_or(false);
                                     if row_resp.clicked() && !star_clicked && !click_on_stars {
                                         play_clicked = Some(idx);
+                                    }
+
+                                    // Full-row Sense::click steals `hovered` from child hover
+                                    // interacts, so title/artist tooltips must hang off the row.
+                                    // Only show when the cell text is actually clipped.
+                                    if row_resp.hovered() || row_resp.contains_pointer() {
+                                        if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                                            if title_rect.contains(pos)
+                                                && text_wider_than(ui, &title, 13.0, title_w - 4.0)
+                                            {
+                                                row_resp.show_tooltip_text(&title);
+                                            } else if artist_rect.contains(pos)
+                                                && text_wider_than(ui, &artist, 12.0, artist_w - 4.0)
+                                            {
+                                                row_resp.show_tooltip_text(&artist);
+                                            }
+                                        }
                                     }
                                 }
                             });
@@ -3714,6 +3719,20 @@ fn shorten(s: &str, n: usize) -> String {
 
 fn paths_eq(a: &Path, b: &Path) -> bool {
     a == b || a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// True when laying out `text` at `size` would exceed `max_w` (playlist cell clip).
+fn text_wider_than(ui: &egui::Ui, text: &str, size: f32, max_w: f32) -> bool {
+    if max_w <= 1.0 || text.is_empty() {
+        return false;
+    }
+    let font = egui::FontId::proportional(size);
+    let w = ui.fonts(|f| {
+        f.layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE)
+            .size()
+            .x
+    });
+    w > max_w
 }
 
 /// True when `ancestor` is a strict parent path of `descendant` (not equal).

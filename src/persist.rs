@@ -41,6 +41,9 @@ pub struct AppState {
     pub last_position_secs: f64,
     #[serde(default)]
     pub dsd_mode: DsdModePersist,
+    /// Render endpoint name. Empty follows the OS default. Not a hotplug watch.
+    #[serde(default)]
+    pub output_device: String,
     /// Per-track lyrics timeline offset in seconds (keyed by `lyrics::track_key`).
     /// Positive = lyrics earlier (向前); negative = lyrics later (向后).
     #[serde(default)]

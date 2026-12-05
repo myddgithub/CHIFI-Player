@@ -17,11 +17,14 @@ pub struct OpenedInfo {
     pub device_name: String,
     pub exclusive: bool,
     pub backend: String,
+    pub fell_back: bool,
 }
 
 pub enum OutputRequest {
     Open {
         buffer: Arc<Mutex<SharedBuffer>>,
+        /// Empty means the OS default render endpoint.
+        preferred_name: Option<String>,
         reply: Sender<Result<OpenedInfo, String>>,
     },
     Close {
@@ -55,6 +58,7 @@ impl OutputWorker {
     pub fn open_timeout(
         &self,
         buffer: Arc<Mutex<SharedBuffer>>,
+        preferred_name: Option<String>,
         timeout: Duration,
     ) -> Result<OpenedInfo, String> {
         // Drop any previous stream first so the device is released.
@@ -65,6 +69,7 @@ impl OutputWorker {
             .tx
             .send(OutputRequest::Open {
                 buffer,
+                preferred_name,
                 reply: r_tx,
             })
             .is_err()
@@ -98,11 +103,15 @@ fn output_loop(rx: Receiver<OutputRequest>) {
                 hold = None;
                 let _ = reply.send(());
             }
-            OutputRequest::Open { buffer, reply } => {
+            OutputRequest::Open {
+                buffer,
+                preferred_name,
+                reply,
+            } => {
                 hold = None;
                 // Brief settle after close — some WASAPI stacks need it.
                 thread::sleep(Duration::from_millis(80));
-                let result = match OutputDevice::start_shared(buffer) {
+                let result = match OutputDevice::start_shared(buffer, preferred_name.as_deref()) {
                     Ok(o) => {
                         let info = OpenedInfo {
                             sample_rate: o.sample_rate,
@@ -110,6 +119,7 @@ fn output_loop(rx: Receiver<OutputRequest>) {
                             device_name: o.device_name.clone(),
                             exclusive: o.exclusive,
                             backend: o.backend.clone(),
+                            fell_back: o.fell_back,
                         };
                         hold = Some(o);
                         Ok(info)

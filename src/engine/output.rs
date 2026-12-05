@@ -52,11 +52,14 @@ pub struct OutputDevice {
     pub exclusive: bool,
     /// "ASIO" | "Shared" | …
     pub backend: String,
+    /// Preference was set but no endpoint had that name, so the OS default was opened.
+    pub fell_back: bool,
 }
 
 impl OutputDevice {
     /// Prefer ASIO when compiled with `--features asio`, else WASAPI/shared default host.
-    pub fn start_shared(buffer: Arc<Mutex<SharedBuffer>>) -> Result<Self> {
+    /// `preferred` is a render-endpoint name. Empty / missing falls back to the OS default.
+    pub fn start_shared(buffer: Arc<Mutex<SharedBuffer>>, preferred: Option<&str>) -> Result<Self> {
         #[cfg(all(windows, feature = "asio"))]
         {
             match Self::start_asio(buffer.clone()) {
@@ -71,14 +74,14 @@ impl OutputDevice {
         } else {
             "Shared"
         };
-        Self::start_host(cpal::default_host(), buffer, backend, false)
+        Self::start_host(cpal::default_host(), buffer, backend, false, preferred)
     }
 
     #[cfg(all(windows, feature = "asio"))]
     fn start_asio(buffer: Arc<Mutex<SharedBuffer>>) -> Result<Self> {
         let host = cpal::host_from_id(cpal::HostId::Asio)
             .map_err(|e| anyhow!("ASIO host: {e}"))?;
-        Self::start_host(host, buffer, "ASIO", true)
+        Self::start_host(host, buffer, "ASIO", true, None)
     }
 
     fn start_host(
@@ -86,10 +89,9 @@ impl OutputDevice {
         buffer: Arc<Mutex<SharedBuffer>>,
         backend: &str,
         exclusive: bool,
+        preferred: Option<&str>,
     ) -> Result<Self> {
-        let device = host
-            .default_output_device()
-            .or_else(|| host.output_devices().ok().and_then(|mut d| d.next()))
+        let (device, fell_back) = pick_device(&host, preferred)
             .ok_or_else(|| anyhow!("no output device on {backend}"))?;
         let name = device.name().unwrap_or_else(|_| backend.into());
         let config = device.default_output_config().context("output config")?;
@@ -97,7 +99,10 @@ impl OutputDevice {
         let channels = config.channels();
         let stream_ok = {
             let mut b = buffer.lock();
+            // Reopen must keep volume / EQ. A fresh chain would snap back to defaults.
+            let settings = b.dsp.settings().clone();
             b.dsp = DspChain::new(sample_rate as f32);
+            b.dsp.set_settings(settings);
             b.stream_ok.store(true, Ordering::SeqCst);
             b.stream_ok.clone()
         };
@@ -129,8 +134,35 @@ impl OutputDevice {
             device_name: name,
             exclusive,
             backend: backend.into(),
+            fell_back,
         })
     }
+}
+
+/// `(device, fell_back)`. `fell_back` is true when a non-empty preference missed the list.
+fn pick_device(host: &cpal::Host, preferred: Option<&str>) -> Option<(cpal::Device, bool)> {
+    let mut named: Vec<(String, cpal::Device)> = host
+        .output_devices()
+        .map(|devs| {
+            devs.filter_map(|d| {
+                let name = d.name().ok()?;
+                Some((name, d))
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    let names: Vec<String> = named.iter().map(|(n, _)| n.clone()).collect();
+    if let Some(want) = resolve_output_name(&names, preferred) {
+        if let Some(idx) = named.iter().position(|(n, _)| n == &want) {
+            let (_, device) = named.swap_remove(idx);
+            return Some((device, false));
+        }
+    }
+    let want_set = preferred.map(str::trim).is_some_and(|s| !s.is_empty());
+    let device = host
+        .default_output_device()
+        .or_else(|| named.into_iter().next().map(|(_, d)| d))?;
+    Some((device, want_set))
 }
 
 fn build_stream<T>(
@@ -241,13 +273,50 @@ impl FromSampleLocal for u16 {
     }
 }
 
+/// OS render endpoints already exposed to the default host (WASAPI / CoreAudio).
+/// No separate Bluetooth inquiry — a paired headset shows up here only after the OS lists it.
 pub fn list_output_devices() -> Vec<String> {
     let host = cpal::default_host();
-    host.output_devices()
-        .map(|devs| {
-            devs.filter_map(|d| d.name().ok()).collect()
-        })
-        .unwrap_or_default()
+    let mut names: Vec<String> = host
+        .output_devices()
+        .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
+        .unwrap_or_default();
+    names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    names.dedup();
+    names
+}
+
+/// Exact list entry for `preferred`, ignoring ASCII case and surrounding space.
+/// Empty preference means "OS default" and returns `None`.
+pub fn resolve_output_name(names: &[String], preferred: Option<&str>) -> Option<String> {
+    let want = preferred.map(str::trim).filter(|s| !s.is_empty())?;
+    names
+        .iter()
+        .find(|n| n.eq_ignore_ascii_case(want))
+        .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_output_name;
+
+    fn names() -> Vec<String> {
+        vec!["Speakers (Realtek)".into(), "DELL U2722D".into()]
+    }
+
+    #[test]
+    fn empty_preference_is_os_default() {
+        assert!(resolve_output_name(&names(), None).is_none());
+        assert!(resolve_output_name(&names(), Some("  ")).is_none());
+        assert!(resolve_output_name(&names(), Some("")).is_none());
+    }
+
+    #[test]
+    fn match_ignores_case_and_keeps_listed_spelling() {
+        let hit = resolve_output_name(&names(), Some(" dell u2722d ")).unwrap();
+        assert_eq!(hit, "DELL U2722D");
+        assert!(resolve_output_name(&names(), Some("Headphones")).is_none());
+    }
 }
 
 /// Whether this binary was built with `--features asio`.

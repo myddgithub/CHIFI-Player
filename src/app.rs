@@ -80,6 +80,10 @@ pub struct HiFiApp {
     font_load_rx: Option<FontLoadRx>,
     /// Cached ASIO registry / cpal device names (settings panel; avoid per-frame enum).
     asio_cache: Option<(Vec<String>, Vec<crate::engine::dsd_out::AsioDriverInfo>)>,
+    /// Empty follows the OS default render endpoint. Persisted. Not updated on plug events.
+    output_device: String,
+    output_dev_names: Option<Vec<String>>,
+    output_dev_rx: Option<mpsc::Receiver<Vec<String>>>,
     /// Background library prune (drop missing files without blocking startup).
     library_prune_rx: Option<mpsc::Receiver<Library>>,
     /// Background metadata probe: track index → duration/sample-rate/channels.
@@ -176,6 +180,10 @@ impl HiFiApp {
             .as_ref()
             .map(|s| ThemeId::from(s.theme))
             .unwrap_or(ThemeId::Black);
+        let output_device = saved
+            .as_ref()
+            .map(|s| s.output_device.trim().to_string())
+            .unwrap_or_default();
         let (
             mut library,
             show_lyrics,
@@ -299,6 +307,9 @@ impl HiFiApp {
         };
         engine.send(EngineCommand::SetDsdMode(dsd_mode));
         engine.send(EngineCommand::SetDsp(dsp.clone()));
+        if !output_device.is_empty() {
+            engine.send(EngineCommand::SetOutputDevice(Some(output_device.clone())));
+        }
 
         // Resume last track (paused at last position) when still in the library.
         let mut selected = None;
@@ -360,6 +371,9 @@ impl HiFiApp {
             font_status,
             font_load_rx,
             asio_cache: None,
+            output_device,
+            output_dev_names: None,
+            output_dev_rx: None,
             library_prune_rx,
             duration_probe_rx,
             duration_probe_tx,
@@ -437,6 +451,7 @@ impl HiFiApp {
                 .map(|p| p.to_string_lossy().into_owned()),
             last_position_secs: self.last_position_secs,
             dsd_mode: self.dsd_mode.into(),
+            output_device: self.output_device.clone(),
             lyrics_offsets: self.lyrics_offsets.clone(),
         };
         if let Err(e) = persist::save(&state) {
@@ -2217,6 +2232,56 @@ impl HiFiApp {
         }
     }
 
+    fn set_output_device(&mut self, name: String) {
+        self.output_device = name.trim().to_string();
+        let pref = if self.output_device.is_empty() {
+            None
+        } else {
+            Some(self.output_device.clone())
+        };
+        self.engine.send(EngineCommand::SetOutputDevice(pref));
+        self.mark_persist();
+        self.status_line = if self.output_device.is_empty() {
+            self.tr().t("output_default")
+        } else {
+            self.tr().tf("output_switched", &self.output_device)
+        };
+    }
+
+    fn refresh_output_devices(&mut self) {
+        self.output_dev_names = None;
+        self.output_dev_rx = None;
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("hifi-outdev".into())
+            .spawn(move || {
+                let _ = tx.send(crate::engine::output::list_output_devices());
+            });
+        self.output_dev_rx = Some(rx);
+    }
+
+    fn poll_output_device_list(&mut self) {
+        let msg = {
+            let Some(rx) = self.output_dev_rx.as_ref() else {
+                return;
+            };
+            rx.try_recv()
+        };
+        match msg {
+            Ok(names) => {
+                self.output_dev_names = Some(names);
+                self.output_dev_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.output_dev_rx = None;
+                if self.output_dev_names.is_none() {
+                    self.output_dev_names = Some(Vec::new());
+                }
+            }
+        }
+    }
+
     fn draw_settings_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -2298,6 +2363,52 @@ impl HiFiApp {
 
             ui.separator();
             ui.label(bright(&tr.t("output")));
+            ui.label(
+                egui::RichText::new(tr.t("output_hint"))
+                    .color(theme::TEXT_DIM())
+                    .small(),
+            );
+            if self.output_dev_names.is_none() && self.output_dev_rx.is_none() {
+                self.refresh_output_devices();
+            }
+            let using_default = self.output_device.trim().is_empty();
+            if ui
+                .selectable_label(using_default, bright(&tr.t("output_default")))
+                .clicked()
+                && !using_default
+            {
+                self.set_output_device(String::new());
+            }
+            if self.output_dev_rx.is_some() && self.output_dev_names.is_none() {
+                ui.label(bright(&tr.t("output_listing")).small());
+            }
+            let names = self.output_dev_names.clone().unwrap_or_default();
+            if self.output_dev_names.as_ref().is_some_and(|n| n.is_empty())
+                && self.output_dev_rx.is_none()
+            {
+                ui.label(bright(&tr.t("output_none")).small());
+            }
+            for name in &names {
+                let selected = self.output_device.eq_ignore_ascii_case(name);
+                if ui.selectable_label(selected, bright(name)).clicked() && !selected {
+                    self.set_output_device(name.clone());
+                }
+            }
+            if !self.output_device.is_empty()
+                && !names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(&self.output_device))
+                && self.output_dev_names.is_some()
+            {
+                ui.label(
+                    egui::RichText::new(tr.tf("output_saved_missing", &self.output_device))
+                        .color(theme::TEXT_DIM())
+                        .small(),
+                );
+            }
+            if ui.button(bright(&tr.t("output_refresh"))).clicked() {
+                self.refresh_output_devices();
+            }
             ui.label(bright(&format!("{snap_device} · {snap_rate} Hz")).small());
             #[cfg(windows)]
             {
@@ -2846,6 +2957,7 @@ impl eframe::App for HiFiApp {
         self.poll_cover_jobs(ctx);
         self.poll_duration_probes();
         self.poll_upnp();
+        self.poll_output_device_list();
         let snap = self.engine.snapshot();
 
         // Startup resume: seek to last position then pause once the track is ready.

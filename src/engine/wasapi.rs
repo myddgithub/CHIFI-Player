@@ -9,19 +9,26 @@
 use anyhow::{anyhow, Result};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, AUDCLNT_SHAREMODE_EXCLUSIVE, IAudioClient, IAudioRenderClient,
-    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eConsole, eRender, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE,
+    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE,
+    IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
 use super::dsd_out::DopShared;
-use super::output::SharedBuffer;
+use super::exclusive_plan::{self, ExclusiveCandidate, ExclusiveLayout};
+use super::output::{self, SharedBuffer};
 
 /// WAVE_FORMAT_EXTENSIBLE (mmreg.h) — not always re-exported by the `windows` crate.
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
@@ -291,4 +298,441 @@ fn exclusive_loop(
         let _ = client.Stop();
     }
     Ok(())
+}
+
+/// Result of a PCM exclusive open. The render thread stops when `stop` runs.
+pub struct ExclusivePcmSession {
+    running: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+    pub sample_rate: u32,
+    pub device_name: String,
+    pub layout_label: String,
+    pub fell_back: bool,
+}
+
+impl ExclusivePcmSession {
+    pub fn stop(mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for ExclusivePcmSession {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+struct ReadyExclusive {
+    sample_rate: u32,
+    device_name: String,
+    layout_label: String,
+    fell_back: bool,
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    event: HANDLE,
+    frames: u32,
+    layout: ExclusiveLayout,
+}
+
+/// Open exclusive PCM on `preferred` (empty = OS default).
+/// Tries integer PCM at `native_rate`, then float, then float at the mix rate.
+/// Does not call `Initialize` when every candidate fails `IsFormatSupported`.
+pub fn start_exclusive_pcm(
+    buffer: Arc<Mutex<SharedBuffer>>,
+    preferred: Option<&str>,
+    native_rate: u32,
+) -> Result<ExclusivePcmSession> {
+    let (tx, rx) = mpsc::channel();
+    let running = Arc::new(AtomicBool::new(true));
+    let running_th = running.clone();
+    let preferred_owned = preferred.map(str::to_string);
+    let join = thread::Builder::new()
+        .name("wasapi-exclusive-pcm".into())
+        .spawn(move || {
+            let run = exclusive_pcm_thread(
+                buffer,
+                running_th,
+                preferred_owned.as_deref(),
+                native_rate,
+                &tx,
+            );
+            if let Err(e) = run {
+                let _ = tx.send(Err(format!("{e:#}")));
+            }
+        })?;
+    match rx.recv_timeout(Duration::from_secs(7)) {
+        Ok(Ok(info)) => Ok(ExclusivePcmSession {
+            running,
+            join: Some(join),
+            sample_rate: info.0,
+            device_name: info.1,
+            layout_label: info.2,
+            fell_back: info.3,
+        }),
+        Ok(Err(e)) => {
+            running.store(false, Ordering::SeqCst);
+            let _ = join.join();
+            Err(anyhow!(e))
+        }
+        Err(_) => {
+            running.store(false, Ordering::SeqCst);
+            thread::Builder::new()
+                .name("wasapi-exclusive-join".into())
+                .spawn(move || {
+                    let _ = join.join();
+                })
+                .ok();
+            Err(anyhow!("WASAPI 独占打开超时"))
+        }
+    }
+}
+
+fn exclusive_pcm_thread(
+    buffer: Arc<Mutex<SharedBuffer>>,
+    running: Arc<AtomicBool>,
+    preferred: Option<&str>,
+    native_rate: u32,
+    tx: &mpsc::Sender<Result<(u32, String, String, bool), String>>,
+) -> Result<()> {
+    let ready = prepare_exclusive(&buffer, preferred, native_rate)?;
+    let info = (
+        ready.sample_rate,
+        ready.device_name.clone(),
+        ready.layout_label.clone(),
+        ready.fell_back,
+    );
+    if tx.send(Ok(info)).is_err() {
+        running.store(false, Ordering::SeqCst);
+    }
+    pump_exclusive(ready, buffer, running);
+    Ok(())
+}
+
+fn prepare_exclusive(
+    buffer: &Arc<Mutex<SharedBuffer>>,
+    preferred: Option<&str>,
+    native_rate: u32,
+) -> Result<ReadyExclusive> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let pick = pick_render_device(preferred)?;
+    let mix = mix_rate(&pick.device)?;
+    let plan = exclusive_plan::exclusive_pcm_plan(native_rate, mix);
+    if plan.is_empty() {
+        return Err(anyhow!("没有可尝试的独占格式"));
+    }
+    let mut saw_in_use = false;
+    for candidate in plan {
+        if !format_supported(&pick.device, candidate)? {
+            continue;
+        }
+        match activate_exclusive(&pick.device, candidate) {
+            Ok(ready_bits) => {
+                let (client, event, frames) = ready_bits;
+                let render: IAudioRenderClient = unsafe { client.GetService()? };
+                adopt_dsp_rate(buffer, candidate.sample_rate);
+                preroll_silence(&render, frames, candidate.layout)?;
+                unsafe { client.Start()? };
+                buffer.lock().stream_ok.store(true, Ordering::SeqCst);
+                return Ok(ReadyExclusive {
+                    sample_rate: candidate.sample_rate,
+                    device_name: pick.name,
+                    layout_label: candidate.layout.label().to_string(),
+                    fell_back: pick.fell_back,
+                    client,
+                    render,
+                    event,
+                    frames,
+                    layout: candidate.layout,
+                });
+            }
+            Err(e) if device_in_use(&e) => {
+                saw_in_use = true;
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    if saw_in_use {
+        Err(anyhow!("设备正被占用"))
+    } else {
+        Err(anyhow!("设备没有接受独占格式"))
+    }
+}
+
+fn pump_exclusive(ready: ReadyExclusive, buffer: Arc<Mutex<SharedBuffer>>, running: Arc<AtomicBool>) {
+    let ReadyExclusive {
+        client,
+        render,
+        event,
+        frames,
+        layout,
+        ..
+    } = ready;
+    while running.load(Ordering::SeqCst) {
+        let wait = unsafe { WaitForSingleObject(event, 50) };
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
+        if wait == WAIT_TIMEOUT {
+            continue;
+        }
+        if wait != WAIT_OBJECT_0 {
+            buffer.lock().stream_ok.store(false, Ordering::SeqCst);
+            break;
+        }
+        let filled = {
+            let mut guard = buffer.lock();
+            output::fill_stereo_frames(&mut guard, frames as usize)
+        };
+        let write_ok = unsafe {
+            match render.GetBuffer(frames) {
+                Ok(ptr) => {
+                    write_exclusive(layout, &filled, ptr);
+                    render.ReleaseBuffer(frames, 0).is_ok()
+                }
+                Err(_) => false,
+            }
+        };
+        if !write_ok {
+            buffer.lock().stream_ok.store(false, Ordering::SeqCst);
+            break;
+        }
+    }
+    unsafe {
+        let _ = client.Stop();
+        let _ = CloseHandle(event);
+    }
+    buffer.lock().stream_ok.store(false, Ordering::SeqCst);
+}
+
+fn adopt_dsp_rate(buffer: &Arc<Mutex<SharedBuffer>>, sample_rate: u32) {
+    let mut guard = buffer.lock();
+    let settings = guard.dsp.settings().clone();
+    guard.dsp = super::dsp::DspChain::new(sample_rate as f32);
+    guard.dsp.set_settings(settings);
+}
+
+fn preroll_silence(render: &IAudioRenderClient, frames: u32, layout: ExclusiveLayout) -> Result<()> {
+    unsafe {
+        let ptr = render.GetBuffer(frames)?;
+        let bytes = frames as usize * frame_bytes(layout);
+        std::ptr::write_bytes(ptr, 0, bytes);
+        render.ReleaseBuffer(frames, 0)?;
+    }
+    Ok(())
+}
+
+fn frame_bytes(layout: ExclusiveLayout) -> usize {
+    match layout {
+        ExclusiveLayout::Float32 | ExclusiveLayout::Pcm24In32 => 8,
+        ExclusiveLayout::Pcm16 => 4,
+    }
+}
+
+fn write_exclusive(layout: ExclusiveLayout, tmp: &[f32], ptr: *mut u8) {
+    unsafe {
+        match layout {
+            ExclusiveLayout::Float32 => {
+                let dst = ptr as *mut f32;
+                for (i, sample) in tmp.iter().enumerate() {
+                    dst.add(i).write(*sample);
+                }
+            }
+            ExclusiveLayout::Pcm16 => {
+                let dst = ptr as *mut i16;
+                for (i, sample) in tmp.iter().enumerate() {
+                    let v = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+                    dst.add(i).write(v);
+                }
+            }
+            ExclusiveLayout::Pcm24In32 => {
+                let dst = ptr as *mut i32;
+                for (i, sample) in tmp.iter().enumerate() {
+                    dst.add(i).write(exclusive_plan::pack_pcm24_left(*sample));
+                }
+            }
+        }
+    }
+}
+
+fn device_in_use(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<windows::core::Error>()
+            .is_some_and(|e| e.code() == AUDCLNT_E_DEVICE_IN_USE)
+    }) || err.to_string().contains("0x8889000A")
+}
+
+struct RenderPick {
+    device: IMMDevice,
+    name: String,
+    fell_back: bool,
+}
+
+fn pick_render_device(preferred: Option<&str>) -> Result<RenderPick> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let collection = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let count = collection.GetCount().unwrap_or(0);
+        let mut names = Vec::new();
+        let mut devices = Vec::new();
+        for i in 0..count {
+            let dev = collection.Item(i)?;
+            let name = endpoint_friendly_name(&dev).unwrap_or_else(|| format!("Output {i}"));
+            names.push(name.clone());
+            devices.push((name, dev));
+        }
+        if let Some(want) = output::resolve_output_name(&names, preferred) {
+            if let Some((name, device)) = devices.into_iter().find(|(n, _)| n == &want) {
+                return Ok(RenderPick {
+                    device,
+                    name,
+                    fell_back: false,
+                });
+            }
+        }
+        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let name = endpoint_friendly_name(&device).unwrap_or_else(|| "Default Output".into());
+        let wanted = preferred.map(str::trim).is_some_and(|s| !s.is_empty());
+        Ok(RenderPick {
+            device,
+            name,
+            fell_back: wanted,
+        })
+    }
+}
+
+fn mix_rate(device: &IMMDevice) -> Result<u32> {
+    unsafe {
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        let mix = client.GetMixFormat()?;
+        let sr = (*mix).nSamplesPerSec;
+        CoTaskMemFree(Some(mix as *const _ as _));
+        Ok(sr)
+    }
+}
+
+fn format_supported(device: &IMMDevice, candidate: ExclusiveCandidate) -> Result<bool> {
+    unsafe {
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        let fmt = wave_for(candidate);
+        Ok(client
+            .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &fmt.Format, None)
+            .is_ok())
+    }
+}
+
+fn activate_exclusive(
+    device: &IMMDevice,
+    candidate: ExclusiveCandidate,
+) -> Result<(IAudioClient, HANDLE, u32)> {
+    let fmt = wave_for(candidate);
+    let flags = stream_flag_event();
+    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
+    let first = unsafe {
+        client.Initialize(
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+            flags,
+            100_000,
+            100_000,
+            &fmt.Format,
+            None,
+        )
+    };
+    let client = match first {
+        Ok(()) => client,
+        Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
+            let frames = unsafe { client.GetBufferSize()? };
+            drop(client);
+            let aligned = exclusive_plan::aligned_period_hns(frames, candidate.sample_rate);
+            let client2: IAudioClient = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None)? };
+            unsafe {
+                client2.Initialize(
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    flags,
+                    aligned,
+                    aligned,
+                    &fmt.Format,
+                    None,
+                )?;
+            }
+            client2
+        }
+        Err(e) if e.code() == AUDCLNT_E_DEVICE_IN_USE => {
+            return Err(anyhow!(e));
+        }
+        Err(e) => return Err(anyhow!(e)),
+    };
+    let event = unsafe { CreateEventW(None, false, false, None)? };
+    if let Err(e) = unsafe { client.SetEventHandle(event) } {
+        unsafe {
+            let _ = CloseHandle(event);
+        }
+        return Err(anyhow!(e));
+    }
+    let frames = unsafe { client.GetBufferSize()? };
+    Ok((client, event, frames))
+}
+
+fn stream_flag_event() -> u32 {
+    flag_as_u32(AUDCLNT_STREAMFLAGS_EVENTCALLBACK)
+}
+
+fn flag_as_u32(flag: impl Into<u32>) -> u32 {
+    flag.into()
+}
+
+fn wave_for(candidate: ExclusiveCandidate) -> WAVEFORMATEXTENSIBLE {
+    match candidate.layout {
+        ExclusiveLayout::Float32 => make_float_stereo(candidate.sample_rate, 32),
+        ExclusiveLayout::Pcm24In32 => make_pcm24_stereo(candidate.sample_rate),
+        ExclusiveLayout::Pcm16 => make_pcm16_stereo(candidate.sample_rate),
+    }
+}
+
+fn make_pcm16_stereo(sample_rate: u32) -> WAVEFORMATEXTENSIBLE {
+    let bits = 16u16;
+    let block = 4u16;
+    let mut fmt = WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_EXTENSIBLE,
+            nChannels: 2,
+            nSamplesPerSec: sample_rate,
+            nAvgBytesPerSec: sample_rate * block as u32,
+            nBlockAlign: block,
+            wBitsPerSample: bits,
+            cbSize: 22,
+        },
+        Samples: Default::default(),
+        dwChannelMask: 0x3,
+        SubFormat: KSDATAFORMAT_SUBTYPE_PCM,
+    };
+    fmt.Samples.wValidBitsPerSample = bits;
+    fmt
+}
+
+fn endpoint_friendly_name(device: &IMMDevice) -> Option<String> {
+    unsafe {
+        let store = device.OpenPropertyStore(STGM_READ).ok()?;
+        let key = PROPERTYKEY {
+            fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+            pid: 14,
+        };
+        let mut value = store.GetValue(&key).ok()?;
+        let pw = windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc(&value)
+            .ok()?;
+        let name = pw.to_string().ok();
+        CoTaskMemFree(Some(pw.as_ptr() as *const _));
+        let _ = windows::Win32::System::Com::StructuredStorage::PropVariantClear(&mut value);
+        name.filter(|s| !s.trim().is_empty())
+    }
 }

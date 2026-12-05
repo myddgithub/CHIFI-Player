@@ -50,6 +50,9 @@ pub struct AppState {
     /// Positive = lyrics earlier (向前); negative = lyrics later (向后).
     #[serde(default)]
     pub lyrics_offsets: HashMap<String, f64>,
+    /// PCM tries WASAPI exclusive on the selected device. Missing in old libraries.
+    #[serde(default)]
+    pub prefer_exclusive: bool,
 }
 
 fn default_true() -> bool {
@@ -318,6 +321,7 @@ mod tests {
             dsd_mode: crate::engine::dsd_out::DsdModePersist::default(),
             output_device: String::new(),
             lyrics_offsets: HashMap::new(),
+            prefer_exclusive: false,
         };
         apply_session(
             &mut state,
@@ -328,5 +332,29 @@ mod tests {
         );
         assert_eq!(state.last_track_path.as_deref(), Some("live.flac"));
         assert_eq!(state.last_position_secs, 42.5);
+    }
+
+    #[test]
+    fn old_library_without_exclusive_flag_stays_shared() {
+        let state = AppState {
+            library: crate::library::Library::default(),
+            lang: LangPersist::default(),
+            theme: ThemePersist::default(),
+            show_lyrics: true,
+            viz_mode: VizModePersist::default(),
+            lyrics_font_size: 15.0,
+            dsp: crate::engine::dsp::DspSettings::default(),
+            eq_preset: None,
+            last_track_path: None,
+            last_position_secs: 0.0,
+            dsd_mode: crate::engine::dsd_out::DsdModePersist::default(),
+            output_device: String::new(),
+            lyrics_offsets: HashMap::new(),
+            prefer_exclusive: true,
+        };
+        let mut value = serde_json::to_value(&state).unwrap();
+        value.as_object_mut().unwrap().remove("prefer_exclusive");
+        let back: AppState = serde_json::from_value(value).unwrap();
+        assert!(!back.prefer_exclusive);
     }
 }

@@ -1,0 +1,169 @@
+//! Exclusive PCM format order. No COM — safe to unit-test without opening a device.
+
+/// 24-bit PCM packed into the high 24 bits of a 32-bit container (WASAPI exclusive).
+pub fn pack_pcm24_left(sample: f32) -> i32 {
+    let v = (sample.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+    v << 8
+}
+
+pub fn plausible_pcm_rate(sr: u32) -> bool {
+    (8_000..=384_000).contains(&sr)
+}
+
+/// 100-ns units for an exclusive period of `frames` at `sample_rate`.
+pub fn aligned_period_hns(frames: u32, sample_rate: u32) -> i64 {
+    let rate = i64::from(sample_rate.max(1));
+    i64::from(frames) * 10_000_000 / rate
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExclusiveLayout {
+    /// 24 valid bits, left-aligned in a 32-bit stereo container.
+    Pcm24In32,
+    Float32,
+    Pcm16,
+}
+
+impl ExclusiveLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pcm24In32 => "24-bit",
+            Self::Float32 => "float32",
+            Self::Pcm16 => "16-bit",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExclusiveCandidate {
+    pub sample_rate: u32,
+    pub layout: ExclusiveLayout,
+}
+
+/// Integer PCM at the file rate, then float at that rate, then float at the mix rate.
+/// The shared-mode path is the caller's next step when this list is empty or rejected.
+pub fn exclusive_pcm_plan(native_rate: u32, mix_rate: u32) -> Vec<ExclusiveCandidate> {
+    let mut out = Vec::new();
+    if plausible_pcm_rate(native_rate) {
+        out.push(ExclusiveCandidate {
+            sample_rate: native_rate,
+            layout: ExclusiveLayout::Pcm24In32,
+        });
+        out.push(ExclusiveCandidate {
+            sample_rate: native_rate,
+            layout: ExclusiveLayout::Float32,
+        });
+        out.push(ExclusiveCandidate {
+            sample_rate: native_rate,
+            layout: ExclusiveLayout::Pcm16,
+        });
+    }
+    if plausible_pcm_rate(mix_rate) && mix_rate != native_rate {
+        out.push(ExclusiveCandidate {
+            sample_rate: mix_rate,
+            layout: ExclusiveLayout::Float32,
+        });
+    }
+    out
+}
+
+pub fn exclusive_blocks_hotplug(dsd_direct: bool, pcm_exclusive: bool) -> bool {
+    dsd_direct || pcm_exclusive
+}
+
+/// Gapless prime rate. Native only while exclusive PCM is already open.
+/// A shared fallback keeps priming at the open device rate.
+pub fn prime_target_rate(
+    prefer_exclusive: bool,
+    pcm_exclusive: bool,
+    pcm_sr: u32,
+    native_rate: u32,
+) -> u32 {
+    if prefer_exclusive && pcm_exclusive && plausible_pcm_rate(native_rate) {
+        native_rate
+    } else {
+        pcm_sr.max(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_prefers_integer_at_file_rate_then_float_at_mix() {
+        let plan = exclusive_pcm_plan(44_100, 48_000);
+        assert_eq!(
+            plan,
+            vec![
+                ExclusiveCandidate {
+                    sample_rate: 44_100,
+                    layout: ExclusiveLayout::Pcm24In32,
+                },
+                ExclusiveCandidate {
+                    sample_rate: 44_100,
+                    layout: ExclusiveLayout::Float32,
+                },
+                ExclusiveCandidate {
+                    sample_rate: 44_100,
+                    layout: ExclusiveLayout::Pcm16,
+                },
+                ExclusiveCandidate {
+                    sample_rate: 48_000,
+                    layout: ExclusiveLayout::Float32,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn same_rate_does_not_repeat_float() {
+        let plan = exclusive_pcm_plan(48_000, 48_000);
+        assert_eq!(plan.len(), 3);
+        assert!(plan.iter().all(|c| c.sample_rate == 48_000));
+    }
+
+    #[test]
+    fn dsd_rate_is_not_a_pcm_candidate() {
+        let plan = exclusive_pcm_plan(2_822_400, 48_000);
+        assert_eq!(
+            plan,
+            vec![ExclusiveCandidate {
+                sample_rate: 48_000,
+                layout: ExclusiveLayout::Float32,
+            }]
+        );
+    }
+
+    #[test]
+    fn unknown_rates_yield_no_exclusive_attempt() {
+        assert!(exclusive_pcm_plan(0, 0).is_empty());
+    }
+
+    #[test]
+    fn aligned_10ms_at_48k_is_100_000_hns() {
+        assert_eq!(aligned_period_hns(480, 48_000), 100_000);
+    }
+
+    #[test]
+    fn pcm24_is_left_aligned() {
+        assert_eq!(pack_pcm24_left(0.0), 0);
+        assert_eq!(pack_pcm24_left(1.0), 0x7fff_ff00);
+        assert_eq!(pack_pcm24_left(-1.0), (0x7fff_ffu32 << 8) as i32 * -1);
+    }
+
+    #[test]
+    fn hotplug_waits_during_exclusive_or_dop() {
+        assert!(exclusive_blocks_hotplug(true, false));
+        assert!(exclusive_blocks_hotplug(false, true));
+        assert!(!exclusive_blocks_hotplug(false, false));
+    }
+
+    #[test]
+    fn prime_uses_native_rate_only_while_exclusive_is_open() {
+        assert_eq!(prime_target_rate(true, true, 48_000, 44_100), 44_100);
+        assert_eq!(prime_target_rate(true, false, 48_000, 44_100), 48_000);
+        assert_eq!(prime_target_rate(false, false, 48_000, 44_100), 48_000);
+        assert_eq!(prime_target_rate(true, true, 48_000, 2_822_400), 48_000);
+    }
+}

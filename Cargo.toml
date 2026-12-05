@@ -1,8 +1,8 @@
 [package]
 name = "hifi_player"
-version = "0.1.54"
+version = "0.2.0"
 edition = "2021"
-description = "B-tier HiFi music player (Windows WASAPI/DoP + macOS CoreAudio shared)"
+description = "HiFi music player (Windows WASAPI exclusive PCM / shared + macOS CoreAudio shared)"
 license = "MIT"
 publish = false
 
@@ -44,10 +44,14 @@ souvlaki = { version = "0.8.3", default-features = false }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

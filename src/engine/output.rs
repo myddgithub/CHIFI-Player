@@ -165,6 +165,61 @@ fn pick_device(host: &cpal::Host, preferred: Option<&str>) -> Option<(cpal::Devi
     Some((device, want_set))
 }
 
+/// Pull `frames` stereo frames and run the in-app DSP chain (volume, EQ, rate).
+/// Shared WASAPI and exclusive PCM both use this so the slider stays the volume.
+pub fn fill_stereo_frames(guard: &mut SharedBuffer, frames: usize) -> Vec<f32> {
+    let mut tmp = vec![0.0f32; frames * 2];
+    if !guard.playing {
+        guard.dsp.peak_l = 0.0;
+        guard.dsp.peak_r = 0.0;
+        guard.dsp.rms_l = 0.0;
+        guard.dsp.rms_r = 0.0;
+        return tmp;
+    }
+    let rate = guard.playback_rate.clamp(0.25, 3.0);
+    if (rate - 1.0).abs() < 0.001 {
+        // Unity rate: direct copy (no stretch latency / artifacts).
+        guard.stretch.reset();
+        for i in 0..frames {
+            if guard.cursor + 1 < guard.samples.len() {
+                tmp[i * 2] = guard.samples[guard.cursor];
+                tmp[i * 2 + 1] = guard.samples[guard.cursor + 1];
+                if guard.cursor + 3 < guard.samples.len() {
+                    guard.cursor += 2;
+                } else {
+                    guard.cursor = guard.samples.len().saturating_sub(2);
+                    guard.playing = false;
+                    guard.finished = true;
+                    break;
+                }
+            } else {
+                guard.playing = false;
+                guard.finished = true;
+                break;
+            }
+        }
+    } else {
+        // Tempo change with pitch preserved (WSOLA).
+        let done = {
+            let SharedBuffer {
+                samples,
+                cursor,
+                stretch,
+                ..
+            } = &mut *guard;
+            stretch.set_rate(rate);
+            stretch.fill(samples, cursor, &mut tmp)
+        };
+        if done {
+            guard.playing = false;
+            guard.finished = true;
+            guard.rate_frac = 0.0;
+        }
+    }
+    guard.dsp.process_interleaved(&mut tmp);
+    tmp
+}
+
 fn build_stream<T>(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -191,48 +246,7 @@ where
                 return;
             }
             let frames = data.len() / channels;
-            let mut tmp = vec![0.0f32; frames * 2];
-            let rate = guard.playback_rate.clamp(0.25, 3.0);
-            if (rate - 1.0).abs() < 0.001 {
-                // Unity rate: direct copy (no stretch latency / artifacts).
-                guard.stretch.reset();
-                for i in 0..frames {
-                    if guard.cursor + 1 < guard.samples.len() {
-                        tmp[i * 2] = guard.samples[guard.cursor];
-                        tmp[i * 2 + 1] = guard.samples[guard.cursor + 1];
-                        if guard.cursor + 3 < guard.samples.len() {
-                            guard.cursor += 2;
-                        } else {
-                            guard.cursor = guard.samples.len().saturating_sub(2);
-                            guard.playing = false;
-                            guard.finished = true;
-                            break;
-                        }
-                    } else {
-                        guard.playing = false;
-                        guard.finished = true;
-                        break;
-                    }
-                }
-            } else {
-                // Tempo change with pitch preserved (WSOLA).
-                let done = {
-                    let SharedBuffer {
-                        samples,
-                        cursor,
-                        stretch,
-                        ..
-                    } = &mut *guard;
-                    stretch.set_rate(rate);
-                    stretch.fill(samples, cursor, &mut tmp)
-                };
-                if done {
-                    guard.playing = false;
-                    guard.finished = true;
-                    guard.rate_frac = 0.0;
-                }
-            }
-            guard.dsp.process_interleaved(&mut tmp);
+            let tmp = fill_stereo_frames(&mut guard, frames);
             for i in 0..frames {
                 let l = tmp[i * 2];
                 let r = tmp[i * 2 + 1];
@@ -360,7 +374,7 @@ pub fn resolve_output_name(names: &[String], preferred: Option<&str>) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{decide_hotplug, resolve_output_name, HotplugAction};
+    use super::{decide_hotplug, fill_stereo_frames, resolve_output_name, HotplugAction, SharedBuffer};
 
     fn names() -> Vec<String> {
         vec!["Speakers (Realtek)".into(), "DELL U2722D".into()]
@@ -371,6 +385,18 @@ mod tests {
         assert!(resolve_output_name(&names(), None).is_none());
         assert!(resolve_output_name(&names(), Some("  ")).is_none());
         assert!(resolve_output_name(&names(), Some("")).is_none());
+    }
+
+    #[test]
+    fn software_volume_zero_silences_exclusive_fill() {
+        let mut guard = SharedBuffer::new(48_000.0);
+        let mut settings = guard.dsp.settings().clone();
+        settings.volume = 0.0;
+        guard.dsp.set_settings(settings);
+        guard.samples = vec![0.8, -0.8, 0.4, -0.4];
+        guard.playing = true;
+        let frames = fill_stereo_frames(&mut guard, 2);
+        assert!(frames.iter().all(|s| s.abs() < 1.0e-6));
     }
 
     #[test]

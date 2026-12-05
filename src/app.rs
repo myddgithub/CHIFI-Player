@@ -211,6 +211,7 @@ impl HiFiApp {
             .as_ref()
             .map(|s| s.output_device.trim().to_string())
             .unwrap_or_default();
+        let prefer_exclusive = saved.as_ref().map(|s| s.prefer_exclusive).unwrap_or(false);
         let (
             mut library,
             show_lyrics,
@@ -337,6 +338,7 @@ impl HiFiApp {
         if !output_device.is_empty() {
             engine.send(EngineCommand::SetOutputDevice(Some(output_device.clone())));
         }
+        engine.send(EngineCommand::SetPreferExclusive(prefer_exclusive));
 
         // Resume last track (paused at last position) when still in the library.
         let mut selected = None;
@@ -382,7 +384,7 @@ impl HiFiApp {
             ab_a: None,
             ab_b: None,
             status_line,
-            prefer_exclusive: false,
+            prefer_exclusive,
             show_lyrics,
             viz_mode,
             lyrics_font_size,
@@ -505,6 +507,7 @@ impl HiFiApp {
             dsd_mode: self.dsd_mode.into(),
             output_device: self.output_device.clone(),
             lyrics_offsets: self.lyrics_offsets.clone(),
+            prefer_exclusive: self.prefer_exclusive,
         }
     }
 
@@ -2617,9 +2620,22 @@ impl HiFiApp {
             ui.label(bright(&format!("{snap_device} · {snap_rate} Hz")).small());
             #[cfg(windows)]
             {
-                let exclusive_tip = self.exclusive_note();
-                ui.checkbox(&mut self.prefer_exclusive, bright(&tr.t("prefer_exclusive")))
+                let note = self.exclusive_note();
+                let exclusive_tip = if note.is_empty() {
+                    tr.t("exclusive_pcm_tip")
+                } else {
+                    format!("{note}\n{}", tr.t("exclusive_pcm_tip"))
+                };
+                let mut want_exclusive = self.prefer_exclusive;
+                let exclusive_resp = ui
+                    .checkbox(&mut want_exclusive, bright(&tr.t("prefer_exclusive")))
                     .on_hover_text(exclusive_tip);
+                if exclusive_resp.changed() {
+                    self.prefer_exclusive = want_exclusive;
+                    self.engine
+                        .send(EngineCommand::SetPreferExclusive(want_exclusive));
+                    self.mark_persist();
+                }
             }
 
             ui.add_space(4.0);

@@ -5,9 +5,10 @@
 
 ## 立刻
 
-0.1.52 已验收。0.1.53 已做大库性能。0.1.54 已做托盘与 MSI 脚本（本机打包，不要跑付费 Actions）。B 档收口。
+0.1.54 托盘已验收。0.2.0 做 C 档第一根：Exclusive PCM（本机打包，不要跑付费 Actions）。
+其余三根未开始：ASIO 1-bit 收尾、UPnP Renderer/Chromecast、资料库 CUE/Profiles、品牌改名。见 `设计说明.txt`。
 
-验收（0.1.54）：点关闭收到托盘并继续播放；托盘可以显示、播放/暂停、上一首/下一首；只有退出才结束。MSI 脚本指向 GNU release exe。
+验收（0.2.0）：不勾选时播放和 0.1.54 一样。勾选「优先 WASAPI 独占」后，PCM 在所选设备上按文件采样率尝试独占；失败时状态栏说明并继续用共享模式。音量条仍控制响度。DoP 进行中不切这条路径。
 
 ## B 档
 
@@ -15,10 +16,9 @@
 
 **还可做（P1/P2）：** 无。下一件是 C 档，需单独立项。
 
-## C 档（讨论过、未立项）
+## C 档
 
-先收口 B，再开 C（建议 0.2.x）。柱子：① Exclusive PCM + ASIO 1-bit 收尾 ② UPnP Renderer/Chromecast ③ 资料库 M3U/CUE/Profiles ④ 品牌改 C。  
-立项时写入 `设计说明.txt`；第一根建议 Exclusive PCM。  
-Bit-perfect / Renderer 等不要塞进 B。
+当前是 0.2.0 的 Exclusive PCM。立项说明在 `设计说明.txt`。
+未开始：① 里的 ASIO 1-bit 收尾 ② UPnP Renderer/Chromecast ③ 资料库 M3U/CUE/Profiles ④ 品牌改名。
 
 分支：`cursor/hifi-player-macos-cfd3` · PR #3

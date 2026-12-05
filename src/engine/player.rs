@@ -12,7 +12,7 @@ use super::decoder;
 use super::dsd_out::{self, DopShared, DsdOutputMode};
 use super::dsp::DspSettings;
 use super::output::SharedBuffer;
-use super::output_worker::OutputWorker;
+use super::output_worker::{OpenedInfo, OutputWorker};
 use super::pitch::{self, PitchContour};
 use super::spectrogram::{self, SpecGram};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +48,8 @@ pub enum EngineCommand {
     SetDsp(DspSettings),
     SetMode(PlaybackMode),
     SetDsdMode(DsdOutputMode),
+    /// PCM prefers WASAPI exclusive on the selected device. Ignored while DoP / ASIO is playing.
+    SetPreferExclusive(bool),
     Shutdown,
 }
 
@@ -198,6 +200,44 @@ fn elog(msg: &str) {
     }
 }
 
+fn publish_open(
+    info: &OpenedInfo,
+    buffer: &Arc<Mutex<SharedBuffer>>,
+    snap: &Arc<Mutex<PlayerSnapshot>>,
+    pcm_sr: &mut u32,
+    output_open: &mut bool,
+    preferred: Option<&str>,
+) {
+    *pcm_sr = info.sample_rate;
+    *output_open = true;
+    buffer.lock().stream_ok.store(true, Ordering::SeqCst);
+    let mut s = snap.lock();
+    s.sample_rate = info.sample_rate;
+    s.device_name = info.device_name.clone();
+    s.output_fell_back = info.fell_back;
+    s.exclusive = info.exclusive;
+    s.error = None;
+    if info.fell_back {
+        let wanted = preferred.unwrap_or("").trim();
+        s.status = format!(
+            "未找到「{wanted}」，改用 {} · {} Hz · {}",
+            info.device_name, info.sample_rate, info.backend
+        );
+    } else {
+        s.status = format!(
+            "{} · {} Hz · {}",
+            info.device_name, info.sample_rate, info.backend
+        );
+    }
+    elog(&format!(
+        "output open ok sr={} dev={} {}{}",
+        info.sample_rate,
+        info.device_name,
+        info.backend,
+        if info.fell_back { " fallback" } else { "" }
+    ));
+}
+
 fn reopen_shared(
     worker: &OutputWorker,
     buffer: &Arc<Mutex<SharedBuffer>>,
@@ -212,34 +252,7 @@ fn reopen_shared(
     match worker.open_timeout(buffer.clone(), preferred.map(str::to_string), Duration::from_secs(8))
     {
         Ok(info) => {
-            *pcm_sr = info.sample_rate;
-            *output_open = true;
-            // start_shared already sets stream_ok=true; reinforce after open settles.
-            buffer.lock().stream_ok.store(true, Ordering::SeqCst);
-            let mut s = snap.lock();
-            s.sample_rate = info.sample_rate;
-            s.device_name = info.device_name.clone();
-            s.output_fell_back = info.fell_back;
-            s.exclusive = info.exclusive;
-            s.error = None;
-            if info.fell_back {
-                let wanted = preferred.unwrap_or("").trim();
-                s.status = format!(
-                    "未找到「{wanted}」，改用 {} · {} Hz",
-                    info.device_name, info.sample_rate
-                );
-            } else {
-                s.status = format!(
-                    "{} · {} Hz · {}",
-                    info.device_name, info.sample_rate, info.backend
-                );
-            }
-            elog(&format!(
-                "output open ok sr={} dev={}{}",
-                info.sample_rate,
-                info.device_name,
-                if info.fell_back { " fallback" } else { "" }
-            ));
+            publish_open(&info, buffer, snap, pcm_sr, output_open, preferred);
             true
         }
         Err(e) => {
@@ -252,6 +265,86 @@ fn reopen_shared(
             s.sample_rate = 0;
             false
         }
+    }
+}
+
+fn file_pcm_rate(path: &std::path::Path) -> u32 {
+    decoder::probe_info(path)
+        .map(|info| info.sample_rate)
+        .filter(|sr| super::exclusive_plan::plausible_pcm_rate(*sr))
+        .unwrap_or(0)
+}
+
+fn one_line(err: &str) -> String {
+    let flat = err.replace('\n', " ");
+    flat.chars().take(160).collect()
+}
+
+/// `Ok(None)` opened exclusive or plain shared.
+/// `Ok(Some(reason))` exclusive was declined and shared is open.
+/// `Err(())` nothing is open.
+fn open_for_pcm(
+    worker: &OutputWorker,
+    buffer: &Arc<Mutex<SharedBuffer>>,
+    snap: &Arc<Mutex<PlayerSnapshot>>,
+    pcm_sr: &mut u32,
+    output_open: &mut bool,
+    pcm_exclusive: &mut bool,
+    preferred: Option<&str>,
+    prefer_exclusive: bool,
+    native_rate: u32,
+) -> Result<Option<String>, ()> {
+    *pcm_exclusive = false;
+    #[cfg(windows)]
+    if prefer_exclusive {
+        snap.lock().status = "正在尝试 WASAPI 独占…".into();
+        match worker.open_exclusive_timeout(
+            buffer.clone(),
+            preferred.map(str::to_string),
+            native_rate,
+            Duration::from_secs(8),
+        ) {
+            Ok(info) => {
+                publish_open(&info, buffer, snap, pcm_sr, output_open, preferred);
+                *pcm_exclusive = true;
+                return Ok(None);
+            }
+            Err(e) => {
+                let reason = one_line(&e);
+                elog(&format!("exclusive pcm declined: {reason}"));
+                if !reopen_shared(worker, buffer, snap, pcm_sr, output_open, preferred) {
+                    return Err(());
+                }
+                *pcm_exclusive = false;
+                let mut s = snap.lock();
+                s.exclusive = false;
+                s.status = format!("独占未打开（{reason}），改用共享 · {}", s.status);
+                return Ok(Some(reason));
+            }
+        }
+    }
+    if reopen_shared(worker, buffer, snap, pcm_sr, output_open, preferred) {
+        *pcm_exclusive = false;
+        Ok(None)
+    } else {
+        Err(())
+    }
+}
+
+fn pcm_play_status(
+    pcm_exclusive: bool,
+    prefer_exclusive: bool,
+    sr: u32,
+    fallback: Option<&str>,
+) -> String {
+    if pcm_exclusive {
+        format!("播放中 · WASAPI Exclusive · {sr} Hz")
+    } else if let Some(reason) = fallback {
+        format!("播放中 · 独占未打开（{reason}），改用共享 · {sr} Hz")
+    } else if prefer_exclusive {
+        format!("播放中 · 共享模式 · {sr} Hz")
+    } else {
+        "playing".into()
     }
 }
 
@@ -323,6 +416,8 @@ fn retarget_output(
     stall_ticks: &mut u32,
     stall_cursor: &mut usize,
     force_playing: bool,
+    prefer_exclusive: bool,
+    pcm_exclusive: &mut bool,
 ) {
     let old_sr = *pcm_sr;
     let (pos, was_playing) = {
@@ -335,10 +430,27 @@ fn retarget_output(
         (pos, (b.playing && !b.finished) || force_playing)
     };
     buffer.lock().playing = false;
-    if !reopen_shared(worker, buffer, snap, pcm_sr, output_open, preferred) {
-        *shared_needs_reopen = true;
-        return;
-    }
+    let native = current_path
+        .as_ref()
+        .map(|p| file_pcm_rate(p))
+        .unwrap_or(0);
+    let fallback = match open_for_pcm(
+        worker,
+        buffer,
+        snap,
+        pcm_sr,
+        output_open,
+        pcm_exclusive,
+        preferred,
+        prefer_exclusive,
+        native,
+    ) {
+        Ok(reason) => reason,
+        Err(()) => {
+            *shared_needs_reopen = true;
+            return;
+        }
+    };
     *shared_needs_reopen = false;
     *stall_ticks = 0;
     *stall_cursor = usize::MAX;
@@ -369,11 +481,18 @@ fn retarget_output(
                     s.finished = false;
                     s.position_secs = pos;
                     let dev_now = dev;
-                    s.status = match preferred.map(str::trim).filter(|w| !w.is_empty()) {
+                    let base = match preferred.map(str::trim).filter(|w| !w.is_empty()) {
                         Some(w) if !dev_now.eq_ignore_ascii_case(w) => {
                             format!("未找到「{w}」，改用 {dev_now} · {} Hz", *pcm_sr)
                         }
                         _ => format!("{dev_now} · {} Hz", *pcm_sr),
+                    };
+                    s.status = if *pcm_exclusive {
+                        format!("{base} · WASAPI Exclusive")
+                    } else if let Some(reason) = fallback.as_deref() {
+                        format!("独占未打开（{reason}），改用共享 · {base}")
+                    } else {
+                        base
                     };
                 }
                 Err(e) => {
@@ -408,6 +527,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut pcm_sr: u32 = 48000;
     // Saved render-endpoint name. `None` follows the OS default on each open.
     let mut preferred_output: Option<String> = None;
+    let mut prefer_exclusive = false;
+    let mut pcm_exclusive = false;
     let mut last_default_name: Option<String> = None;
     // Stream died while audible. Hotplug may resume onto another endpoint.
     let mut lost_while_playing = false;
@@ -474,6 +595,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::SetDsp(_) => "SetDsp".into(),
                 EngineCommand::SetMode(_) => "SetMode".into(),
                 EngineCommand::SetDsdMode(_) => "SetDsdMode".into(),
+                EngineCommand::SetPreferExclusive(on) => format!("SetPreferExclusive {on}"),
                 EngineCommand::SetOutputDevice(name) => format!(
                     "SetOutputDevice {}",
                     name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(default)")
@@ -549,6 +671,42 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         &mut stall_ticks,
                         &mut stall_cursor,
                         false,
+                        prefer_exclusive,
+                        &mut pcm_exclusive,
+                    );
+                }
+                EngineCommand::SetPreferExclusive(on) => {
+                    prefer_exclusive = on;
+                    elog(&format!("prefer exclusive {on}"));
+                    if dsd_direct {
+                        snap.lock().status = "独占偏好已记下，下一首 PCM 生效".into();
+                        continue;
+                    }
+                    if !output_open && current_path.is_none() {
+                        if on {
+                            snap.lock().status = "下次播放优先 WASAPI 独占".into();
+                        }
+                        continue;
+                    }
+                    lost_while_playing = false;
+                    retarget_output(
+                        &output_worker,
+                        &buffer,
+                        &snap,
+                        &mut pcm_sr,
+                        &mut target_sr,
+                        &mut output_open,
+                        &mut shared_needs_reopen,
+                        preferred_output.as_deref(),
+                        &current_path,
+                        &mut duration,
+                        &mut primed_next,
+                        &mut prime_rx,
+                        &mut stall_ticks,
+                        &mut stall_cursor,
+                        false,
+                        prefer_exclusive,
+                        &mut pcm_exclusive,
                     );
                 }
                 EngineCommand::OutputEndpoints {
@@ -584,8 +742,12 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         &names,
                     );
                     if let super::output::HotplugAction::Reopen { resume_lost } = action {
-                        if dsd_direct {
-                            snap.lock().status = "输出设备有变化，下一首 PCM 生效".into();
+                        if super::exclusive_plan::exclusive_blocks_hotplug(dsd_direct, pcm_exclusive) {
+                            snap.lock().status = if dsd_direct {
+                                "输出设备有变化，下一首 PCM 生效".into()
+                            } else {
+                                "输出设备有变化，独占中不切换".into()
+                            };
                             continue;
                         }
                         elog("hotplug reopen");
@@ -606,6 +768,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             &mut stall_ticks,
                             &mut stall_cursor,
                             force,
+                            prefer_exclusive,
+                            &mut pcm_exclusive,
                         );
                         lost_while_playing = false;
                     }
@@ -638,12 +802,18 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     primed_next = None;
                     let heavy = super::dsd::is_dsd_file(&path)
                         || super::dsd::parse_sacd_path(&path).is_some();
+                    let native = decoder::probe_info(&path).map(|info| info.sample_rate).unwrap_or(0);
+                    let sr = super::exclusive_plan::prime_target_rate(
+                        prefer_exclusive,
+                        pcm_exclusive,
+                        pcm_sr,
+                        native,
+                    );
                     if heavy {
                         // DSD convert off the engine thread so meters stay live and
                         // the next track is ready before the current one ends.
                         let (tx, rx) = unbounded();
                         let path_bg = path.clone();
-                        let sr = pcm_sr;
                         thread::Builder::new()
                             .name("hifi-prime".into())
                             .spawn(move || {
@@ -656,7 +826,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         prime_rx = Some((path, rx));
                     } else {
                         prime_rx = None;
-                        match decoder::decode_file(&path, pcm_sr) {
+                        match decoder::decode_file(&path, sr) {
                             Ok(decoded) => {
                                 let wave = build_waveform(&decoded.samples, 512);
                                 primed_next = Some((path, decoded, wave, SpecGram::empty()));
@@ -688,28 +858,72 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         // Monitor sleep often drops HDMI/DP audio. cpal may or may not
                         // fire DeviceNotAvailable — on Windows always re-open shared
                         // WASAPI on resume so play is never a silent "playing" lie.
+                        // A healthy exclusive PCM stream stays open: reopening it
+                        // would drop back to shared.
                         let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
-                        let must_reopen = !output_open || stream_dead || cfg!(windows);
-                        if must_reopen {
-                            lost_while_playing = false;
-                            snap.lock().status = "正在重新打开音频设备…".into();
-                            if !reopen_shared(
-                                &output_worker,
-                                &buffer,
-                                &snap,
-                                &mut pcm_sr,
-                                &mut output_open,
-                                preferred_output.as_deref(),
-                            ) {
-                                shared_needs_reopen = true;
-                                elog("resume: reopen output failed");
-                                continue;
+                        let exclusive_healthy = pcm_exclusive && output_open && !stream_dead;
+                        if !exclusive_healthy {
+                            let must_reopen = !output_open || stream_dead || cfg!(windows);
+                            if must_reopen {
+                                lost_while_playing = false;
+                                let old_sr = pcm_sr;
+                                let pos = {
+                                    let b = buffer.lock();
+                                    if old_sr == 0 {
+                                        0.0
+                                    } else {
+                                        (b.cursor as f64 / 2.0) / old_sr as f64
+                                    }
+                                };
+                                let native = current_path
+                                    .as_ref()
+                                    .map(|p| file_pcm_rate(p))
+                                    .unwrap_or(0);
+                                if open_for_pcm(
+                                    &output_worker,
+                                    &buffer,
+                                    &snap,
+                                    &mut pcm_sr,
+                                    &mut output_open,
+                                    &mut pcm_exclusive,
+                                    preferred_output.as_deref(),
+                                    prefer_exclusive,
+                                    native,
+                                )
+                                .is_err()
+                                {
+                                    shared_needs_reopen = true;
+                                    elog("resume: reopen output failed");
+                                    continue;
+                                }
+                                shared_needs_reopen = false;
+                                stall_ticks = 0;
+                                stall_cursor = usize::MAX;
+                                if pcm_sr != old_sr {
+                                    if let Some(path) = current_path.clone() {
+                                        if let Ok(decoded) = decoder::decode_file(&path, pcm_sr) {
+                                            duration = decoded.duration_secs;
+                                            let frame = (pos.max(0.0) * pcm_sr as f64) as usize;
+                                            {
+                                                let mut b = buffer.lock();
+                                                b.samples = decoded.samples;
+                                                let max_c = b.samples.len().saturating_sub(2);
+                                                b.cursor = (frame * 2).min(max_c);
+                                                b.finished = false;
+                                                b.playing = false;
+                                                b.rate_frac = 0.0;
+                                                b.stretch.reset();
+                                            }
+                                            let mut s = snap.lock();
+                                            s.duration_secs = duration;
+                                            s.sample_rate = pcm_sr;
+                                            s.position_secs = pos;
+                                        }
+                                    }
+                                }
+                                target_sr = pcm_sr;
+                                elog("resume: output reopened");
                             }
-                            shared_needs_reopen = false;
-                            target_sr = pcm_sr;
-                            stall_ticks = 0;
-                            stall_cursor = usize::MAX;
-                            elog("resume: output reopened");
                         }
                         let mut b = buffer.lock();
                         if !b.samples.is_empty() {
@@ -729,6 +943,12 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     native_dsd = None;
                     dop_running.store(false, Ordering::SeqCst);
                     dsd_direct = false;
+                    if pcm_exclusive {
+                        output_worker.close_timeout(Duration::from_secs(2));
+                        pcm_exclusive = false;
+                        output_open = false;
+                        snap.lock().exclusive = false;
+                    }
                     let mut b = buffer.lock();
                     b.playing = false;
                     b.cursor = 0;
@@ -780,16 +1000,6 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     pending_overview_spec = false;
                     pending_waveform = false;
 
-                    // Reuse a completed prime for this path (avoids a second DSD convert).
-                    let reused = if let Some((p, decoded, _wave, _spec)) = primed_next.take() {
-                        if p == path {
-                            Some(decoded)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
                     // Stop waiting on in-flight prime; the worker may still finish and
                     // populate the 88.2 kHz mid cache for a later decode.
                     prime_rx = None;
@@ -805,24 +1015,41 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
                     elog(&format!("LoadAndPlay begin {name}"));
 
-                    if let Some(decoded) = reused {
-                        // Primed path used to skip device open — still must have a live stream.
-                        let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
-                        if !output_open || stream_dead || shared_needs_reopen {
-                            shared_needs_reopen = false;
-                            snap.lock().status = format!("正在打开音频设备… ({name})");
-                            if !reopen_shared(
-                                &output_worker,
-                                &buffer,
-                                &snap,
-                                &mut pcm_sr,
-                                &mut output_open,
-                                preferred_output.as_deref(),
-                            ) {
-                                elog("open output failed (primed)");
-                                continue;
-                            }
+                    let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
+                    let is_dsd = super::dsd::is_dsd_file(&path)
+                        || super::dsd::parse_sacd_path(&path).is_some();
+                    let native_rate = if is_dsd { 0 } else { file_pcm_rate(&path) };
+                    // Keep an exclusive stream only when this PCM file already matches it.
+                    let keep_exclusive = pcm_exclusive
+                        && !is_dsd
+                        && output_open
+                        && !stream_dead
+                        && !was_exclusive
+                        && (native_rate == 0 || native_rate == pcm_sr);
+                    if pcm_exclusive && !keep_exclusive {
+                        output_worker.close_timeout(Duration::from_secs(2));
+                        output_open = false;
+                        pcm_exclusive = false;
+                        buffer.lock().stream_ok.store(false, Ordering::SeqCst);
+                    }
+                    // Reuse a completed prime when it matches the stream we are keeping.
+                    let reused = match primed_next.take() {
+                        Some((p, decoded, _, _))
+                            if p == path
+                                && decoded.sample_rate == pcm_sr
+                                && output_open
+                                && !stream_dead
+                                && !shared_needs_reopen
+                                && !was_exclusive
+                                && (!prefer_exclusive || pcm_exclusive) =>
+                        {
+                            Some(decoded)
                         }
+                        _ => None,
+                    };
+                    let mut exclusive_fallback: Option<String> = None;
+
+                    if let Some(decoded) = reused {
                         duration = decoded.duration_secs;
                         current_path = Some(path.clone());
                         target_sr = pcm_sr;
@@ -845,7 +1072,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             s.dsd_direct = false;
                             s.finished = false;
                             s.playing = true;
-                            s.status = "playing · primed".into();
+                            s.status = if pcm_exclusive {
+                                pcm_play_status(true, true, pcm_sr, None)
+                            } else {
+                                "playing · primed".into()
+                            };
                             s.mode = mode;
                             s.waveform.clear();
                             s.spectrogram = SpecGram::empty();
@@ -859,10 +1090,36 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         continue;
                     }
 
-                    // Open (or reopen) shared output before decode. Runs on the
-                    // output worker thread so a sticky DAC cannot freeze this loop.
-                    let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
-                    if !output_open || was_exclusive || shared_needs_reopen || stream_dead {
+                    // Open output before decode. The worker thread owns the device so a
+                    // sticky DAC cannot freeze this loop. PCM may try exclusive first.
+                    if !is_dsd {
+                        let need = !output_open
+                            || was_exclusive
+                            || shared_needs_reopen
+                            || stream_dead
+                            || (!prefer_exclusive && pcm_exclusive);
+                        if need {
+                            shared_needs_reopen = false;
+                            match open_for_pcm(
+                                &output_worker,
+                                &buffer,
+                                &snap,
+                                &mut pcm_sr,
+                                &mut output_open,
+                                &mut pcm_exclusive,
+                                preferred_output.as_deref(),
+                                prefer_exclusive,
+                                native_rate,
+                            ) {
+                                Ok(reason) => exclusive_fallback = reason,
+                                Err(()) => {
+                                    elog("open output failed");
+                                    continue;
+                                }
+                            }
+                        }
+                        target_sr = pcm_sr;
+                    } else if !output_open || was_exclusive || shared_needs_reopen || stream_dead {
                         shared_needs_reopen = false;
                         snap.lock().status = format!("正在打开音频设备… ({name})");
                         if !reopen_shared(
@@ -876,15 +1133,16 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             elog("open output failed");
                             continue;
                         }
+                        pcm_exclusive = false;
+                        target_sr = pcm_sr;
+                    } else {
+                        target_sr = pcm_sr;
                     }
-                    target_sr = pcm_sr;
-                    snap.lock().status = format!("decoding {name}…");
-
-                    let is_dsd = super::dsd::is_dsd_file(&path)
-                        || super::dsd::parse_sacd_path(&path).is_some();
-                    if is_dsd {
-                        snap.lock().status = format!("DSD→PCM 转换中… ({name})");
-                    }
+                    snap.lock().status = if is_dsd {
+                        format!("DSD→PCM 转换中… ({name})")
+                    } else {
+                        format!("decoding {name}…")
+                    };
 
                     // ASIO native / DoP only for real DSD — never run `reg query` on MP3/FLAC.
                     if dsd_mode == DsdOutputMode::AsioNative && is_dsd {
@@ -1058,7 +1316,12 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 s.dsd_direct = false;
                                 s.finished = false;
                                 s.playing = true;
-                                s.status = "playing".into();
+                                s.status = pcm_play_status(
+                                    pcm_exclusive,
+                                    prefer_exclusive,
+                                    pcm_sr,
+                                    exclusive_fallback.as_deref(),
+                                );
                                 s.mode = mode;
                                 s.waveform.clear();
                                 s.spectrogram = SpecGram::empty();
@@ -1123,6 +1386,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             if !ok || stalled {
                 if playing_buf {
                     lost_while_playing = true;
+                }
+                if pcm_exclusive {
+                    output_worker.close_timeout(Duration::from_secs(2));
+                    pcm_exclusive = false;
+                    snap.lock().exclusive = false;
                 }
                 output_open = false;
                 shared_needs_reopen = true;
@@ -1232,6 +1500,67 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 let finished_now = buffer.lock().finished;
                 if finished_now {
                     if let Some((path, decoded, wave, spec)) = primed_next.take() {
+                        if pcm_exclusive && decoded.sample_rate != pcm_sr {
+                            let want = decoded.sample_rate;
+                            if open_for_pcm(
+                                &output_worker,
+                                &buffer,
+                                &snap,
+                                &mut pcm_sr,
+                                &mut output_open,
+                                &mut pcm_exclusive,
+                                preferred_output.as_deref(),
+                                prefer_exclusive,
+                                want,
+                            )
+                            .is_err()
+                            {
+                                elog("gapless exclusive reopen failed");
+                                continue;
+                            }
+                            let decoded = if decoded.sample_rate == pcm_sr {
+                                decoded
+                            } else {
+                                match decoder::decode_file(&path, pcm_sr) {
+                                    Ok(decoded) => decoded,
+                                    Err(e) => {
+                                        elog(&format!("gapless redecode: {e:#}"));
+                                        continue;
+                                    }
+                                }
+                            };
+                            duration = decoded.duration_secs;
+                            current_path = Some(path.clone());
+                            target_sr = pcm_sr;
+                            dsd_direct = false;
+                            {
+                                let mut b = buffer.lock();
+                                b.samples = decoded.samples;
+                                b.cursor = 0;
+                                b.playing = true;
+                                b.finished = false;
+                                b.stretch.reset();
+                            }
+                            let mut s = snap.lock();
+                            s.path = Some(path);
+                            s.duration_secs = duration;
+                            s.sample_rate = pcm_sr;
+                            s.error = None;
+                            s.dsd_direct = false;
+                            s.finished = false;
+                            s.gapless_armed = false;
+                            s.status = pcm_play_status(pcm_exclusive, prefer_exclusive, pcm_sr, None);
+                            s.mode = mode;
+                            s.waveform.clear();
+                            s.spectrogram = SpecGram::empty();
+                            s.pitch = PitchContour::empty();
+                            s.live_spectrogram = SpecGram::empty();
+                            s.live_pitch = PitchContour::empty();
+                            s.live_spectrum.clear();
+                            pending_overview_spec = true;
+                            pending_waveform = true;
+                            continue;
+                        }
                         duration = decoded.duration_secs;
                         current_path = Some(path.clone());
                         target_sr = pcm_sr;
@@ -1252,7 +1581,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         s.dsd_direct = false;
                         s.finished = false;
                         s.gapless_armed = false;
-                        s.status = "playing · gapless".into();
+                        s.status = if pcm_exclusive {
+                            pcm_play_status(true, true, pcm_sr, None)
+                        } else {
+                            "playing · gapless".into()
+                        };
                         s.mode = mode;
                         s.waveform = wave;
                         s.spectrogram = spec;

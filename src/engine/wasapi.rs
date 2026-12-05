@@ -341,7 +341,7 @@ struct ReadyExclusive {
 }
 
 /// Open exclusive PCM on `preferred` (empty = OS default).
-/// Tries integer PCM at `native_rate`, then float, then float at the mix rate.
+/// Tries 24-bit, float, then 16-bit at `native_rate`, then the same order at the mix rate.
 /// Does not call `Initialize` when every candidate fails `IsFormatSupported`.
 pub fn start_exclusive_pcm(
     buffer: Arc<Mutex<SharedBuffer>>,

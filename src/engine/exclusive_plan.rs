@@ -40,29 +40,32 @@ pub struct ExclusiveCandidate {
     pub layout: ExclusiveLayout,
 }
 
-/// Integer PCM at the file rate, then float at that rate, then float at the mix rate.
+fn push_rate(out: &mut Vec<ExclusiveCandidate>, sample_rate: u32) {
+    out.push(ExclusiveCandidate {
+        sample_rate,
+        layout: ExclusiveLayout::Pcm24In32,
+    });
+    out.push(ExclusiveCandidate {
+        sample_rate,
+        layout: ExclusiveLayout::Float32,
+    });
+    out.push(ExclusiveCandidate {
+        sample_rate,
+        layout: ExclusiveLayout::Pcm16,
+    });
+}
+
+/// Integer PCM at the file rate, then float, then 16-bit.
+/// The same order is repeated at the mix rate when that rate differs.
+/// Bluetooth endpoints often accept only 16-bit at the mix rate.
 /// The shared-mode path is the caller's next step when this list is empty or rejected.
 pub fn exclusive_pcm_plan(native_rate: u32, mix_rate: u32) -> Vec<ExclusiveCandidate> {
     let mut out = Vec::new();
     if plausible_pcm_rate(native_rate) {
-        out.push(ExclusiveCandidate {
-            sample_rate: native_rate,
-            layout: ExclusiveLayout::Pcm24In32,
-        });
-        out.push(ExclusiveCandidate {
-            sample_rate: native_rate,
-            layout: ExclusiveLayout::Float32,
-        });
-        out.push(ExclusiveCandidate {
-            sample_rate: native_rate,
-            layout: ExclusiveLayout::Pcm16,
-        });
+        push_rate(&mut out, native_rate);
     }
     if plausible_pcm_rate(mix_rate) && mix_rate != native_rate {
-        out.push(ExclusiveCandidate {
-            sample_rate: mix_rate,
-            layout: ExclusiveLayout::Float32,
-        });
+        push_rate(&mut out, mix_rate);
     }
     out
 }
@@ -110,7 +113,15 @@ mod tests {
                 },
                 ExclusiveCandidate {
                     sample_rate: 48_000,
+                    layout: ExclusiveLayout::Pcm24In32,
+                },
+                ExclusiveCandidate {
+                    sample_rate: 48_000,
                     layout: ExclusiveLayout::Float32,
+                },
+                ExclusiveCandidate {
+                    sample_rate: 48_000,
+                    layout: ExclusiveLayout::Pcm16,
                 },
             ]
         );
@@ -126,12 +137,30 @@ mod tests {
     #[test]
     fn dsd_rate_is_not_a_pcm_candidate() {
         let plan = exclusive_pcm_plan(2_822_400, 48_000);
+        assert_eq!(plan.len(), 3);
+        assert!(plan.iter().all(|c| c.sample_rate == 48_000));
+        assert_eq!(plan.last().map(|c| c.layout), Some(ExclusiveLayout::Pcm16));
+    }
+
+    #[test]
+    fn mix_rate_fallback_includes_pcm16() {
+        let plan = exclusive_pcm_plan(0, 48_000);
         assert_eq!(
             plan,
-            vec![ExclusiveCandidate {
-                sample_rate: 48_000,
-                layout: ExclusiveLayout::Float32,
-            }]
+            vec![
+                ExclusiveCandidate {
+                    sample_rate: 48_000,
+                    layout: ExclusiveLayout::Pcm24In32,
+                },
+                ExclusiveCandidate {
+                    sample_rate: 48_000,
+                    layout: ExclusiveLayout::Float32,
+                },
+                ExclusiveCandidate {
+                    sample_rate: 48_000,
+                    layout: ExclusiveLayout::Pcm16,
+                },
+            ]
         );
     }
 

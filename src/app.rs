@@ -1301,7 +1301,7 @@ impl HiFiApp {
 
             ui.separator();
             ui.label(bright(&tr.t("theme")));
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for id in ThemeId::all() {
                     let selected = self.theme_id == id;
                     if ui

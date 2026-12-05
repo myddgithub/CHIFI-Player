@@ -85,6 +85,10 @@ pub enum ThemePersist {
     Black,
     Warm,
     Blue,
+    Forest,
+    Rose,
+    Mist,
+    Oled,
 }
 
 impl From<ThemeId> for ThemePersist {
@@ -93,6 +97,10 @@ impl From<ThemeId> for ThemePersist {
             ThemeId::Black => ThemePersist::Black,
             ThemeId::Warm => ThemePersist::Warm,
             ThemeId::Blue => ThemePersist::Blue,
+            ThemeId::Forest => ThemePersist::Forest,
+            ThemeId::Rose => ThemePersist::Rose,
+            ThemeId::Mist => ThemePersist::Mist,
+            ThemeId::Oled => ThemePersist::Oled,
         }
     }
 }
@@ -103,6 +111,10 @@ impl From<ThemePersist> for ThemeId {
             ThemePersist::Black => ThemeId::Black,
             ThemePersist::Warm => ThemeId::Warm,
             ThemePersist::Blue => ThemeId::Blue,
+            ThemePersist::Forest => ThemeId::Forest,
+            ThemePersist::Rose => ThemeId::Rose,
+            ThemePersist::Mist => ThemeId::Mist,
+            ThemePersist::Oled => ThemeId::Oled,
         }
     }
 }

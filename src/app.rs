@@ -81,6 +81,12 @@ pub struct HiFiApp {
     duration_probe_inflight: HashSet<usize>,
     /// Library sidebar filter: all / favorites / folder.
     lib_filter: LibFilter,
+    /// Force-open folder-tree ancestors of this path (resume / reveal).
+    folder_reveal: Option<PathBuf>,
+    /// Scroll the library pane so the selected folder row is visible (once).
+    scroll_lib_to_folder: bool,
+    /// Keep trying expand/scroll for a few frames (layout may need a pass).
+    folder_reveal_frames: u8,
     cover_textures: HashMap<PathBuf, egui::TextureHandle>,
     /// App mark (E logo) — used on macOS where the title bar is traffic lights only.
     app_logo: Option<egui::TextureHandle>,
@@ -266,6 +272,9 @@ impl HiFiApp {
         // Resume last track (paused at last position) when still in the library.
         let mut selected = None;
         let mut lib_filter = LibFilter::All;
+        let mut folder_reveal = None;
+        let mut scroll_lib_to_folder = false;
+        let mut folder_reveal_frames = 0_u8;
         let mut resume_pending = None;
         let mut status_line = status_line;
         if let Some(ref path) = last_track_path {
@@ -279,6 +288,9 @@ impl HiFiApp {
                 selected = Some(idx);
                 let folder = PathBuf::from(&track.folder);
                 if !folder.as_os_str().is_empty() {
+                    folder_reveal = Some(folder.clone());
+                    scroll_lib_to_folder = true;
+                    folder_reveal_frames = 12;
                     lib_filter = LibFilter::Folder(folder);
                 }
                 let pos = last_position_secs;
@@ -322,6 +334,9 @@ impl HiFiApp {
             duration_probe_tx,
             duration_probe_inflight: HashSet::new(),
             lib_filter,
+            folder_reveal,
+            scroll_lib_to_folder,
+            folder_reveal_frames,
             cover_textures: HashMap::new(),
             app_logo: None,
             cover_miss: HashSet::new(),
@@ -885,7 +900,7 @@ impl HiFiApp {
         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
             self.status_line = self.tr().t("importing");
             let n = self.library.add_folder(&folder);
-            self.lib_filter = LibFilter::Folder(folder);
+            self.reveal_library_folder(folder);
             self.status_line = self.tr().tf("imported_folder", n);
             if n > 0 {
                 self.mark_persist();
@@ -1040,7 +1055,19 @@ impl HiFiApp {
         None
     }
 
+    /// Expand library tree ancestors of `folder` and scroll that row into view.
+    fn reveal_library_folder(&mut self, folder: PathBuf) {
+        if folder.as_os_str().is_empty() {
+            return;
+        }
+        self.folder_reveal = Some(folder.clone());
+        self.scroll_lib_to_folder = true;
+        self.folder_reveal_frames = 12;
+        self.lib_filter = LibFilter::Folder(folder);
+    }
+
     /// `depth == 0` = import roots (expanded); deeper levels stay collapsed by default.
+    /// When `reveal` is set, force-open every ancestor so the target folder is visible.
     /// Toggle column is fixed-width so labels at the same depth stay left-aligned.
     fn show_folder_tree(
         ui: &mut egui::Ui,
@@ -1048,6 +1075,8 @@ impl HiFiApp {
         filter: &mut LibFilter,
         depth: u32,
         open_folder_label: &str,
+        reveal: Option<&Path>,
+        scroll_to_sel: &mut bool,
     ) {
         const INDENT: f32 = 14.0;
         const TOGGLE_W: f32 = 16.0;
@@ -1058,9 +1087,17 @@ impl HiFiApp {
             let has_children = !node.children.is_empty();
             let id = ui.make_persistent_id(("folder", node.path.to_string_lossy().to_string()));
             let default_open = depth == 0;
+            // Ancestors of the reveal target must be open so the selected row is reachable.
+            let force_open = reveal
+                .map(|r| path_is_strict_ancestor(&node.path, r))
+                .unwrap_or(false);
             let mut open = if has_children {
                 ui.ctx().data_mut(|d| {
-                    *d.get_temp_mut_or_insert_with(id, || default_open)
+                    let v = d.get_temp_mut_or_insert_with(id, || default_open || force_open);
+                    if force_open {
+                        *v = true;
+                    }
+                    *v
                 })
             } else {
                 false
@@ -1092,6 +1129,10 @@ impl HiFiApp {
                 if resp.clicked() {
                     *filter = LibFilter::Folder(node.path.clone());
                 }
+                if is_sel && *scroll_to_sel {
+                    resp.scroll_to_me(Some(egui::Align::Center));
+                    *scroll_to_sel = false;
+                }
                 resp.context_menu(|ui| {
                     if ui.button(open_folder_label).clicked() {
                         Self::open_path_in_os(&node.path);
@@ -1103,7 +1144,15 @@ impl HiFiApp {
             if has_children && open {
                 let children: Vec<FolderNode> =
                     node.children_natural().into_iter().cloned().collect();
-                Self::show_folder_tree(ui, &children, filter, depth + 1, open_folder_label);
+                Self::show_folder_tree(
+                    ui,
+                    &children,
+                    filter,
+                    depth + 1,
+                    open_folder_label,
+                    reveal,
+                    scroll_to_sel,
+                );
             }
         }
     }
@@ -2564,13 +2613,27 @@ impl eframe::App for HiFiApp {
                         } else {
                             let tree = self.library.folder_tree().clone();
                             let open_label = tr.t("open_containing_folder");
+                            let reveal = self.folder_reveal.clone();
                             Self::show_folder_tree(
                                 ui,
                                 &tree,
                                 &mut self.lib_filter,
                                 0,
                                 &open_label,
+                                reveal.as_deref(),
+                                &mut self.scroll_lib_to_folder,
                             );
+                            if self.folder_reveal.is_some() {
+                                self.folder_reveal_frames =
+                                    self.folder_reveal_frames.saturating_sub(1);
+                                if self.folder_reveal_frames == 0 || !self.scroll_lib_to_folder {
+                                    // Drop force-open so the user can collapse parents again.
+                                    self.folder_reveal = None;
+                                    self.scroll_lib_to_folder = false;
+                                } else {
+                                    ui.ctx().request_repaint();
+                                }
+                            }
                         }
                     });
             });
@@ -3627,6 +3690,25 @@ fn shorten(s: &str, n: usize) -> String {
 
 fn paths_eq(a: &Path, b: &Path) -> bool {
     a == b || a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+/// True when `ancestor` is a strict parent path of `descendant` (not equal).
+fn path_is_strict_ancestor(ancestor: &Path, descendant: &Path) -> bool {
+    if paths_eq(ancestor, descendant) {
+        return false;
+    }
+    if descendant.starts_with(ancestor) {
+        return true;
+    }
+    // Windows / mixed-case paths: compare lowercase string forms with separator boundary.
+    let a = ancestor.to_string_lossy().to_ascii_lowercase();
+    let d = descendant.to_string_lossy().to_ascii_lowercase();
+    if !d.starts_with(a.as_str()) {
+        return false;
+    }
+    d.as_bytes().get(a.len()).is_some_and(|&c| {
+        c == b'\\' || c == b'/'
+    })
 }
 
 fn resize_color_image(img: &egui::ColorImage, max_side: usize) -> egui::ColorImage {

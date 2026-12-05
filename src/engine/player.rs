@@ -29,6 +29,8 @@ pub enum PlaybackMode {
 pub enum EngineCommand {
     LoadAndPlay(PathBuf),
     PrimeNext(PathBuf),
+    /// Forget a primed gapless buffer without stopping the current track.
+    DropPrime,
     Pause,
     Resume,
     Stop,
@@ -288,6 +290,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         .unwrap_or_default()
                 ),
                 EngineCommand::PrimeNext(_) => "PrimeNext".into(),
+                EngineCommand::DropPrime => "DropPrime".into(),
                 EngineCommand::Pause => "Pause".into(),
                 EngineCommand::Resume => "Resume".into(),
                 EngineCommand::Stop => "Stop".into(),
@@ -323,6 +326,10 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
                 EngineCommand::SetDsp(settings) => {
                     buffer.lock().dsp.set_settings(settings);
+                }
+                EngineCommand::DropPrime => {
+                    primed_next = None;
+                    prime_rx = None;
                 }
                 EngineCommand::PrimeNext(path) => {
                     // Same-path prime is intentional for RepeatOne gapless loops.

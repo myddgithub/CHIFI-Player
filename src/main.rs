@@ -12,6 +12,7 @@ mod m3u;
 mod media_keys;
 mod network;
 mod persist;
+mod queue;
 mod theme;
 #[cfg(target_os = "windows")]
 mod win_icon;

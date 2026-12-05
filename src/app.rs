@@ -2,6 +2,7 @@ use eframe::egui;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use crate::cover;
 use crate::engine::dsp::{DspSettings, ReplayGainMode, EQ_BANDS, EQ_FREQS};
@@ -13,11 +14,13 @@ use crate::m3u;
 use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
 use crate::media_keys::{MediaCmd, OsMedia};
 use crate::persist::{self, AppState, VizModePersist};
+use crate::queue::{PlayQueue, SleepPlan};
 use crate::theme::{self, ThemeId};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RightTab {
     Playlist,
+    Queue,
     Settings,
 }
 
@@ -87,6 +90,16 @@ pub struct HiFiApp {
     lib_filter: LibFilter,
     /// Library indices parallel to `LibFilter::Playlist.paths`. Rebuilt when stale.
     playlist_rows: Vec<usize>,
+    /// Upcoming tracks played before the visible list. Session only.
+    play_queue: PlayQueue,
+    /// Set when `play_next` already popped the queue, so the following
+    /// path-change does not pop the new front as well.
+    skip_queue_pop: bool,
+    /// `last_engine_cmd` at the moment `skip_queue_pop` was set.
+    skip_anchor_cmd: String,
+    /// Previous frame's `PlayerSnapshot::last_cmd`.
+    last_engine_cmd: String,
+    sleep: SleepPlan,
     /// Force-open folder-tree ancestors of this path (resume / reveal).
     folder_reveal: Option<PathBuf>,
     /// Scroll the library pane so the selected folder row is visible (once).
@@ -353,6 +366,11 @@ impl HiFiApp {
             duration_probe_inflight: HashSet::new(),
             lib_filter,
             playlist_rows: Vec::new(),
+            play_queue: PlayQueue::default(),
+            skip_queue_pop: false,
+            skip_anchor_cmd: String::new(),
+            last_engine_cmd: String::new(),
+            sleep: SleepPlan::Off,
             folder_reveal,
             scroll_lib_to_folder,
             folder_reveal_frames,
@@ -965,11 +983,236 @@ impl HiFiApp {
     }
 
     fn prime_following_track(&mut self) {
+        if matches!(self.sleep, SleepPlan::EndOfTrack) {
+            self.engine.send(EngineCommand::DropPrime);
+            return;
+        }
+        if self.mode != PlaybackMode::RepeatOne {
+            if let Some(path) = self.queue_front_path() {
+                self.engine.send(EngineCommand::PrimeNext(path));
+                return;
+            }
+        }
         let Some(next_idx) = self.next_visible_index(1) else {
+            // Nothing to follow (end of list, or shuffle with an empty queue).
+            // Drop a stale prime so a removed queue head cannot still gapless-start.
+            self.engine.send(EngineCommand::DropPrime);
             return;
         };
         if let Some(t) = self.library.tracks.get(next_idx) {
             self.engine.send(EngineCommand::PrimeNext(t.path.clone()));
+        } else {
+            self.engine.send(EngineCommand::DropPrime);
+        }
+    }
+
+    fn arm_queue_skip(&mut self) {
+        self.skip_queue_pop = true;
+        self.skip_anchor_cmd = self.last_engine_cmd.clone();
+    }
+
+    /// First queued path that is still in the library. Drops missing heads.
+    fn queue_front_path(&mut self) -> Option<PathBuf> {
+        while let Some(path) = self.play_queue.front().map(|p| p.to_path_buf()) {
+            if self
+                .library
+                .tracks
+                .iter()
+                .any(|track| m3u::same_path(&track.path, &path))
+            {
+                return Some(path);
+            }
+            self.play_queue.pop_front();
+        }
+        None
+    }
+
+    fn pop_queue_index(&mut self) -> Option<usize> {
+        loop {
+            let path = self.play_queue.front()?.to_path_buf();
+            if let Some(idx) = self
+                .library
+                .tracks
+                .iter()
+                .position(|track| m3u::same_path(&track.path, &path))
+            {
+                self.play_queue.pop_front();
+                return Some(idx);
+            }
+            self.play_queue.pop_front();
+        }
+    }
+
+    fn enqueue(&mut self, idx: usize, front: bool) {
+        let Some(track) = self.library.tracks.get(idx) else {
+            return;
+        };
+        let title = track.title.clone();
+        let path = track.path.clone();
+        if front {
+            self.play_queue.push_front(path);
+            self.status_line = self.tr().tf("queue_next_ok", title);
+        } else {
+            self.play_queue.push_back(path);
+            self.status_line = self.tr().tf("queue_added", title);
+        }
+        self.prime_following_track();
+    }
+
+    fn arm_sleep_minutes(&mut self, mins: u64) {
+        self.sleep = SleepPlan::minutes_from_now(mins);
+        self.status_line = self.tr().tf("sleep_started", mins);
+    }
+
+    fn arm_sleep_end_of_track(&mut self) {
+        self.sleep = SleepPlan::EndOfTrack;
+        self.engine.send(EngineCommand::DropPrime);
+        self.status_line = self.tr().t("sleep_end_armed");
+    }
+
+    fn cancel_sleep(&mut self) {
+        if matches!(self.sleep, SleepPlan::Off) {
+            return;
+        }
+        self.sleep = SleepPlan::Off;
+        self.prime_following_track();
+        self.status_line = self.tr().t("sleep_off");
+    }
+
+    fn fire_sleep(&mut self) {
+        self.sleep = SleepPlan::Off;
+        self.advance_armed = false;
+        self.engine.send(EngineCommand::DropPrime);
+        self.engine.send(EngineCommand::Pause);
+        self.status_line = self.tr().t("sleep_fired");
+    }
+
+    fn poll_sleep(&mut self, ctx: &egui::Context, snap_finished: bool) {
+        if self.sleep.due(Instant::now()) {
+            self.fire_sleep();
+            return;
+        }
+        if matches!(self.sleep, SleepPlan::EndOfTrack) && snap_finished && self.advance_armed {
+            self.fire_sleep();
+            return;
+        }
+        if matches!(self.sleep, SleepPlan::Deadline(_)) {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    fn sleep_menu(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        let label = match self.sleep {
+            SleepPlan::Off => tr.t("sleep"),
+            SleepPlan::Deadline(deadline) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                tr.tf("sleep_left", format_time(left.as_secs_f64()))
+            }
+            SleepPlan::EndOfTrack => tr.t("sleep_end_short"),
+        };
+        ui.menu_button(egui::RichText::new(label).small(), |ui| {
+            for mins in [15_u64, 30, 45, 60, 90] {
+                if ui.button(tr.tf("sleep_min", mins)).clicked() {
+                    self.arm_sleep_minutes(mins);
+                    ui.close_menu();
+                }
+            }
+            if ui.button(tr.t("sleep_end_track")).clicked() {
+                self.arm_sleep_end_of_track();
+                ui.close_menu();
+            }
+            if !matches!(self.sleep, SleepPlan::Off) && ui.button(tr.t("sleep_cancel")).clicked() {
+                self.cancel_sleep();
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn draw_queue_panel(&mut self, ui: &mut egui::Ui, tr: &crate::i18n::Tr) {
+        ui.horizontal(|ui| {
+            if ui.button(tr.t("queue_clear")).clicked() {
+                self.play_queue.clear();
+                self.prime_following_track();
+            }
+            if let Some(idx) = self.selected {
+                if ui.button(tr.t("queue_add_current")).clicked() {
+                    self.enqueue(idx, false);
+                }
+            }
+        });
+        if self.play_queue.is_empty() {
+            ui.label(
+                egui::RichText::new(tr.t("queue_empty"))
+                    .color(theme::TEXT_DIM())
+                    .small(),
+            );
+            return;
+        }
+        let remove_label = tr.t("queue_remove");
+        let paths: Vec<PathBuf> = self.play_queue.paths().to_vec();
+        let mut remove_at: Option<usize> = None;
+        let mut play_at: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (row, path) in paths.iter().enumerate() {
+                    let title = self
+                        .library
+                        .tracks
+                        .iter()
+                        .find(|track| m3u::same_path(&track.path, path))
+                        .map(|track| track.title.clone())
+                        .unwrap_or_else(|| {
+                            path.file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string())
+                        });
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{:>2}", row + 1))
+                                .monospace()
+                                .small()
+                                .color(theme::TEXT_DIM()),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(&title).color(theme::TEXT_BRIGHT()),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            play_at = Some(row);
+                        }
+                        if ui.button(&remove_label).clicked() {
+                            remove_at = Some(row);
+                        }
+                    });
+                }
+            });
+        if play_at.is_some() {
+            remove_at = None;
+        }
+        if let Some(row) = play_at {
+            let path = self.play_queue.paths().get(row).cloned();
+            self.play_queue.remove(row);
+            if let Some(path) = path {
+                if let Some(idx) = self
+                    .library
+                    .tracks
+                    .iter()
+                    .position(|track| m3u::same_path(&track.path, &path))
+                {
+                    self.arm_queue_skip();
+                    self.play_index(idx);
+                }
+            }
+            self.prime_following_track();
+        } else if let Some(row) = remove_at {
+            self.play_queue.remove(row);
+            self.prime_following_track();
         }
     }
 
@@ -1011,6 +1254,13 @@ impl HiFiApp {
     }
 
     fn play_next(&mut self, dir: i32) {
+        if dir > 0 && self.mode != PlaybackMode::RepeatOne {
+            if let Some(idx) = self.pop_queue_index() {
+                self.arm_queue_skip();
+                self.play_index(idx);
+                return;
+            }
+        }
         let indices = self.visible_indices();
         if indices.is_empty() {
             return;
@@ -2220,6 +2470,9 @@ impl HiFiApp {
                     self.library = Library::default();
                     self.selected = None;
                     self.lib_filter = LibFilter::All;
+                    self.play_queue.clear();
+                    self.playlist_rows.clear();
+                    self.prime_following_track();
                     self.cover_textures.clear();
                     self.cover_decoded.clear();
                     self.cover_miss.clear();
@@ -2623,9 +2876,24 @@ impl eframe::App for HiFiApp {
             }
         }
 
-        if snap.path != self.last_snap_path {
+        let path_changed = snap.path != self.last_snap_path;
+        // `send(LoadAndPlay)` stamps last_cmd as "queue LoadAndPlay …" immediately.
+        // The engine later replaces that with "LoadAndPlay …". Only the latter means
+        // the load finished; a same-path load never trips `path_changed`.
+        let load_acked = self.skip_queue_pop
+            && snap.last_cmd != self.skip_anchor_cmd
+            && snap.last_cmd.starts_with("LoadAndPlay");
+        let mut skip_consumed = false;
+        if path_changed {
             self.last_snap_path = snap.path.clone();
             if let Some(path) = snap.path.as_ref() {
+                if self.skip_queue_pop {
+                    self.skip_queue_pop = false;
+                    skip_consumed = true;
+                } else if self.mode != PlaybackMode::RepeatOne && self.play_queue.front_matches(path)
+                {
+                    self.play_queue.pop_front();
+                }
                 if let Some((idx, track)) = self
                     .library
                     .tracks
@@ -2640,6 +2908,9 @@ impl eframe::App for HiFiApp {
                     self.prime_following_track();
                 }
             }
+        } else if load_acked {
+            self.skip_queue_pop = false;
+            skip_consumed = true;
         }
 
         // Publish Now Playing / SMTC metadata for OS media keys.
@@ -2681,10 +2952,24 @@ impl eframe::App for HiFiApp {
             );
         }
         // RepeatOne gapless keeps the same path — re-prime on falling edge of gapless_armed.
+        // A queued copy of the same file also swaps without a path change.
         if self.prev_gapless_armed && !snap.gapless_armed && snap.playing {
+            // Same-path gapless (queue head is the file already playing) has no
+            // path change. A manual play_next of that same file also drops
+            // gapless_armed; `skip_consumed` keeps that from popping twice.
+            if !path_changed && !skip_consumed && self.mode != PlaybackMode::RepeatOne {
+                if self.skip_queue_pop {
+                    self.skip_queue_pop = false;
+                } else if let Some(path) = snap.path.as_ref() {
+                    if self.play_queue.front_matches(path) {
+                        self.play_queue.pop_front();
+                    }
+                }
+            }
             self.prime_following_track();
         }
         self.prev_gapless_armed = snap.gapless_armed;
+        self.last_engine_cmd = snap.last_cmd.clone();
         // Persist duration learned from playback.
         if let Some(idx) = self.selected {
             if snap.duration_secs > 0.5 {
@@ -2715,6 +3000,8 @@ impl eframe::App for HiFiApp {
                 self.engine.send(EngineCommand::Seek(a));
             }
         }
+
+        self.poll_sleep(ctx, snap.finished);
 
         if snap.finished && self.advance_armed {
             // Engine has a primed next buffer — let it swap; do not LoadAndPlay over it.
@@ -3381,6 +3668,21 @@ impl eframe::App for HiFiApp {
                     {
                         self.right_tab = RightTab::Playlist;
                     }
+                    let queue_n = self.play_queue.len();
+                    let queue_label = if queue_n == 0 {
+                        tr.t("queue_tab")
+                    } else {
+                        format!("{} ({queue_n})", tr.t("queue_tab"))
+                    };
+                    if ui
+                        .selectable_label(
+                            self.right_tab == RightTab::Queue,
+                            egui::RichText::new(queue_label).color(theme::TEXT_BRIGHT()),
+                        )
+                        .clicked()
+                    {
+                        self.right_tab = RightTab::Queue;
+                    }
                     if ui
                         .selectable_label(
                             self.right_tab == RightTab::Settings,
@@ -3390,6 +3692,7 @@ impl eframe::App for HiFiApp {
                     {
                         self.right_tab = RightTab::Settings;
                     }
+                    self.sleep_menu(ui);
                 });
                 ui.separator();
                 match self.right_tab {
@@ -3482,9 +3785,12 @@ impl eframe::App for HiFiApp {
                         let mut rating_set: Option<(usize, u8)> = None;
                         let mut album_rating_set: Option<(usize, u8)> = None;
                         let mut album_fav_toggle: Option<(usize, bool)> = None;
+                        let mut queue_action: Option<(usize, bool)> = None;
                         let rate_hint = tr.t("rate_album_hint");
                         let album_fav_add = tr.t("album_fav_add");
                         let album_fav_clear = tr.t("album_fav_clear");
+                        let queue_add = tr.t("queue_add");
+                        let queue_next_label = tr.t("queue_next");
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .show_rows(ui, row_h, indices.len(), |ui, row_range| {
@@ -3521,6 +3827,14 @@ impl eframe::App for HiFiApp {
                                         );
                                     }
                                     row_resp.context_menu(|ui| {
+                                        if ui.button(&queue_next_label).clicked() {
+                                            queue_action = Some((idx, true));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(&queue_add).clicked() {
+                                            queue_action = Some((idx, false));
+                                            ui.close_menu();
+                                        }
                                         if ui.button(&album_fav_add).clicked() {
                                             album_fav_toggle = Some((idx, true));
                                             ui.close_menu();
@@ -3732,6 +4046,9 @@ impl eframe::App for HiFiApp {
                                 self.mark_persist();
                             }
                         }
+                        if let Some((idx, front)) = queue_action {
+                            self.enqueue(idx, front);
+                        }
                         if let Some((idx, add)) = album_fav_toggle {
                             let stars = if add { 5 } else { 0 };
                             let n = self.library.set_album_rating(idx, stars);
@@ -3744,6 +4061,9 @@ impl eframe::App for HiFiApp {
                                 self.mark_persist();
                             }
                         }
+                    }
+                    RightTab::Queue => {
+                        self.draw_queue_panel(ui, &tr);
                     }
                     RightTab::Settings => {
                         self.draw_settings_panel(ui, ctx, &snap.device_name, snap.sample_rate);

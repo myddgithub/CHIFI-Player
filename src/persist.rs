@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -40,6 +41,10 @@ pub struct AppState {
     pub last_position_secs: f64,
     #[serde(default)]
     pub dsd_mode: DsdModePersist,
+    /// Per-track lyrics timeline offset in seconds (keyed by `lyrics::track_key`).
+    /// Positive = lyrics earlier (向前); negative = lyrics later (向后).
+    #[serde(default)]
+    pub lyrics_offsets: HashMap<String, f64>,
 }
 
 fn default_true() -> bool {

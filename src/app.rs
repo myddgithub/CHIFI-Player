@@ -111,6 +111,10 @@ pub struct HiFiApp {
     lyrics: LyricsDoc,
     lyrics_key: Option<String>,
     lyrics_status: String,
+    /// Current track lyrics timeline offset (secs). + = earlier, − = later.
+    lyrics_offset_secs: f64,
+    /// Persisted offsets keyed by `lyrics::track_key`.
+    lyrics_offsets: HashMap<String, f64>,
     /// True until a duration-aware online lookup has been issued (or local hit).
     lyrics_need_duration_retry: bool,
     lyrics_rx: mpsc::Receiver<LyricsMsg>,
@@ -161,6 +165,7 @@ impl HiFiApp {
             last_track_path,
             last_position_secs,
             mut dsd_mode,
+            lyrics_offsets,
         ) = match saved {
             Some(s) => (
                 s.library,
@@ -181,6 +186,7 @@ impl HiFiApp {
                 s.last_track_path.map(PathBuf::from),
                 s.last_position_secs.max(0.0),
                 crate::engine::dsd_out::DsdOutputMode::from(s.dsd_mode),
+                s.lyrics_offsets,
             ),
             None => (
                 Library::default(),
@@ -192,6 +198,7 @@ impl HiFiApp {
                 None,
                 0.0,
                 crate::engine::dsd_out::DsdOutputMode::Pcm,
+                HashMap::new(),
             ),
         };
         // Stub builds cannot do ASIO native — avoid a persisted mode that used to
@@ -358,6 +365,8 @@ impl HiFiApp {
             lyrics: LyricsDoc::default(),
             lyrics_key: None,
             lyrics_status: String::new(),
+            lyrics_offset_secs: 0.0,
+            lyrics_offsets,
             lyrics_need_duration_retry: false,
             lyrics_rx,
             lyrics_tx,
@@ -400,6 +409,7 @@ impl HiFiApp {
                 .map(|p| p.to_string_lossy().into_owned()),
             last_position_secs: self.last_position_secs,
             dsd_mode: self.dsd_mode.into(),
+            lyrics_offsets: self.lyrics_offsets.clone(),
         };
         if let Err(e) = persist::save(&state) {
             eprintln!("persist save failed: {e:#}");
@@ -703,6 +713,12 @@ impl HiFiApp {
     fn begin_lyrics_for(&mut self, track: &crate::library::Track) {
         let key = lyrics::track_key(&track.path);
         self.lyrics_key = Some(key.clone());
+        self.lyrics_offset_secs = self
+            .lyrics_offsets
+            .get(&key)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(-30.0, 30.0);
         self.lyrics = LyricsDoc::default();
         self.lyrics_need_duration_retry = false;
         if let Some(doc) = lyrics::load_local(&track.path) {
@@ -713,6 +729,35 @@ impl HiFiApp {
         self.lyrics_status = self.tr().t("lyrics_loading");
         // Wait for duration from the engine, then query lrclib (duration improves match).
         self.lyrics_need_duration_retry = true;
+    }
+
+    /// Adjust lyrics timeline: positive = earlier (向前), negative = later (向后).
+    fn nudge_lyrics_offset(&mut self, delta: f64) {
+        let next = (self.lyrics_offset_secs + delta).clamp(-30.0, 30.0);
+        if (next - self.lyrics_offset_secs).abs() < 0.001 {
+            return;
+        }
+        self.lyrics_offset_secs = next;
+        if let Some(key) = self.lyrics_key.clone() {
+            if next.abs() < 0.001 {
+                self.lyrics_offsets.remove(&key);
+                self.lyrics_offset_secs = 0.0;
+            } else {
+                self.lyrics_offsets.insert(key, next);
+            }
+            self.mark_persist();
+        }
+    }
+
+    fn reset_lyrics_offset(&mut self) {
+        if self.lyrics_offset_secs.abs() < 0.001 && self.lyrics_key.is_none() {
+            return;
+        }
+        self.lyrics_offset_secs = 0.0;
+        if let Some(key) = self.lyrics_key.as_ref() {
+            self.lyrics_offsets.remove(key);
+        }
+        self.mark_persist();
     }
 
     fn poll_lyrics(&mut self, duration_secs: f64) {
@@ -1696,7 +1741,7 @@ impl HiFiApp {
     }
 
     fn draw_lyrics_panel(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         width: f32,
         height: f32,
@@ -1711,22 +1756,78 @@ impl HiFiApp {
             .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
 
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect.shrink(8.0)), |ui| {
-            ui.vertical_centered(|ui| {
-                ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(tr.t("lyrics"))
+                        .color(theme::TEXT_BRIGHT())
+                        .small()
+                        .strong(),
+                );
+                if !self.lyrics_status.is_empty() {
                     ui.label(
-                        egui::RichText::new(tr.t("lyrics"))
-                            .color(theme::TEXT_BRIGHT())
-                            .small()
-                            .strong(),
+                        egui::RichText::new(&self.lyrics_status)
+                            .color(theme::TEXT_DIM())
+                            .small(),
                     );
-                    if !self.lyrics_status.is_empty() {
+                }
+                // Timeline nudge: 向前 = earlier (+), 向后 = later (−). Right-click ±0.1s.
+                if self.lyrics.synced && !self.lyrics.lines.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let off = self.lyrics_offset_secs;
+                        let off_label = if off.abs() < 0.05 {
+                            "0.0s".to_string()
+                        } else {
+                            format!("{off:+.1}s")
+                        };
+                        let tip = tr.tf("lyrics_offset_tip", &off_label);
+                        if ui
+                            .small_button("↺")
+                            .on_hover_text(format!("{} · {}", tip, tr.t("lyrics_offset_reset")))
+                            .clicked()
+                        {
+                            self.reset_lyrics_offset();
+                        }
+                        let fine = tr.t("lyrics_offset_fine");
+                        let earlier = ui
+                            .small_button("+0.5")
+                            .on_hover_text(format!(
+                                "{} · {} · {}",
+                                tip,
+                                tr.t("lyrics_offset_earlier"),
+                                fine
+                            ));
+                        if earlier.clicked() {
+                            self.nudge_lyrics_offset(0.5);
+                        }
+                        if earlier.secondary_clicked() {
+                            self.nudge_lyrics_offset(0.1);
+                        }
                         ui.label(
-                            egui::RichText::new(&self.lyrics_status)
-                                .color(theme::TEXT_DIM())
-                                .small(),
+                            egui::RichText::new(&off_label)
+                                .color(if off.abs() < 0.05 {
+                                    theme::TEXT_DIM()
+                                } else {
+                                    theme::ACCENT()
+                                })
+                                .small()
+                                .monospace(),
                         );
-                    }
-                });
+                        let later = ui
+                            .small_button("−0.5")
+                            .on_hover_text(format!(
+                                "{} · {} · {}",
+                                tip,
+                                tr.t("lyrics_offset_later"),
+                                fine
+                            ));
+                        if later.clicked() {
+                            self.nudge_lyrics_offset(-0.5);
+                        }
+                        if later.secondary_clicked() {
+                            self.nudge_lyrics_offset(-0.1);
+                        }
+                    });
+                }
             });
             if self.lyrics.lines.is_empty() {
                 // No lyrics: show current track metadata in the lyrics area.
@@ -1822,12 +1923,14 @@ impl HiFiApp {
                 }
                 return;
             }
-            let active = lyrics::active_line_index(&self.lyrics, pos);
+            // Offset: + earlier (向前), − later (向后).
+            let lyric_pos = (pos + self.lyrics_offset_secs).max(0.0);
+            let active = lyrics::active_line_index(&self.lyrics, lyric_pos);
             let active_size = self.lyrics_font_size.clamp(12.0, 36.0);
             let inactive_size = (active_size - 2.0).max(11.0);
             egui::ScrollArea::vertical()
                 .id_salt("lyrics_scroll")
-                .max_height(height - 28.0)
+                .max_height(height - 40.0)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -1836,7 +1939,7 @@ impl HiFiApp {
                         ui.vertical_centered(|ui| {
                             if is_active && !line.words.is_empty() {
                                 // Karaoke-style: highlight the current word by timestamp.
-                                let wi = lyrics::active_word_index(line, pos);
+                                let wi = lyrics::active_word_index(line, lyric_pos);
                                 let resp = ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     for (j, w) in line.words.iter().enumerate() {

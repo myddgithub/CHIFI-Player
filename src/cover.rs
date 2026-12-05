@@ -34,9 +34,34 @@ const SIDE_CAR_NAMES: &[&str] = &[
     "Folder.jpg",
     "Cover.jpg",
     "Front.jpg",
+    // Extra case / ext variants (NAS / case-sensitive SMB mounts).
+    "Cover.JPG",
+    "Cover.JPEG",
+    "Cover.PNG",
+    "FOLDER.JPG",
+    "cover.JPG",
 ];
 
-/// Fast path for import: only known filenames via `is_file` (no directory scan, no decode).
+/// Preferred basename stems (lowercase), ranked for `read_dir` matching.
+const SIDE_CAR_STEMS: &[&str] = &[
+    "cover",
+    "folder",
+    "front",
+    "album",
+    "albumart",
+    "albumartsmall",
+    "albumart_{large}",
+    "albumart_{small}",
+];
+
+fn is_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif"
+    )
+}
+
+/// Fast path for import: known filenames via `is_file` (no directory scan, no decode).
 pub fn find_sidecar_fast(folder: &Path) -> Option<PathBuf> {
     for name in SIDE_CAR_NAMES {
         let p = folder.join(name);
@@ -44,40 +69,84 @@ pub fn find_sidecar_fast(folder: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    // Case-insensitive / odd naming (Cover.JPG on case-sensitive mounts, "Cover 1.jpg").
+    find_sidecar_in_dir(folder)
+}
+
+fn sidecar_rank(name_lower: &str) -> Option<u8> {
+    let stem = name_lower
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(name_lower);
+    for (i, want) in SIDE_CAR_STEMS.iter().enumerate() {
+        if stem == *want {
+            return Some(i as u8);
+        }
+    }
+    // Loose: "cover.jpg", "Album Cover.png", "folder-front.webp"
+    if stem.starts_with("albumart") {
+        return Some(20);
+    }
+    if stem.contains("cover") {
+        return Some(30);
+    }
+    if stem.contains("folder") {
+        return Some(40);
+    }
+    if stem.contains("front") {
+        return Some(50);
+    }
+    if stem.contains("album") {
+        return Some(60);
+    }
     None
 }
 
-/// Broader sidecar search (may `read_dir`) — use sparingly / lazily.
+fn find_sidecar_in_dir(folder: &Path) -> Option<PathBuf> {
+    let rd = fs::read_dir(folder).ok()?;
+    let mut best: Option<(u8, PathBuf)> = None;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if !is_image_ext(ext) {
+            continue;
+        }
+        // Lossy is OK for ranking; Windows stores names as UTF-16 so Chinese paths work.
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let Some(rank) = sidecar_rank(&name) else {
+            continue;
+        };
+        if best.as_ref().map(|(r, _)| *r).unwrap_or(u8::MAX) > rank {
+            best = Some((rank, p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Broader sidecar search (may `read_dir`) — also walks 1–2 parents for multi-disc layouts
+/// where `Cover.jpg` lives in the album root while tracks sit in `CD1/` etc.
 pub fn find_sidecar(folder: &Path) -> Option<PathBuf> {
     if let Some(p) = find_sidecar_fast(folder) {
         return Some(p);
     }
-    if let Ok(rd) = fs::read_dir(folder) {
-        let mut candidates: Vec<PathBuf> = rd
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .filter(|p| {
-                let name = p
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                let ext = p
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp")
-                    && (name.contains("cover")
-                        || name.contains("folder")
-                        || name.contains("front")
-                        || name.contains("album")
-                        || name.starts_with("albumart"))
-            })
-            .collect();
-        candidates.sort();
-        return candidates.into_iter().next();
+    let mut cur = folder.to_path_buf();
+    for _ in 0..2 {
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if let Some(p) = find_sidecar_fast(parent) {
+            return Some(p);
+        }
+        cur = parent.to_path_buf();
     }
     None
 }
@@ -96,6 +165,14 @@ pub fn resolve_cover_lazy(
     };
     if let Some(p) = find_sidecar(folder) {
         return Some(p);
+    }
+    // Parent of the audio file (in case `folder` string drifted from the real parent).
+    if let Some(parent) = track_path.parent() {
+        if parent != folder {
+            if let Some(p) = find_sidecar(parent) {
+                return Some(p);
+            }
+        }
     }
     if let Some(p) = extract_embedded_to_cache(track_path, folder).ok().flatten() {
         return Some(p);
@@ -425,11 +502,26 @@ fn media_type_ext(mt: &str) -> String {
 }
 
 pub fn load_color_image(path: &Path) -> Result<egui::ColorImage> {
-    let bytes = fs::read(path)?;
-    let img = image::load_from_memory(&bytes)
-        .or_else(|_| image::open(path))
-        .map_err(|e| anyhow!("image decode: {e}"))?
-        .into_rgba8();
+    // Prefer path-based open (decoder can seek); fall back to reading all bytes.
+    let img = match image::ImageReader::open(path) {
+        Ok(reader) => reader
+            .with_guessed_format()
+            .ok()
+            .and_then(|r| r.decode().ok()),
+        Err(_) => None,
+    }
+    .or_else(|| {
+        let bytes = fs::read(path).ok()?;
+        image::load_from_memory(&bytes).ok().or_else(|| {
+            image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?
+                .decode()
+                .ok()
+        })
+    })
+    .ok_or_else(|| anyhow!("image decode failed: {}", path.display()))?
+    .into_rgba8();
     let size = [img.width() as usize, img.height() as usize];
     let pixels = img.into_raw();
     Ok(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))

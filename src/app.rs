@@ -260,7 +260,10 @@ impl HiFiApp {
             std::thread::Builder::new()
                 .name("lib-prune".into())
                 .spawn(move || {
-                    let pruned = persist::prune_missing_tracks(lib);
+                    let mut pruned = persist::prune_missing_tracks(lib);
+                    // Pick up Cover.jpg / Folder.jpg that appeared after last save
+                    // (also case variants / parent-folder layouts on Z: etc.).
+                    let _ = pruned.refresh_missing_sidecar_covers();
                     let _ = tx.send(pruned);
                 })
                 .ok();
@@ -676,6 +679,11 @@ impl HiFiApp {
     fn play_index(&mut self, idx: usize) {
         if let Some(t) = self.library.tracks.get(idx).cloned() {
             self.selected = Some(idx);
+            // Re-try cover lookup for this track (prior miss may have been a Z: glitch).
+            self.cover_miss.remove(&t.path);
+            if let Some(c) = t.cover.as_ref() {
+                self.cover_decode_miss.remove(c);
+            }
             let name = t
                 .path
                 .file_name()
@@ -1032,15 +1040,30 @@ impl HiFiApp {
                 None
             }
         })?;
+        // Stale persisted path (moved/renamed Cover.jpg) → drop and re-resolve.
         if let Some(c) = self.library.tracks.get(idx).and_then(|t| t.cover.clone()) {
-            return Some(c);
+            if c.is_file() {
+                return Some(c);
+            }
+            let track_path = self.library.tracks.get(idx).map(|t| t.path.clone());
+            if let Some(t) = self.library.tracks.get_mut(idx) {
+                t.cover = None;
+            }
+            self.cover_decode_miss.remove(&c);
+            self.cover_textures.remove(&c);
+            if let Some(tp) = track_path {
+                self.cover_miss.remove(&tp);
+            }
         }
         let track = self.library.tracks.get(idx)?;
         let path = track.path.clone();
         let folder = PathBuf::from(&track.folder);
         let artist = track.artist.clone();
         let album = track.album.clone();
-        if self.cover_miss.contains(&path) || self.cover_resolve_inflight.contains(&path) {
+        if self.cover_resolve_inflight.contains(&path) {
+            return None;
+        }
+        if self.cover_miss.contains(&path) {
             return None;
         }
         self.cover_resolve_inflight.insert(path.clone());
@@ -1913,12 +1936,13 @@ impl eframe::App for HiFiApp {
                 Ok(pruned) => {
                     let n = pruned.tracks.len();
                     if n != self.library.tracks.len() {
-                        self.library = pruned;
                         self.status_line = self.tr().tf("library_restored", n);
-                        self.mark_persist();
-                    } else {
-                        self.library = pruned;
                     }
+                    self.library = pruned;
+                    // Allow cover resolve again after sidecar rescan (Cover.jpg on Z: etc.).
+                    self.cover_miss.clear();
+                    self.cover_decode_miss.clear();
+                    self.mark_persist();
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.library_prune_rx = Some(rx);

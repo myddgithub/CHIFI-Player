@@ -329,6 +329,49 @@ impl Library {
         }
     }
 
+    /// Re-scan folders for sidecar covers (`Cover.jpg` etc.) on tracks that still lack art.
+    /// Safe to call after restoring a persisted library (covers may have been added later).
+    pub fn refresh_missing_sidecar_covers(&mut self) -> usize {
+        let idxs: Vec<usize> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.cover.as_ref().map(|p| !p.is_file()).unwrap_or(true))
+            .map(|(i, _)| i)
+            .collect();
+        for &i in &idxs {
+            if self.tracks[i]
+                .cover
+                .as_ref()
+                .map(|p| !p.is_file())
+                .unwrap_or(false)
+            {
+                self.tracks[i].cover = None;
+            }
+        }
+        self.assign_covers_fast(&idxs);
+        // Parent-folder fallback for multi-disc layouts (Cover.jpg in album root).
+        let mut folder_cover: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
+        let mut gained = 0usize;
+        for &i in &idxs {
+            let had = self.tracks[i].cover.is_some();
+            if !had {
+                let folder = self.tracks[i].folder.clone();
+                if !folder_cover.contains_key(&folder) {
+                    let cover = cover::find_sidecar(Path::new(&folder));
+                    folder_cover.insert(folder.clone(), cover);
+                }
+                if let Some(c) = folder_cover.get(&folder).cloned().flatten() {
+                    self.tracks[i].cover = Some(c);
+                }
+            }
+            if self.tracks[i].cover.is_some() {
+                gained += 1;
+            }
+        }
+        gained
+    }
+
     /// Cache a lazily resolved cover onto all tracks in the same folder.
     pub fn set_folder_cover(&mut self, folder: &str, cover: PathBuf) {
         for t in &mut self.tracks {

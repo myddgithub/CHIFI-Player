@@ -269,23 +269,48 @@ fn reverse_bits(b: u8) -> u8 {
     b.reverse_bits()
 }
 
-/// Prefer loading DoP when mode is Dop / AsioNative (native falls back here) and path is DSF.
-pub fn try_load_dop(path: &Path, mode: DsdOutputMode) -> Result<Option<DopTrack>> {
+/// True only when this path can take the DoP device (DSF, not SACD ISO).
+/// PCM-converted DSD should open exclusive PCM immediately instead.
+pub fn dop_possible(path: &Path, mode: DsdOutputMode) -> bool {
     if !mode.wants_bitperfect() {
-        return Ok(None);
+        return false;
     }
     if super::dsd::parse_sacd_path(path).is_some() {
-        // SACD ISO still goes through PCM for now.
-        return Ok(None);
+        return false;
     }
-    let ext = path
-        .extension()
+    path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext != "dsf" {
-        // DFF DoP packing differs; fall back to PCM conversion.
+        .is_some_and(|e| e.eq_ignore_ascii_case("dsf"))
+}
+
+/// Prefer loading DoP when mode is Dop / AsioNative (native falls back here) and path is DSF.
+pub fn try_load_dop(path: &Path, mode: DsdOutputMode) -> Result<Option<DopTrack>> {
+    if !dop_possible(path, mode) {
         return Ok(None);
     }
     Ok(Some(load_dsf_as_dop(path)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn sacd_iso_never_takes_dop_device() {
+        let iso = Path::new(r"Z:\music\BEYOND.iso|SACD|0|2");
+        assert!(!dop_possible(iso, DsdOutputMode::Pcm));
+        assert!(!dop_possible(iso, DsdOutputMode::Dop));
+        assert!(!dop_possible(iso, DsdOutputMode::AsioNative));
+    }
+
+    #[test]
+    fn only_dsf_in_bitperfect_mode_reserves_dop() {
+        let dsf = Path::new(r"Z:\music\track.dsf");
+        let dff = Path::new(r"Z:\music\track.dff");
+        assert!(!dop_possible(dsf, DsdOutputMode::Pcm));
+        assert!(dop_possible(dsf, DsdOutputMode::Dop));
+        assert!(dop_possible(dsf, DsdOutputMode::AsioNative));
+        assert!(!dop_possible(dff, DsdOutputMode::Dop));
+    }
 }

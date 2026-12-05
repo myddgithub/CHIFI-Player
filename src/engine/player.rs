@@ -1019,13 +1019,16 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     let is_dsd = super::dsd::is_dsd_file(&path)
                         || super::dsd::parse_sacd_path(&path).is_some();
                     let native_rate = if is_dsd { 0 } else { file_pcm_rate(&path) };
-                    // Keep an exclusive stream only when this PCM file already matches it.
+                    // DoP needs the endpoint free. SACD ISO / DFF / PCM-mode DSD do not.
+                    let dop_later = is_dsd && super::dsd_out::dop_possible(&path, dsd_mode);
+                    // Keep a healthy exclusive PCM stream for same-rate PCM and for
+                    // DSD that will be converted to PCM. A DoP file must release it.
                     let keep_exclusive = pcm_exclusive
-                        && !is_dsd
+                        && !dop_later
                         && output_open
                         && !stream_dead
                         && !was_exclusive
-                        && (native_rate == 0 || native_rate == pcm_sr);
+                        && (is_dsd || native_rate == 0 || native_rate == pcm_sr);
                     if pcm_exclusive && !keep_exclusive {
                         output_worker.close_timeout(Duration::from_secs(2));
                         output_open = false;
@@ -1091,8 +1094,28 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
 
                     // Open output before decode. The worker thread owns the device so a
-                    // sticky DAC cannot freeze this loop. PCM may try exclusive first.
-                    if !is_dsd {
+                    // sticky DAC cannot freeze this loop. PCM, and DSD that will be
+                    // converted to PCM, try exclusive first. A DoP DSF stays shared so
+                    // exclusive DoP can take the endpoint afterwards.
+                    if dop_later {
+                        if !output_open || was_exclusive || shared_needs_reopen || stream_dead {
+                            shared_needs_reopen = false;
+                            snap.lock().status = format!("正在打开音频设备… ({name})");
+                            if !reopen_shared(
+                                &output_worker,
+                                &buffer,
+                                &snap,
+                                &mut pcm_sr,
+                                &mut output_open,
+                                preferred_output.as_deref(),
+                            ) {
+                                elog("open output failed");
+                                continue;
+                            }
+                            pcm_exclusive = false;
+                        }
+                        target_sr = pcm_sr;
+                    } else {
                         let need = !output_open
                             || was_exclusive
                             || shared_needs_reopen
@@ -1118,24 +1141,6 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 }
                             }
                         }
-                        target_sr = pcm_sr;
-                    } else if !output_open || was_exclusive || shared_needs_reopen || stream_dead {
-                        shared_needs_reopen = false;
-                        snap.lock().status = format!("正在打开音频设备… ({name})");
-                        if !reopen_shared(
-                            &output_worker,
-                            &buffer,
-                            &snap,
-                            &mut pcm_sr,
-                            &mut output_open,
-                            preferred_output.as_deref(),
-                        ) {
-                            elog("open output failed");
-                            continue;
-                        }
-                        pcm_exclusive = false;
-                        target_sr = pcm_sr;
-                    } else {
                         target_sr = pcm_sr;
                     }
                     snap.lock().status = if is_dsd {
@@ -1273,19 +1278,23 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         continue;
                     }
 
-                    // If DoP failed after taking exclusive, reopen shared before PCM.
+                    // DoP failed after the shared open. PCM fallback may take exclusive.
                     if shared_needs_reopen {
                         shared_needs_reopen = false;
-                        snap.lock().status = "DoP 失败，正在恢复共享输出…".into();
-                        if !reopen_shared(
+                        snap.lock().status = "DoP 失败，正在打开 PCM 输出…".into();
+                        match open_for_pcm(
                             &output_worker,
                             &buffer,
                             &snap,
                             &mut pcm_sr,
                             &mut output_open,
+                            &mut pcm_exclusive,
                             preferred_output.as_deref(),
+                            prefer_exclusive,
+                            0,
                         ) {
-                            continue;
+                            Ok(reason) => exclusive_fallback = reason,
+                            Err(()) => continue,
                         }
                         target_sr = pcm_sr;
                     }

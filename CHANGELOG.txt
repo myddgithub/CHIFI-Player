@@ -1,10 +1,15 @@
 HiFi Player — 变更摘要
 ======================
 
+0.1.35
+------
+- 图标：改回你选定的 E 保真标记构图（左双线 / 右粗 E 杠），并保留多尺寸 .ico
+- 修复 0.1.34 Release 步骤因 working-directory 列目录失败而未发布
+  （Windows/macOS 产物当时已编过）
+
 0.1.34
 ------
-- 恢复 macOS 发版：分别提供 arm64（Apple Silicon）与 x86_64（Intel）zip
-- 若 GitHub Mac runner 再次拥堵，本 tag 仍会先发 Windows
+- 恢复 macOS 发版：分别提供 arm64 / x86_64（因 Release 步骤失败未上架）
 
 0.1.33
 ------

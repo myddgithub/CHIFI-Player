@@ -224,9 +224,11 @@ jobs:
           name: HiFiPlayer-macos-x86_64
           path: release-assets
       - name: List release assets
+        working-directory: ${{ github.workspace }}
         run: ls -la release-assets
       - uses: softprops/action-gh-release@v2
         with:
+          # Paths are from repo root (not the job default working-directory).
           files: release-assets/*.zip
           body_path: 音频播放器/hifi-player-windows/CHANGELOG.txt
           generate_release_notes: true

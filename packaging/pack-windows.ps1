@@ -27,7 +27,8 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
-$exe = "target/release/hifi_player.exe"
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
+$exe = Join-Path $targetDir "release\hifi_player.exe"
 if (-not (Test-Path $exe)) {
     Write-Error "Missing $exe — build first or drop -SkipBuild"
 }

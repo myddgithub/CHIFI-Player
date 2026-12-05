@@ -557,6 +557,10 @@ impl Library {
     }
 }
 
+pub(crate) fn is_audio_path(path: &Path) -> bool {
+    is_audio(path)
+}
+
 fn is_audio(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())

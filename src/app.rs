@@ -9,6 +9,7 @@ use crate::engine::{EngineCommand, PlaybackEngine, PlaybackMode};
 use crate::fonts::{self, FontLoadRx};
 use crate::i18n::{Lang, Tr};
 use crate::library::{FolderNode, Library};
+use crate::m3u;
 use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
 use crate::media_keys::{MediaCmd, OsMedia};
 use crate::persist::{self, AppState, VizModePersist};
@@ -27,6 +28,8 @@ enum LibFilter {
     /// Tracks with rating ≥ 1 (and albums that contain rated tracks).
     Favorites,
     Folder(PathBuf),
+    /// Session M3U order. Not saved in library.json — `sort_tracks` would drop it.
+    Playlist { name: String, paths: Vec<PathBuf> },
 }
 
 /// Background cover resolve result: track path → optional image path.
@@ -80,8 +83,10 @@ pub struct HiFiApp {
     duration_probe_rx: mpsc::Receiver<(usize, crate::engine::decoder::ProbeInfo)>,
     duration_probe_tx: mpsc::Sender<(usize, crate::engine::decoder::ProbeInfo)>,
     duration_probe_inflight: HashSet<usize>,
-    /// Library sidebar filter: all / favorites / folder.
+    /// Library sidebar filter: all / favorites / folder / session playlist.
     lib_filter: LibFilter,
+    /// Library indices parallel to `LibFilter::Playlist.paths`. Rebuilt when stale.
+    playlist_rows: Vec<usize>,
     /// Force-open folder-tree ancestors of this path (resume / reveal).
     folder_reveal: Option<PathBuf>,
     /// Scroll the library pane so the selected folder row is visible (once).
@@ -347,6 +352,7 @@ impl HiFiApp {
             duration_probe_tx,
             duration_probe_inflight: HashSet::new(),
             lib_filter,
+            playlist_rows: Vec::new(),
             folder_reveal,
             scroll_lib_to_folder,
             folder_reveal_frames,
@@ -879,12 +885,76 @@ impl HiFiApp {
     }
 
     fn visible_indices(&self) -> Vec<usize> {
+        if let LibFilter::Playlist { .. } = &self.lib_filter {
+            return self.playlist_visible();
+        }
         let (folder, favorites) = match &self.lib_filter {
             LibFilter::All => (None, false),
             LibFilter::Favorites => (None, true),
             LibFilter::Folder(p) => (Some(p.as_path()), false),
+            LibFilter::Playlist { .. } => (None, false),
         };
         self.library.filtered(&self.query, folder, favorites)
+    }
+
+    fn playlist_visible(&self) -> Vec<usize> {
+        let q = self.query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.playlist_rows.clone();
+        }
+        self.playlist_rows
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                self.library
+                    .tracks
+                    .get(idx)
+                    .is_some_and(|track| track_matches_query(track, &q))
+            })
+            .collect()
+    }
+
+    /// Map playlist paths onto current library indices. Rewrites paths to the
+    /// stored library path so later frames compare equal without allocating.
+    fn refresh_playlist_rows(&mut self) {
+        let Some(paths) = (match &self.lib_filter {
+            LibFilter::Playlist { paths, .. } => Some(paths.clone()),
+            _ => None,
+        }) else {
+            self.playlist_rows.clear();
+            return;
+        };
+        let fresh = paths.len() == self.playlist_rows.len()
+            && paths.iter().zip(&self.playlist_rows).all(|(path, &idx)| {
+                self.library
+                    .tracks
+                    .get(idx)
+                    .is_some_and(|track| track.path == *path)
+            });
+        if fresh {
+            return;
+        }
+        let mut by_path: HashMap<String, usize> =
+            HashMap::with_capacity(self.library.tracks.len());
+        for (idx, track) in self.library.tracks.iter().enumerate() {
+            by_path.entry(m3u::path_key(&track.path)).or_insert(idx);
+        }
+        let mut rows = Vec::with_capacity(paths.len());
+        let mut canon = Vec::with_capacity(paths.len());
+        for path in &paths {
+            let Some(&idx) = by_path.get(&m3u::path_key(path)) else {
+                continue;
+            };
+            let Some(track) = self.library.tracks.get(idx) else {
+                continue;
+            };
+            canon.push(track.path.clone());
+            rows.push(idx);
+        }
+        self.playlist_rows = rows;
+        if let LibFilter::Playlist { paths, .. } = &mut self.lib_filter {
+            *paths = canon;
+        }
     }
 
     fn set_play_mode(&mut self, mode: PlaybackMode) {
@@ -1008,6 +1078,183 @@ impl HiFiApp {
         }
     }
 
+    fn open_m3u_dialog(&mut self) {
+        let filter = self.tr().t("m3u_filter");
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(&filter, &["m3u8", "m3u"])
+            .pick_file()
+        {
+            self.open_m3u_files(&[path]);
+        }
+    }
+
+    fn save_m3u_dialog(&mut self) {
+        self.refresh_playlist_rows();
+        let indices = match &self.lib_filter {
+            LibFilter::Playlist { .. } => self.playlist_rows.clone(),
+            _ => self.visible_indices(),
+        };
+        if indices.is_empty() {
+            self.status_line = self.tr().t("m3u_save_empty");
+            return;
+        }
+        let default_name = self.default_m3u_name();
+        let filter = self.tr().t("m3u_filter");
+        let Some(mut path) = rfd::FileDialog::new()
+            .add_filter(&filter, &["m3u8"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("m3u8");
+        }
+        let items: Vec<m3u::M3uItem> = indices
+            .iter()
+            .filter_map(|&idx| {
+                let track = self.library.tracks.get(idx)?;
+                Some(m3u::M3uItem {
+                    path: track.path.clone(),
+                    artist: track.artist.clone(),
+                    title: track.title.clone(),
+                    duration_secs: track.duration_secs,
+                })
+            })
+            .collect();
+        let text = m3u::write_m3u(&items);
+        match std::fs::write(&path, text.as_bytes()) {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| default_name);
+                self.status_line = self
+                    .tr()
+                    .t("m3u_saved")
+                    .replace("{0}", &name)
+                    .replace("{1}", &items.len().to_string());
+            }
+            Err(_) => {
+                self.status_line = self.tr().t("m3u_write_fail");
+            }
+        }
+    }
+
+    fn default_m3u_name(&self) -> String {
+        let stem = match &self.lib_filter {
+            LibFilter::Playlist { name, .. } => Path::new(name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned()),
+            LibFilter::Folder(path) => path.file_name().map(|s| s.to_string_lossy().into_owned()),
+            LibFilter::All | LibFilter::Favorites => None,
+        };
+        match stem {
+            Some(stem) if !stem.trim().is_empty() => format!("{}.m3u8", stem.trim()),
+            _ => "playlist.m3u8".into(),
+        }
+    }
+
+    /// Load one or more playlists as the session queue, in file order.
+    fn open_m3u_files(&mut self, files: &[PathBuf]) {
+        let mut known: HashMap<String, PathBuf> = HashMap::with_capacity(self.library.tracks.len());
+        for track in &self.library.tracks {
+            known
+                .entry(m3u::path_key(&track.path))
+                .or_insert_with(|| track.path.clone());
+        }
+        let mut parsed_paths = Vec::new();
+        let mut skipped_remote = 0usize;
+        let mut missing = 0usize;
+        let mut name = String::new();
+        let mut any_read = false;
+        for file in files {
+            let bytes = match std::fs::read(file) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    missing += 1;
+                    continue;
+                }
+            };
+            any_read = true;
+            if name.is_empty() {
+                name = file
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "playlist.m3u8".into());
+            }
+            let text = m3u::decode_playlist_bytes(&bytes, m3u::is_m3u8(file));
+            let base = file.parent().unwrap_or_else(|| Path::new("."));
+            let parsed = m3u::parse(&text, base);
+            skipped_remote += parsed.skipped_remote;
+            for path in parsed.paths {
+                if !crate::library::is_audio_path(&path) {
+                    missing += 1;
+                    continue;
+                }
+                let key = m3u::path_key(&path);
+                if let Some(existing) = known.get(&key) {
+                    parsed_paths.push(existing.clone());
+                } else if path.is_file() {
+                    known.insert(key, path.clone());
+                    parsed_paths.push(path);
+                } else {
+                    missing += 1;
+                }
+            }
+        }
+        if parsed_paths.is_empty() {
+            self.status_line = if any_read {
+                self.tr()
+                    .t("m3u_empty")
+                    .replace("{0}", &missing.to_string())
+                    .replace("{1}", &skipped_remote.to_string())
+            } else {
+                self.tr().t("m3u_read_fail")
+            };
+            return;
+        }
+        let keep = self
+            .selected
+            .and_then(|idx| self.library.tracks.get(idx).map(|track| track.path.clone()));
+        let added = self.library.add_files(parsed_paths.iter().cloned());
+        if let Some(path) = keep {
+            self.selected = self
+                .library
+                .tracks
+                .iter()
+                .position(|track| m3u::same_path(&track.path, &path));
+        }
+        self.lib_filter = LibFilter::Playlist {
+            name: name.clone(),
+            paths: parsed_paths,
+        };
+        self.playlist_rows.clear();
+        self.refresh_playlist_rows();
+        let count = self.playlist_rows.len();
+        if added > 0 {
+            self.mark_persist();
+            self.flush_persist_if_dirty();
+        }
+        if count == 0 {
+            self.lib_filter = LibFilter::All;
+            self.playlist_rows.clear();
+            self.status_line = self
+                .tr()
+                .t("m3u_empty")
+                .replace("{0}", &missing.to_string())
+                .replace("{1}", &skipped_remote.to_string());
+            return;
+        }
+        self.status_line = self
+            .tr()
+            .t("m3u_opened")
+            .replace("{0}", &name)
+            .replace("{1}", &count.to_string())
+            .replace("{2}", &missing.to_string())
+            .replace("{3}", &skipped_remote.to_string());
+    }
+
     /// Shared import path for file dialogs and drag-drop.
     fn import_paths(&mut self, files: Vec<PathBuf>, folders: Vec<PathBuf>) {
         let mut n = 0usize;
@@ -1032,21 +1279,29 @@ impl HiFiApp {
         }
         let mut files = Vec::new();
         let mut folders = Vec::new();
+        let mut playlists = Vec::new();
         for f in dropped {
             let Some(path) = f.path else {
                 continue;
             };
             if path.is_dir() {
                 folders.push(path);
+            } else if m3u::is_playlist(&path) {
+                playlists.push(path);
             } else {
                 files.push(path);
             }
         }
-        if files.is_empty() && folders.is_empty() {
+        if files.is_empty() && folders.is_empty() && playlists.is_empty() {
             return;
         }
-        self.status_line = self.tr().t("importing");
-        self.import_paths(files, folders);
+        if !files.is_empty() || !folders.is_empty() {
+            self.status_line = self.tr().t("importing");
+            self.import_paths(files, folders);
+        }
+        if !playlists.is_empty() {
+            self.open_m3u_files(&playlists);
+        }
     }
 
     fn seek_by(&mut self, delta_secs: f64) {
@@ -2480,6 +2735,7 @@ impl eframe::App for HiFiApp {
             self.advance_armed = true;
         }
 
+        self.refresh_playlist_rows();
         let indices = self.visible_indices();
         self.kick_duration_probes(&indices);
         let cover_path = self.ensure_cover_path();
@@ -2560,6 +2816,12 @@ impl eframe::App for HiFiApp {
                         }
                         if ui.button(tr.t("import_files")).clicked() {
                             self.import_files();
+                        }
+                        if ui.button(tr.t("save_m3u")).clicked() {
+                            self.save_m3u_dialog();
+                        }
+                        if ui.button(tr.t("open_m3u")).clicked() {
+                            self.open_m3u_dialog();
                         }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.query)
@@ -3048,6 +3310,16 @@ impl eframe::App for HiFiApp {
                     {
                         self.lib_filter = LibFilter::Favorites;
                     }
+                    let playlist_name = match &self.lib_filter {
+                        LibFilter::Playlist { name, .. } => Some(name.clone()),
+                        _ => None,
+                    };
+                    if let Some(name) = playlist_name {
+                        let _ = ui.selectable_label(
+                            true,
+                            egui::RichText::new(name).color(theme::TEXT_BRIGHT()).small(),
+                        );
+                    }
                 });
                 ui.separator();
                 egui::ScrollArea::both()
@@ -3122,8 +3394,14 @@ impl eframe::App for HiFiApp {
                 ui.separator();
                 match self.right_tab {
                     RightTab::Playlist => {
+                        let list_caption = match &self.lib_filter {
+                            LibFilter::Playlist { name, .. } => {
+                                tr.tf2("m3u_header", name, indices.len())
+                            }
+                            _ => tr.tf("tracks_in_folder", indices.len()),
+                        };
                         ui.label(
-                            egui::RichText::new(tr.tf("tracks_in_folder", indices.len()))
+                            egui::RichText::new(list_caption)
                                 .color(theme::TEXT())
                                 .small(),
                         );
@@ -4141,6 +4419,15 @@ fn shorten(s: &str, n: usize) -> String {
         let t: String = s.chars().take(n.saturating_sub(1)).collect();
         format!("{t}…")
     }
+}
+
+fn track_matches_query(track: &crate::library::Track, query: &str) -> bool {
+    format!(
+        "{} {} {} {}",
+        track.title, track.artist, track.album, track.folder
+    )
+    .to_lowercase()
+    .contains(query)
 }
 
 fn paths_eq(a: &Path, b: &Path) -> bool {

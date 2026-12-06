@@ -93,11 +93,13 @@ pub struct HiFiApp {
     font_load_rx: Option<FontLoadRx>,
     /// Cached ASIO registry / cpal device names (settings panel; avoid per-frame enum).
     asio_cache: Option<(Vec<String>, Vec<crate::engine::dsd_out::AsioDriverInfo>)>,
-    /// Empty follows the OS default render endpoint. Persisted. Not updated on plug events.
+    /// Empty follows the OS default render endpoint. Persisted.
+    /// A newly connected Bluetooth speaker updates this; other plug events do not.
     output_device: String,
     output_dev_names: Option<Vec<String>>,
     output_dev_rx: Option<mpsc::Receiver<Vec<String>>>,
     seen_endpoint_gen: u64,
+    seen_adopt_gen: u64,
     /// Background library prune (drop missing files without blocking startup).
     library_prune_rx: Option<mpsc::Receiver<Library>>,
     /// Background metadata probe: track index → duration/sample-rate/channels.
@@ -447,6 +449,7 @@ impl HiFiApp {
             output_dev_names: None,
             output_dev_rx: None,
             seen_endpoint_gen: 0,
+            seen_adopt_gen: 0,
             library_prune_rx,
             duration_probe_rx,
             duration_probe_tx,
@@ -3670,6 +3673,15 @@ impl eframe::App for HiFiApp {
             self.seen_endpoint_gen = snap.endpoint_gen;
             if !snap.endpoint_names.is_empty() {
                 self.output_dev_names = Some(snap.endpoint_names.clone());
+            }
+        }
+        if snap.adopt_gen != self.seen_adopt_gen {
+            self.seen_adopt_gen = snap.adopt_gen;
+            let name = snap.adopt_name.trim();
+            if !name.is_empty() && !self.output_device.eq_ignore_ascii_case(name) {
+                self.output_device = name.to_string();
+                self.status_line = self.tr().tf("output_switched", name);
+                self.mark_persist();
             }
         }
 

@@ -77,6 +77,9 @@ pub struct PlayerSnapshot {
     /// Bumps when the render-endpoint list is refreshed. UI copies `endpoint_names`.
     pub endpoint_gen: u64,
     pub endpoint_names: Vec<String>,
+    /// A newly appeared Bluetooth speaker. UI remembers the name; the engine already switched.
+    pub adopt_gen: u64,
+    pub adopt_name: String,
     pub exclusive: bool,
     /// True while playing DoP / DSD bit-perfect path (DSP bypassed).
     pub dsd_direct: bool,
@@ -298,7 +301,14 @@ fn open_for_pcm(
 ) -> Result<Option<String>, ()> {
     *pcm_exclusive = false;
     #[cfg(windows)]
-    if prefer_exclusive {
+    let bluetooth = super::wasapi::render_target_is_bluetooth(preferred);
+    #[cfg(not(windows))]
+    let bluetooth = false;
+    if prefer_exclusive && bluetooth {
+        elog("bluetooth shared, skip exclusive");
+    }
+    #[cfg(windows)]
+    if prefer_exclusive && !bluetooth {
         snap.lock().status = "正在尝试 WASAPI 独占…".into();
         match worker.open_exclusive_timeout(
             buffer.clone(),
@@ -318,6 +328,9 @@ fn open_for_pcm(
                     return Err(());
                 }
                 *pcm_exclusive = false;
+                if reason.contains("蓝牙音箱保持共享模式") {
+                    return Ok(None);
+                }
                 let mut s = snap.lock();
                 s.exclusive = false;
                 s.status = format!("独占未打开（{reason}），改用共享 · {}", s.status);
@@ -532,6 +545,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut prefer_exclusive = false;
     let mut pcm_exclusive = false;
     let mut last_default_name: Option<String> = None;
+    let mut seen_endpoints: Vec<String> = Vec::new();
     // Stream died while audible. Hotplug may resume onto another endpoint.
     let mut lost_while_playing = false;
     let mut target_sr = pcm_sr;
@@ -742,7 +756,56 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         s.endpoint_names = names.clone();
                         s.endpoint_gen = s.endpoint_gen.wrapping_add(1);
                     }
+                    let arrived = if baseline {
+                        None
+                    } else {
+                        #[cfg(windows)]
+                        let bluetooth = super::wasapi::bluetooth_render_names();
+                        #[cfg(not(windows))]
+                        let bluetooth: Vec<String> = Vec::new();
+                        super::output::arriving_bluetooth(&seen_endpoints, &names, &bluetooth)
+                    };
+                    seen_endpoints = names.clone();
                     if baseline {
+                        continue;
+                    }
+                    if let Some(bt) = arrived {
+                        preferred_output = Some(bt.clone());
+                        elog(&format!("bluetooth arrived {bt}"));
+                        {
+                            let mut s = snap.lock();
+                            s.adopt_name = bt.clone();
+                            s.adopt_gen = s.adopt_gen.wrapping_add(1);
+                        }
+                        if dsd_direct || dop_running.load(Ordering::SeqCst) {
+                            snap.lock().status =
+                                format!("蓝牙音箱已连接：{bt}，这一首结束后使用");
+                            continue;
+                        }
+                        if !output_open && current_path.is_none() {
+                            snap.lock().status = format!("下次播放使用 {bt}");
+                            continue;
+                        }
+                        lost_while_playing = false;
+                        retarget_output(
+                            &output_worker,
+                            &buffer,
+                            &snap,
+                            &mut pcm_sr,
+                            &mut target_sr,
+                            &mut output_open,
+                            &mut shared_needs_reopen,
+                            preferred_output.as_deref(),
+                            &current_path,
+                            &mut duration,
+                            &mut primed_next,
+                            &mut prime_rx,
+                            &mut stall_ticks,
+                            &mut stall_cursor,
+                            false,
+                            prefer_exclusive,
+                            &mut pcm_exclusive,
+                        );
                         continue;
                     }
                     let open_name = {

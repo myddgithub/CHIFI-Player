@@ -188,6 +188,9 @@ fn exclusive_pcm24_supported(
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let pick = pick_render_device(preferred)?;
+        if pick.bluetooth {
+            return Ok((false, pick.name, pick.fell_back));
+        }
         let client: IAudioClient = pick.device.Activate(CLSCTX_ALL, None)?;
         let fmt = make_pcm24_stereo(sample_rate);
         let ok = client
@@ -206,6 +209,9 @@ fn exclusive_dop_loop(
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let pick = pick_render_device(preferred.as_deref())?;
+        if pick.bluetooth {
+            return Err(anyhow!("蓝牙音箱保持共享模式"));
+        }
         let client: IAudioClient = pick.device.Activate(CLSCTX_ALL, None)?;
         let fmt = make_pcm24_stereo(sample_rate);
         let hns = 100_000i64;
@@ -442,6 +448,9 @@ fn prepare_exclusive(
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
     let pick = pick_render_device(preferred)?;
+    if pick.bluetooth {
+        return Err(anyhow!("蓝牙音箱保持共享模式"));
+    }
     let mix = mix_rate(&pick.device)?;
     let plan = exclusive_plan::exclusive_pcm_plan(native_rate, mix);
     if plan.is_empty() {
@@ -594,40 +603,142 @@ struct RenderPick {
     device: IMMDevice,
     name: String,
     fell_back: bool,
+    bluetooth: bool,
+}
+
+pub struct RenderEndpoint {
+    pub name: String,
+    pub bluetooth: bool,
+}
+
+fn com_ready() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+fn device_enumerator() -> Option<IMMDeviceEnumerator> {
+    com_ready();
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() }
+}
+
+/// Active render endpoints, friendly name plus whether the driver is Bluetooth.
+/// Property reads only. Does not call `Initialize`.
+pub fn active_render_endpoints() -> Vec<RenderEndpoint> {
+    let Some(enumerator) = device_enumerator() else {
+        return Vec::new();
+    };
+    unsafe {
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return Vec::new();
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else {
+                continue;
+            };
+            let Some(name) = endpoint_friendly_name(&dev) else {
+                continue;
+            };
+            let bluetooth = endpoint_is_bluetooth(&dev);
+            out.push(RenderEndpoint { name, bluetooth });
+        }
+        out
+    }
+}
+
+pub fn active_render_names() -> Vec<String> {
+    active_render_endpoints()
+        .into_iter()
+        .map(|endpoint| endpoint.name)
+        .collect()
+}
+
+pub fn bluetooth_render_names() -> Vec<String> {
+    active_render_endpoints()
+        .into_iter()
+        .filter(|endpoint| endpoint.bluetooth)
+        .map(|endpoint| endpoint.name)
+        .collect()
+}
+
+/// The endpoint we would open: the preferred name, or the console default when
+/// the preference is empty. Missing preferred names are not Bluetooth here;
+/// the open path retries before it gives up.
+pub fn render_target_is_bluetooth(preferred: Option<&str>) -> bool {
+    let endpoints = active_render_endpoints();
+    let names: Vec<String> = endpoints.iter().map(|e| e.name.clone()).collect();
+    if let Some(want) = output::resolve_output_name(&names, preferred) {
+        return endpoints
+            .iter()
+            .any(|endpoint| endpoint.name == want && endpoint.bluetooth);
+    }
+    if preferred.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return false;
+    }
+    let Some(enumerator) = device_enumerator() else {
+        return false;
+    };
+    unsafe {
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return false;
+        };
+        endpoint_is_bluetooth(&device)
+    }
 }
 
 fn pick_render_device(preferred: Option<&str>) -> Result<RenderPick> {
-    unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let collection = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        let count = collection.GetCount().unwrap_or(0);
-        let mut names = Vec::new();
-        let mut devices = Vec::new();
-        for i in 0..count {
-            let dev = collection.Item(i)?;
-            let name = endpoint_friendly_name(&dev).unwrap_or_else(|| format!("Output {i}"));
-            names.push(name.clone());
-            devices.push((name, dev));
+    let wanted = preferred.map(str::trim).is_some_and(|s| !s.is_empty());
+    let attempts = if wanted { 6 } else { 1 };
+    let mut fallback: Option<RenderPick> = None;
+    for attempt in 0..attempts {
+        let pick = unsafe { enumerate_render_pick(preferred)? };
+        if !pick.fell_back || !wanted {
+            return Ok(pick);
         }
-        if let Some(want) = output::resolve_output_name(&names, preferred) {
-            if let Some((name, device)) = devices.into_iter().find(|(n, _)| n == &want) {
-                return Ok(RenderPick {
-                    device,
-                    name,
-                    fell_back: false,
-                });
-            }
+        fallback = Some(pick);
+        if attempt + 1 < attempts {
+            thread::sleep(Duration::from_millis(200));
         }
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let name = endpoint_friendly_name(&device).unwrap_or_else(|| "Default Output".into());
-        let wanted = preferred.map(str::trim).is_some_and(|s| !s.is_empty());
-        Ok(RenderPick {
-            device,
-            name,
-            fell_back: wanted,
-        })
     }
+    fallback.ok_or_else(|| anyhow!("没有可用的播放设备"))
+}
+
+unsafe fn enumerate_render_pick(preferred: Option<&str>) -> Result<RenderPick> {
+    let enumerator: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let collection = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+    let count = collection.GetCount().unwrap_or(0);
+    let mut names = Vec::new();
+    let mut devices = Vec::new();
+    for i in 0..count {
+        let dev = collection.Item(i)?;
+        let name = endpoint_friendly_name(&dev).unwrap_or_else(|| format!("Output {i}"));
+        names.push(name.clone());
+        devices.push((name, dev));
+    }
+    if let Some(want) = output::resolve_output_name(&names, preferred) {
+        if let Some((name, device)) = devices.into_iter().find(|(n, _)| n == &want) {
+            let bluetooth = endpoint_is_bluetooth(&device);
+            return Ok(RenderPick {
+                device,
+                name,
+                fell_back: false,
+                bluetooth,
+            });
+        }
+    }
+    let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+    let name = endpoint_friendly_name(&device).unwrap_or_else(|| "Default Output".into());
+    let wanted = preferred.map(str::trim).is_some_and(|s| !s.is_empty());
+    let bluetooth = endpoint_is_bluetooth(&device);
+    Ok(RenderPick {
+        device,
+        name,
+        fell_back: wanted,
+        bluetooth,
+    })
 }
 
 fn mix_rate(device: &IMMDevice) -> Result<u32> {
@@ -740,11 +851,22 @@ fn make_pcm16_stereo(sample_rate: u32) -> WAVEFORMATEXTENSIBLE {
 }
 
 fn endpoint_friendly_name(device: &IMMDevice) -> Option<String> {
+    // PKEY_Device_FriendlyName
+    endpoint_prop_string(device, 14)
+}
+
+fn endpoint_is_bluetooth(device: &IMMDevice) -> bool {
+    // PKEY_Device_EnumeratorName. A2DP is BTHENUM, headset profile is BTHHFENUM.
+    endpoint_prop_string(device, 24)
+        .is_some_and(|name| output::enumerator_is_bluetooth(&name))
+}
+
+fn endpoint_prop_string(device: &IMMDevice, pid: u32) -> Option<String> {
     unsafe {
         let store = device.OpenPropertyStore(STGM_READ).ok()?;
         let key = PROPERTYKEY {
             fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
-            pid: 14,
+            pid,
         };
         let mut value = store.GetValue(&key).ok()?;
         let pw = windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc(&value)

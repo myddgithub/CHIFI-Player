@@ -6,6 +6,8 @@ use cpal::{SampleFormat, Stream, StreamConfig};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use super::dsp::DspChain;
 use super::timestretch::WsolaStretch;
@@ -140,29 +142,58 @@ impl OutputDevice {
 }
 
 /// `(device, fell_back)`. `fell_back` is true when a non-empty preference missed the list.
+/// A named device that is missing is polled again for about a second. Bluetooth
+/// endpoints often leave the active list for a moment after a stream is released.
 fn pick_device(host: &cpal::Host, preferred: Option<&str>) -> Option<(cpal::Device, bool)> {
-    let mut named: Vec<(String, cpal::Device)> = host
-        .output_devices()
-        .map(|devs| {
-            devs.filter_map(|d| {
-                let name = d.name().ok()?;
-                Some((name, d))
+    let want_set = preferred.map(str::trim).is_some_and(|s| !s.is_empty());
+    let attempts = if want_set { 6 } else { 1 };
+    let mut fallback = None;
+    for attempt in 0..attempts {
+        let mut named: Vec<(String, cpal::Device)> = host
+            .output_devices()
+            .map(|devs| {
+                devs.filter_map(|d| {
+                    let name = d.name().ok()?;
+                    Some((name, d))
+                })
+                .collect()
             })
-            .collect()
-        })
-        .unwrap_or_default();
-    let names: Vec<String> = named.iter().map(|(n, _)| n.clone()).collect();
-    if let Some(want) = resolve_output_name(&names, preferred) {
-        if let Some(idx) = named.iter().position(|(n, _)| n == &want) {
-            let (_, device) = named.swap_remove(idx);
-            return Some((device, false));
+            .unwrap_or_default();
+        let names: Vec<String> = named.iter().map(|(n, _)| n.clone()).collect();
+        if let Some(want) = resolve_output_name(&names, preferred) {
+            if let Some(idx) = named.iter().position(|(n, _)| n == &want) {
+                let (_, device) = named.swap_remove(idx);
+                return Some((device, false));
+            }
+        }
+        fallback = host
+            .default_output_device()
+            .map(|device| (device, want_set))
+            .or_else(|| named.into_iter().next().map(|(_, device)| (device, want_set)));
+        if attempt + 1 < attempts {
+            thread::sleep(Duration::from_millis(200));
         }
     }
-    let want_set = preferred.map(str::trim).is_some_and(|s| !s.is_empty());
-    let device = host
-        .default_output_device()
-        .or_else(|| named.into_iter().next().map(|(_, d)| d))?;
-    Some((device, want_set))
+    fallback
+}
+
+/// Windows device enumerator names for a Bluetooth audio endpoint.
+pub fn enumerator_is_bluetooth(enumerator: &str) -> bool {
+    let name = enumerator.trim().to_ascii_uppercase();
+    name.starts_with("BTH")
+}
+
+/// A Bluetooth name that is in `current` and was not in `previous`.
+/// The last such name wins when several appear together.
+pub fn arriving_bluetooth(
+    previous: &[String],
+    current: &[String],
+    bluetooth: &[String],
+) -> Option<String> {
+    current.iter().rev().find(|name| {
+        bluetooth.iter().any(|b| b.eq_ignore_ascii_case(name))
+            && previous.iter().all(|p| !p.eq_ignore_ascii_case(name))
+    }).cloned()
 }
 
 /// Pull `frames` stereo frames and run the in-app DSP chain (volume, EQ, rate).
@@ -295,6 +326,14 @@ pub fn list_output_devices() -> Vec<String> {
         .output_devices()
         .map(|devs| devs.filter_map(|d| d.name().ok()).collect())
         .unwrap_or_default();
+    #[cfg(windows)]
+    {
+        for name in super::wasapi::active_render_names() {
+            if !names.iter().any(|have| have.eq_ignore_ascii_case(&name)) {
+                names.push(name);
+            }
+        }
+    }
     names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
     names.dedup();
     names
@@ -374,7 +413,10 @@ pub fn resolve_output_name(names: &[String], preferred: Option<&str>) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{decide_hotplug, fill_stereo_frames, resolve_output_name, HotplugAction, SharedBuffer};
+    use super::{
+        arriving_bluetooth, decide_hotplug, enumerator_is_bluetooth, fill_stereo_frames,
+        resolve_output_name, HotplugAction, SharedBuffer,
+    };
 
     fn names() -> Vec<String> {
         vec!["Speakers (Realtek)".into(), "DELL U2722D".into()]
@@ -465,6 +507,27 @@ mod tests {
             decide_hotplug(None, Some("Headphones"), true, Some("Headphones"), Some("Headphones"), &names),
             HotplugAction::Stay
         );
+    }
+
+    #[test]
+    fn bluetooth_enumerator_names() {
+        assert!(enumerator_is_bluetooth("BTHENUM"));
+        assert!(enumerator_is_bluetooth("bthhfenum"));
+        assert!(!enumerator_is_bluetooth("HDAUDIO"));
+        assert!(!enumerator_is_bluetooth(""));
+    }
+
+    #[test]
+    fn new_bluetooth_endpoint_is_adopted() {
+        let prev = vec!["DELL S3221QS".into()];
+        let next = vec!["DELL S3221QS".into(), "耳机 (Dynaudio Xeo 2 | Green)".into()];
+        let bt = vec!["耳机 (Dynaudio Xeo 2 | Green)".into()];
+        assert_eq!(
+            arriving_bluetooth(&prev, &next, &bt).as_deref(),
+            Some("耳机 (Dynaudio Xeo 2 | Green)")
+        );
+        assert!(arriving_bluetooth(&next, &next, &bt).is_none());
+        assert!(arriving_bluetooth(&prev, &next, &[]).is_none());
     }
 }
 

@@ -1,7 +1,8 @@
 CHIFI · C 档立项
 ================
 
-版本 0.2.7。窗口、托盘和安装目录叫 CHIFI。资料库仍在 %APPDATA%\HiFiPlayer。
+版本 0.2.8。窗口、托盘和安装目录叫 CHIFI。资料库仍在 %APPDATA%\HiFiPlayer。
+0.2.8：蓝牙音箱（枚举器 BTHENUM / BTHHFENUM）不打开 WASAPI 独占，以免端点掉线后刷新不到、切歌回到电脑扬声器。新出现的蓝牙音箱会记成当前输出。
 已做：WASAPI 独占 PCM、立体声 DoP、ASIO 原生 1-bit（日常包不链接）、UPnP 渲染器 / Chromecast、CUE 分轨和收听配置。
 日常安装包不编 ASIO。原生 1-bit 要用本机 SDK 另编；驱动不接受时改走 DoP。
 Chromecast 若要求设备认证，这一版改回本机播放。
@@ -14,7 +15,8 @@ Chromecast 若要求设备认证，这一版改回本机播放。
 - 文件原本的采样率，24-bit（放在 32-bit 容器的高 24 位）
 - 同一采样率的 float32
 - 同一采样率的 16-bit
-- 设备混音采样率再按同样顺序试 24-bit、float32、16-bit（蓝牙端点常常只接受这里的 16-bit）
+- 设备混音采样率再按同样顺序试 24-bit、float32、16-bit
+- 蓝牙音箱（BTHENUM / BTHHFENUM）不走上面的独占，只用共享模式
 
 设备接受文件采样率时，解码不再重采样到混音采样率。
 转成 PCM 的 DSD 在按下播放时就按这个顺序打开独占。

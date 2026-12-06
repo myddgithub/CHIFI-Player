@@ -40,10 +40,22 @@ else
   NATIVE_LABEL="Intel / x86_64"
 fi
 
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "缺少 cargo/rustup。在本机 Mac 先装 Rust，再重新运行本脚本：" >&2
+  echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y" >&2
+  echo "  source \"\$HOME/.cargo/env\"" >&2
+  echo "详见 HANDOFF-MACOS.md" >&2
+  exit 1
+fi
+
 TARGETS=("$NATIVE_TARGET")
 if [[ "$ALL" == "1" ]]; then
   TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
-  rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
+  if command -v rustup >/dev/null 2>&1; then
+    rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
+  else
+    echo "警告: 未找到 rustup，跳过 target add；若交叉编译失败请先安装 rustup。" >&2
+  fi
 fi
 
 if [[ "$SKIP_BUILD" != "1" ]]; then

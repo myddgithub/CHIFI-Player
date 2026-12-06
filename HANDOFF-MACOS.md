@@ -1,0 +1,158 @@
+# CHIFI · macOS 本机打包交接（给 Mac Build / CLI）
+
+云端 Linux **不能**打 `.app`。本机 Mac 负责：装工具 → 编译打包 → 上传 GitHub Release。
+
+| 项 | 值 |
+| --- | --- |
+| 仓库 | `https://github.com/myddgithub/mypy`（私有） |
+| 分支 | `cursor/hifi-player-macos-cfd3` |
+| 工程目录 | `音频播放器/hifi-player-windows/` |
+| 当前版本 | **0.2.8**（Cargo.toml） |
+| Windows 已发 | [hifi-player-v0.2.7](https://github.com/myddgithub/mypy/releases/tag/hifi-player-v0.2.7) 仅有 `CHIFI-windows-x64.zip` |
+| PR | https://github.com/myddgithub/mypy/pull/3 |
+
+**当前卡点（用户已复现）：** 仓库已 clone，分支已切换，但本机没有 `rustup` → `pack-macos.sh --all` 失败，因而没有 `dist/CHIFI-*.zip`。
+
+---
+
+## 0. 你现在在哪
+
+若终端提示符已在 `…/hifi-player-windows`（用户机器上常见路径 `~/src/mypy/音频播放器/hifi-player-windows`），**跳过克隆**，从第 1 步装 Rust 开始。
+
+若还没有仓库：
+
+```bash
+mkdir -p ~/src && cd ~/src
+git clone https://github.com/myddgithub/mypy.git
+cd mypy
+git fetch origin
+git checkout cursor/hifi-player-macos-cfd3
+git pull
+cd 音频播放器/hifi-player-windows
+```
+
+---
+
+## 1. 安装前提（一次性）
+
+### 1.1 Xcode 命令行工具
+
+```bash
+xcode-select -p || xcode-select --install
+```
+
+弹出窗口装完再继续。
+
+### 1.2 Rust（缺这个就会报 `rustup: command not found`）
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+source "$HOME/.cargo/env"
+rustc --version
+rustup --version
+```
+
+新开一个终端也行；确认 `which rustup` 有输出。
+
+### 1.3（可选）双架构交叉编译目标
+
+`./packaging/pack-macos.sh --all` 会自己 `rustup target add`。若想先装好：
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+```
+
+Apple Silicon 上编 x86_64 需要系统能交叉链接（一般 CLT 即可）。
+
+### 1.4 上传用的 `gh`（打完 zip 再装也行）
+
+```bash
+brew install gh
+gh auth login
+# 选 GitHub.com → HTTPS → 登录有权限的账号（能看私有库 myddgithub/mypy）
+gh release view hifi-player-v0.2.7 --repo myddgithub/mypy
+```
+
+---
+
+## 2. 打包（本机）
+
+在 `音频播放器/hifi-player-windows`：
+
+```bash
+source "$HOME/.cargo/env"   # 若本终端还没有 rustup
+git pull
+./packaging/pack-macos.sh --all
+ls -lh dist/CHIFI-macos-*.zip
+```
+
+成功应看到：
+
+- `dist/CHIFI-macos-arm64.zip`（内含 `CHIFI.app`）
+- `dist/CHIFI-macos-x86_64.zip`
+
+只要本机架构一个包时，可去掉 `--all`：
+
+```bash
+./packaging/pack-macos.sh
+```
+
+首次 `cargo build --release` 可能要十几分钟，属正常。
+
+---
+
+## 3. 上传 Release
+
+当前源码是 **0.2.8**。推荐发新 tag，避免和 Windows 0.2.7 混版本：
+
+```bash
+./packaging/release-local.sh hifi-player-v0.2.8
+```
+
+若坚持补到现有 0.2.7 页面（zip 内版本号仍会是 0.2.8）：
+
+```bash
+./packaging/release-local.sh hifi-player-v0.2.7
+```
+
+手动上传备选：
+
+```bash
+gh release upload hifi-player-v0.2.8 --repo myddgithub/mypy --clobber dist/CHIFI-macos-*.zip
+# 若 tag 还不存在：
+# gh release create hifi-player-v0.2.8 --repo myddgithub/mypy --title "CHIFI 0.2.8" --generate-notes dist/CHIFI-macos-*.zip
+```
+
+打开页面确认资产：https://github.com/myddgithub/mypy/releases
+
+---
+
+## 4. 验收
+
+1. 解压 `CHIFI-macos-arm64.zip`（Apple Silicon）或 x86_64（Intel）
+2. 打开 `CHIFI.app`；若「已损坏」：`xattr -cr /解压路径/CHIFI.app`
+3. 能播本地 PCM；资料库目录：`~/Library/Application Support/HiFiPlayer/`
+4. macOS **没有** WASAPI 独占 / ASIO；输出是 CoreAudio 共享（设计如此）
+
+---
+
+## 5. 常见失败
+
+| 现象 | 处理 |
+| --- | --- |
+| `rustup: command not found` | 做第 1.2，然后 `source ~/.cargo/env` |
+| `No dist/CHIFI-*.zip` | 先让 `pack-macos.sh` 成功，再跑 `release-local.sh` |
+| `不是 git 仓库` | 在家目录跑了命令；先 `cd` 进 clone |
+| `gh` 401 / 看不到私有 Release | `gh auth login`，确认账号有 `myddgithub/mypy` 权限 |
+| 编译缺 SDK / linker | `xcode-select --install`，装完重开终端 |
+| 只要本机芯片包 | 用 `./packaging/pack-macos.sh`（不要 `--all`） |
+
+---
+
+## 6. 不要做
+
+- 不要跑付费 GitHub Actions（私有库曾触发 spending limit）
+- 不要在云端 Linux 上打 macOS `.app`
+- 不要改资料库目录名（继续用 `HiFiPlayer`）
+
+短交接入口：同目录 `HANDOFF-LOCAL.md`。完整历史：项目 Agent Store `docs/hifi-player-local-cli-handoff.md`。

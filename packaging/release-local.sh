@@ -2,7 +2,7 @@
 # Create/update a GitHub Release from local dist/*.zip (no Actions minutes).
 #   ./packaging/pack-macos.sh
 #   ./packaging/release-local.sh
-#   ./packaging/release-local.sh hifi-player-v0.1.46
+#   ./packaging/release-local.sh hifi-player-v0.2.7
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,9 +14,10 @@ ver=${ver:-0.0.0}
 TAG="${1:-hifi-player-v${ver}}"
 
 shopt -s nullglob
-zips=(dist/HiFiPlayer-*.zip)
+zips=(dist/CHIFI-*.zip dist/HiFiPlayer-*.zip)
+# Deduplicate if both globs hit nothing oddly
 if [[ ${#zips[@]} -eq 0 ]]; then
-  echo "No dist/HiFiPlayer-*.zip — run ./packaging/pack-macos.sh (or pack-windows) first" >&2
+  echo "No dist/CHIFI-*.zip — run ./packaging/pack-macos.sh (or pack-windows) first" >&2
   exit 1
 fi
 
@@ -37,7 +38,7 @@ if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
   gh release upload "$TAG" --repo "$REPO" --clobber "${zips[@]}"
 else
   echo "==> creating release"
-  gh release create "$TAG" --repo "$REPO" --title "$TAG" --verify-tag "${notes_args[@]}" "${zips[@]}"
+  gh release create "$TAG" --repo "$REPO" --title "CHIFI ${ver}" --verify-tag "${notes_args[@]}" "${zips[@]}"
 fi
 
 echo "==> OK  https://github.com/${REPO}/releases/tag/${TAG}"

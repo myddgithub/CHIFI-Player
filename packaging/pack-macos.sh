@@ -48,21 +48,20 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 1
 fi
 
-TARGETS=("$NATIVE_TARGET")
+# Build+package pairs: "target|zip_name|label"
+PAIRS=()
 if [[ "$ALL" == "1" ]]; then
-  TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
+  PAIRS=(
+    "aarch64-apple-darwin|CHIFI-macos-arm64|Apple Silicon / arm64"
+    "x86_64-apple-darwin|CHIFI-macos-x86_64|Intel / x86_64"
+  )
   if command -v rustup >/dev/null 2>&1; then
-    rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null
+    rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null || true
   else
     echo "警告: 未找到 rustup，跳过 target add；若交叉编译失败请先安装 rustup。" >&2
   fi
-fi
-
-if [[ "$SKIP_BUILD" != "1" ]]; then
-  for t in "${TARGETS[@]}"; do
-    echo "==> cargo build --release --target $t"
-    cargo build --release --target "$t"
-  done
+else
+  PAIRS=("${NATIVE_TARGET}|${NATIVE_ZIP}|${NATIVE_LABEL}")
 fi
 
 make_icns() {
@@ -146,11 +145,30 @@ EOF
 }
 
 mkdir -p dist
-if [[ "$ALL" == "1" ]]; then
-  package_one aarch64-apple-darwin CHIFI-macos-arm64 "Apple Silicon / arm64"
-  package_one x86_64-apple-darwin CHIFI-macos-x86_64 "Intel / x86_64"
-else
-  package_one "$NATIVE_TARGET" "$NATIVE_ZIP" "$NATIVE_LABEL"
-fi
+ok=0
+fail=0
+for pair in "${PAIRS[@]}"; do
+  IFS='|' read -r target zip_name arch_label <<<"$pair"
+  if [[ "$SKIP_BUILD" != "1" ]]; then
+    echo "==> cargo build --release --target $target"
+    if ! cargo build --release --target "$target"; then
+      echo "==> FAIL build $target（跳过打包；代理/网络问题可先 unset http_proxy https_proxy ALL_PROXY，或只打本机：去掉 --all）" >&2
+      fail=$((fail + 1))
+      continue
+    fi
+  fi
+  if package_one "$target" "$zip_name" "$arch_label"; then
+    ok=$((ok + 1))
+  else
+    fail=$((fail + 1))
+  fi
+done
 
-echo "==> done v${ver}"
+if [[ "$ok" -eq 0 ]]; then
+  echo "==> 没有打出任何 zip" >&2
+  exit 1
+fi
+echo "==> done v${ver}  (${ok} ok, ${fail} failed)"
+if [[ "$fail" -gt 0 ]]; then
+  exit 1
+fi

@@ -141,6 +141,7 @@ gh release upload hifi-player-v0.2.8 --repo myddgithub/mypy --clobber dist/CHIFI
 | 现象 | 处理 |
 | --- | --- |
 | `rustup: command not found` | 做第 1.2，然后 `source ~/.cargo/env` |
+| `Failed to connect to 127.0.0.1 port 1082`（下 crate 失败） | 本机代理没开。先 `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY`，或关掉终端代理插件；Apple Silicon 可先不要 `--all`，只打 arm64 |
 | `No dist/CHIFI-*.zip` | 先让 `pack-macos.sh` 成功，再跑 `release-local.sh` |
 | `不是 git 仓库` | 在家目录跑了命令；先 `cd` 进 clone |
 | `gh` 401 / 看不到私有 Release | `gh auth login`，确认账号有 `myddgithub/mypy` 权限 |

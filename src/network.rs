@@ -4,7 +4,7 @@
 //! - Device description → ContentDirectory `Browse` (DIDL-Lite)
 //! - Item play: download `res` URL to a temp cache, then local decode
 //!
-//! Chromecast / SMB remain out of scope.
+//! Chromecast discovery and UPnP MediaRenderer push live in `cast`. SMB stays out of scope.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeMap;
@@ -281,7 +281,7 @@ fn http_get_text(url: &str) -> Result<String> {
     resp.into_string().context("response body")
 }
 
-fn base_from_url(url: &str) -> String {
+pub(crate) fn base_from_url(url: &str) -> String {
     // http://host:port/path/desc.xml → http://host:port
     if let Some(scheme_end) = url.find("://") {
         let rest = &url[scheme_end + 3..];
@@ -292,7 +292,7 @@ fn base_from_url(url: &str) -> String {
     url.trim_end_matches('/').to_string()
 }
 
-fn resolve_url(base: &str, maybe_rel: &str) -> String {
+pub(crate) fn resolve_url(base: &str, maybe_rel: &str) -> String {
     let t = maybe_rel.trim();
     if t.starts_with("http://") || t.starts_with("https://") {
         return t.to_string();
@@ -304,7 +304,7 @@ fn resolve_url(base: &str, maybe_rel: &str) -> String {
     }
 }
 
-fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
+pub(crate) fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
     // Match <tag …>text</tag> case-insensitively for the tag name.
     let lower = xml.to_ascii_lowercase();
     let open = format!("<{tag}");
@@ -328,7 +328,7 @@ fn xml_tag_text(xml: &str, tag: &str) -> Option<String> {
     None
 }
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

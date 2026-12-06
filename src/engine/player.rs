@@ -50,6 +50,8 @@ pub enum EngineCommand {
     SetDsdMode(DsdOutputMode),
     /// PCM prefers WASAPI exclusive on the selected device. Ignored while DoP / ASIO is playing.
     SetPreferExclusive(bool),
+    /// `None` plays on this PC. A target is used on the next `LoadAndPlay`.
+    SetCast(Option<crate::cast::CastTarget>),
     Shutdown,
 }
 
@@ -546,6 +548,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let dop_buf = Arc::new(Mutex::new(DopShared::default()));
     let dop_running = Arc::new(AtomicBool::new(false));
     let mut native_dsd: Option<super::asio_dsd::NativeDsdSession> = None;
+    let mut cast_target: Option<crate::cast::CastTarget> = None;
+    let mut casting: Option<crate::cast::CastSession> = None;
     let mut asio_driver_cache: Option<Vec<dsd_out::AsioDriverInfo>> = None;
     let mut pending_overview_spec = false;
     let mut pending_waveform = false;
@@ -596,6 +600,10 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::SetMode(_) => "SetMode".into(),
                 EngineCommand::SetDsdMode(_) => "SetDsdMode".into(),
                 EngineCommand::SetPreferExclusive(on) => format!("SetPreferExclusive {on}"),
+                EngineCommand::SetCast(target) => format!(
+                    "SetCast {}",
+                    target.as_ref().map(|t| t.label()).unwrap_or("local")
+                ),
                 EngineCommand::SetOutputDevice(name) => format!(
                     "SetOutputDevice {}",
                     name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("(default)")
@@ -615,9 +623,22 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             match cmd {
                 EngineCommand::Shutdown => {
                     dop_running.store(false, Ordering::SeqCst);
+                    drop(casting.take());
                     output_worker.shutdown();
                     elog("shutdown");
                     return;
+                }
+                EngineCommand::SetCast(target) => {
+                    cast_target = target;
+                    if casting.is_some() {
+                        casting = None;
+                        snap.lock().status = "已停止推送，下一首按新目标播放".into();
+                    } else {
+                        snap.lock().status = match cast_target.as_ref() {
+                            Some(t) => format!("下次播放推送到 {}", t.label()),
+                            None => "下次播放使用本机".into(),
+                        };
+                    }
                 }
                 EngineCommand::SetMode(m) => {
                     mode = m;
@@ -839,10 +860,30 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
                 EngineCommand::Pause => {
                     lost_while_playing = false;
+                    if let Some(sess) = casting.as_mut() {
+                        if let Err(e) = sess.pause() {
+                            snap.lock().status = format!("渲染器暂停失败：{e:#}");
+                        } else {
+                            let mut s = snap.lock();
+                            s.playing = false;
+                            s.status = format!("已暂停 · {}", sess.label());
+                        }
+                        continue;
+                    }
                     buffer.lock().playing = false;
                     dop_buf.lock().playing = false;
                 }
                 EngineCommand::Resume => {
+                    if let Some(sess) = casting.as_mut() {
+                        if let Err(e) = sess.resume() {
+                            snap.lock().status = format!("渲染器继续失败：{e:#}");
+                        } else {
+                            let mut s = snap.lock();
+                            s.playing = true;
+                            s.status = format!("正在推送到 {}", sess.label());
+                        }
+                        continue;
+                    }
                     // After a track finishes, cursor sits at EOF — restart from 0
                     // instead of no-op (UI play button sends Resume when path is set).
                     if dsd_direct {
@@ -941,6 +982,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     lost_while_playing = false;
                     primed_next = None;
                     native_dsd = None;
+                    casting = None;
                     dop_running.store(false, Ordering::SeqCst);
                     dsd_direct = false;
                     if pcm_exclusive {
@@ -976,6 +1018,17 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     snap.lock().playback_rate = rate;
                 }
                 EngineCommand::Seek(secs) => {
+                    if let Some(sess) = casting.as_mut() {
+                        match sess.seek(secs) {
+                            Ok(()) => {
+                                snap.lock().position_secs = secs.max(0.0);
+                            }
+                            Err(e) => {
+                                snap.lock().status = format!("渲染器跳转失败：{e:#}");
+                            }
+                        }
+                        continue;
+                    }
                     if dsd_direct {
                         let mut d = dop_buf.lock();
                         let frame = (secs.max(0.0) * target_sr as f64) as usize;
@@ -995,6 +1048,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     let was_exclusive = dsd_direct || dop_running.load(Ordering::SeqCst);
                     dop_running.store(false, Ordering::SeqCst);
                     native_dsd = None;
+                    casting = None;
                     buffer.lock().playing = false;
                     dsd_direct = false;
                     pending_overview_spec = false;
@@ -1018,6 +1072,50 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
                     let is_dsd = super::dsd::is_dsd_file(&path)
                         || super::dsd::parse_sacd_path(&path).is_some();
+                    if let Some(target) = cast_target.clone() {
+                        if let Some(reason) = crate::cast::local_only_reason(&path) {
+                            snap.lock().status = reason.into();
+                        } else {
+                            output_worker.close_timeout(Duration::from_secs(2));
+                            output_open = false;
+                            pcm_exclusive = false;
+                            dop_running.store(false, Ordering::SeqCst);
+                            match crate::cast::start(&target, &path) {
+                                Ok(session) => {
+                                    let label = session.label().to_string();
+                                    duration = 0.0;
+                                    current_path = Some(path.clone());
+                                    dsd_direct = false;
+                                    shared_needs_reopen = false;
+                                    let mut s = snap.lock();
+                                    s.path = Some(path.clone());
+                                    s.duration_secs = 0.0;
+                                    s.position_secs = 0.0;
+                                    s.sample_rate = 0;
+                                    s.error = None;
+                                    s.dsd_direct = false;
+                                    s.exclusive = false;
+                                    s.finished = false;
+                                    s.playing = true;
+                                    s.status = format!("正在推送到 {label}");
+                                    s.mode = mode;
+                                    s.waveform.clear();
+                                    s.spectrogram = SpecGram::empty();
+                                    s.pitch = PitchContour::empty();
+                                    s.live_spectrogram = SpecGram::empty();
+                                    s.live_pitch = PitchContour::empty();
+                                    s.live_wave.clear();
+                                    casting = Some(session);
+                                    continue;
+                                }
+                                Err(e) => {
+                                    shared_needs_reopen = true;
+                                    snap.lock().status =
+                                        format!("推送失败（{e:#}），改在本机播放…");
+                                }
+                            }
+                        }
+                    }
                     let native_rate = if is_dsd { 0 } else { file_pcm_rate(&path) };
                     // DoP needs the endpoint free. SACD ISO / DFF / PCM-mode DSD do not.
                     let dop_later = is_dsd && super::dsd_out::dop_possible(&path, dsd_mode);
@@ -1445,7 +1543,35 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
         }
 
         {
-            if let Some(ref sess) = native_dsd {
+            if let Some(sess) = casting.as_mut() {
+                if tick % 60 == 0 {
+                    sess.poll();
+                }
+                let pos = sess.position();
+                let dur = sess.duration();
+                let paused = sess.paused();
+                let label = sess.label().to_string();
+                if dur > 0.0 {
+                    duration = dur;
+                }
+                let mut s = snap.lock();
+                s.playing = !paused;
+                s.finished = false;
+                s.position_secs = pos;
+                s.duration_secs = duration;
+                s.path = current_path.clone();
+                s.dsd_direct = false;
+                s.exclusive = false;
+                s.gapless_armed = false;
+                s.peak_l = 0.0;
+                s.peak_r = 0.0;
+                s.rms_l = 0.0;
+                s.rms_r = 0.0;
+                s.mode = mode;
+                if s.status.is_empty() {
+                    s.status = format!("正在推送到 {label}");
+                }
+            } else if let Some(ref sess) = native_dsd {
                 let done = sess.finished();
                 let mut s = snap.lock();
                 s.playing = !done;

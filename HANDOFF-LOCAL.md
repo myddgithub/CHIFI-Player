@@ -6,7 +6,7 @@
 ## 立刻
 
 0.1.54 托盘已验收。0.2.0 做 C 档第一根：Exclusive PCM（本机打包，不要跑付费 Actions）。
-0.2.4 起 ASIO 1-bit 主机已收尾（日常包仍是 stub）。未开始：UPnP Renderer/Chromecast、资料库 CUE/Profiles、品牌改名。见 `设计说明.txt`。
+0.2.4 起 ASIO 1-bit 主机已收尾（日常包仍是 stub）。0.2.5 起可把普通音频推到 UPnP 渲染器，并发现 Chromecast。未开始：资料库 CUE/Profiles、品牌改名。见 `设计说明.txt`。
 
 验收（0.2.0）：不勾选时播放和 0.1.54 一样。勾选「优先 WASAPI 独占」后，PCM 在所选设备上按文件采样率尝试独占；失败时状态栏说明并继续用共享模式。音量条仍控制响度。DoP 进行中不切这条路径。
 
@@ -18,6 +18,8 @@
 
 0.2.4：ASIO 原生 1-bit 收尾。有 SDK 的构建会 ASIOCreateBuffers，并在 bufferSwitch 里按 MSB/LSB 送 1-bit。立体声 DSF 和立体声 SACD ISO 可走这条；DFF 和多声道仍转 PCM。日常 zip 仍是 stub，继续走 DoP。不要对正在听的声卡调用 ASIOInit。
 
+0.2.5：把本机普通音频推到 UPnP MediaRenderer（HTTP + AVTransport）。同一次扫描发现 Chromecast；对方要求设备认证时改回本机。SACD / DSD 仍在本机。未选推送时与 0.2.4 相同。
+
 ## B 档
 
 **已做：** 休眠 WASAPI 恢复、快捷键、拖放入库、ReplayGain、SMTC、本机打包脚本、方向键焦点修复（0.1.48）、M3U 打开/保存（0.1.49）、睡眠定时与播放队列（0.1.50）、输出设备选择（0.1.51）、输出热插拔（0.1.52）、大库性能（0.1.53）、托盘与当前用户 MSI（0.1.54）。
@@ -26,7 +28,7 @@
 
 ## C 档
 
-当前是 0.2.4：Exclusive PCM、立体声 DoP，以及 ASIO 1-bit 主机（日常包不链接）。立项说明在 `设计说明.txt`。
-未开始：② UPnP Renderer/Chromecast ③ 资料库 M3U/CUE/Profiles ④ 品牌改名。
+当前是 0.2.5：Exclusive PCM、立体声 DoP、ASIO 1-bit 主机（日常包不链接），以及 UPnP 渲染器推送 / Chromecast 发现。立项说明在 `设计说明.txt`。
+未开始：③ 资料库 CUE/Profiles ④ 品牌改名。
 
 分支：`cursor/hifi-player-macos-cfd3` · PR #3

@@ -55,6 +55,7 @@ pub struct HiFiApp {
     ab_b: Option<f64>,
     status_line: String,
     prefer_exclusive: bool,
+    cast_target: Option<crate::cast::CastTarget>,
     /// When false, hide lyrics panel so wave/VU can expand.
     show_lyrics: bool,
     /// Spectrogram vs pitch contour in the lyrics-off meter slot.
@@ -162,9 +163,14 @@ pub struct HiFiApp {
     lyrics_tx: mpsc::Sender<LyricsMsg>,
     /// UPnP / DLNA discovery results (settings panel).
     upnp_devices: Vec<crate::network::UpnpDevice>,
+    chromecast_devices: Vec<crate::cast::ChromecastDevice>,
     upnp_status: String,
     upnp_scanning: bool,
-    upnp_rx: Option<mpsc::Receiver<Result<Vec<crate::network::UpnpDevice>, String>>>,
+    upnp_rx: Option<
+        mpsc::Receiver<
+            Result<(Vec<crate::network::UpnpDevice>, Vec<crate::cast::ChromecastDevice>), String>,
+        >,
+    >,
     upnp_cd: Option<crate::network::ContentDirectory>,
     upnp_browse_id: String,
     upnp_browse_stack: Vec<String>,
@@ -212,6 +218,9 @@ impl HiFiApp {
             .map(|s| s.output_device.trim().to_string())
             .unwrap_or_default();
         let prefer_exclusive = saved.as_ref().map(|s| s.prefer_exclusive).unwrap_or(false);
+        let cast_target = saved
+            .as_ref()
+            .and_then(|s| crate::cast::parse_cast_target(&s.cast_target));
         let (
             mut library,
             show_lyrics,
@@ -339,6 +348,9 @@ impl HiFiApp {
             engine.send(EngineCommand::SetOutputDevice(Some(output_device.clone())));
         }
         engine.send(EngineCommand::SetPreferExclusive(prefer_exclusive));
+        if let Some(ref target) = cast_target {
+            engine.send(EngineCommand::SetCast(Some(target.clone())));
+        }
 
         // Resume last track (paused at last position) when still in the library.
         let mut selected = None;
@@ -385,6 +397,7 @@ impl HiFiApp {
             ab_b: None,
             status_line,
             prefer_exclusive,
+            cast_target,
             show_lyrics,
             viz_mode,
             lyrics_font_size,
@@ -455,6 +468,7 @@ impl HiFiApp {
             lyrics_rx,
             lyrics_tx,
             upnp_devices: Vec::new(),
+            chromecast_devices: Vec::new(),
             upnp_status: String::new(),
             upnp_scanning: false,
             upnp_rx: None,
@@ -508,6 +522,11 @@ impl HiFiApp {
             output_device: self.output_device.clone(),
             lyrics_offsets: self.lyrics_offsets.clone(),
             prefer_exclusive: self.prefer_exclusive,
+            cast_target: self
+                .cast_target
+                .as_ref()
+                .map(crate::cast::format_cast_target)
+                .unwrap_or_default(),
         }
     }
 
@@ -643,8 +662,14 @@ impl HiFiApp {
         let (tx, rx) = mpsc::channel();
         self.upnp_rx = Some(rx);
         std::thread::spawn(move || {
-            let result = crate::network::discover_upnp(std::time::Duration::from_secs(3))
-                .map_err(|e| format!("{e:#}"));
+            let upnp = crate::network::discover_upnp(std::time::Duration::from_secs(3));
+            let cast = crate::cast::discover_chromecast(std::time::Duration::from_secs(2))
+                .unwrap_or_default();
+            let result = match upnp {
+                Ok(devs) => Ok((devs, cast)),
+                Err(e) if cast.is_empty() => Err(format!("{e:#}")),
+                Err(_) => Ok((Vec::new(), cast)),
+            };
             let _ = tx.send(result);
         });
     }
@@ -652,11 +677,17 @@ impl HiFiApp {
     fn poll_upnp(&mut self) {
         if let Some(rx) = self.upnp_rx.take() {
             match rx.try_recv() {
-                Ok(Ok(devs)) => {
+                Ok(Ok((devs, cast))) => {
                     let n = devs.len();
+                    let cn = cast.len();
                     self.upnp_devices = devs;
+                    self.chromecast_devices = cast;
                     self.upnp_scanning = false;
-                    self.upnp_status = self.tr().tf("upnp_ok", n);
+                    self.upnp_status = format!(
+                        "{}，{}",
+                        self.tr().tf("upnp_ok", n),
+                        self.tr().tf("chromecast_n", cn)
+                    );
                 }
                 Ok(Err(e)) => {
                     self.upnp_scanning = false;
@@ -671,6 +702,12 @@ impl HiFiApp {
             }
         }
         self.poll_upnp_browse();
+    }
+
+    fn choose_cast(&mut self, target: Option<crate::cast::CastTarget>) {
+        self.cast_target = target.clone();
+        self.engine.send(EngineCommand::SetCast(target));
+        self.mark_persist();
     }
 
     fn open_upnp_server(&mut self, location: String) {
@@ -2715,11 +2752,23 @@ impl HiFiApp {
             if !self.upnp_status.is_empty() {
                 ui.label(bright(&self.upnp_status).small());
             }
+            {
+                let local = self.cast_target.is_none();
+                if ui
+                    .selectable_label(local, bright(&tr.t("cast_local")))
+                    .clicked()
+                    && !local
+                {
+                    self.choose_cast(None);
+                }
+            }
             if !self.upnp_devices.is_empty() {
                 let mut open_loc: Option<String> = None;
+                let mut push: Option<crate::cast::CastTarget> = None;
                 for d in &self.upnp_devices {
                     let line = format!("[{}] {}", d.kind, d.name);
                     let can_browse = d.kind == "MediaServer" || d.kind == "RootDevice";
+                    let is_renderer = d.kind == "MediaRenderer";
                     if can_browse {
                         if ui
                             .add_enabled(
@@ -2731,6 +2780,18 @@ impl HiFiApp {
                         {
                             open_loc = Some(d.location.clone());
                         }
+                    } else if is_renderer {
+                        let selected = matches!(
+                            &self.cast_target,
+                            Some(crate::cast::CastTarget::Upnp { location, .. }) if location == &d.location
+                        );
+                        let label = format!("{} {}", tr.t("cast_to"), d.name);
+                        if ui.selectable_label(selected, bright(&label)).clicked() && !selected {
+                            push = Some(crate::cast::CastTarget::Upnp {
+                                name: d.name.clone(),
+                                location: d.location.clone(),
+                            });
+                        }
                     } else {
                         ui.label(bright(&format!("· {line}")).small())
                             .on_hover_text(&d.location);
@@ -2738,6 +2799,30 @@ impl HiFiApp {
                 }
                 if let Some(loc) = open_loc {
                     self.open_upnp_server(loc);
+                }
+                if let Some(target) = push {
+                    self.choose_cast(Some(target));
+                }
+            }
+            if !self.chromecast_devices.is_empty() {
+                let mut push: Option<crate::cast::CastTarget> = None;
+                for d in &self.chromecast_devices {
+                    let selected = matches!(
+                        &self.cast_target,
+                        Some(crate::cast::CastTarget::Chromecast { host, port, .. })
+                            if host == &d.host && *port == d.port
+                    );
+                    let label = format!("{} {} ({})", tr.t("cast_to"), d.name, d.host);
+                    if ui.selectable_label(selected, bright(&label)).clicked() && !selected {
+                        push = Some(crate::cast::CastTarget::Chromecast {
+                            name: d.name.clone(),
+                            host: d.host.clone(),
+                            port: d.port,
+                        });
+                    }
+                }
+                if let Some(target) = push {
+                    self.choose_cast(Some(target));
                 }
             }
             if self.upnp_cd.is_some() {

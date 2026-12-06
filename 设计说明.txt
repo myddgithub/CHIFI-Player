@@ -1,9 +1,9 @@
 HiFi Player · C 档立项
 =====================
 
-版本 0.2.4。第一根：WASAPI 独占 PCM、立体声 DoP（DSF 与 SACD ISO）、ASIO 原生 1-bit。
+版本 0.2.5。已做：WASAPI 独占 PCM、立体声 DoP、ASIO 原生 1-bit（日常包不链接）、把本机普通音频推到 UPnP 渲染器，并发现 Chromecast。
 日常安装包不编 ASIO。原生 1-bit 要用本机 SDK 另编；驱动不接受时改走 DoP。
-其余未做：UPnP Renderer / Chromecast、资料库 CUE / Profiles、品牌改名。
+其余未做：资料库 CUE / Profiles、品牌改名。Chromecast 若要求设备认证，这一版改回本机播放。
 
 1. Exclusive PCM（本版）
 -----------------------
@@ -37,8 +37,15 @@ MSB / LSB 由声道类型决定。多声道 SACD 和 DFF 仍转 PCM。这条路�
 没有 LLVM 时用环境变量 HIFI_ASIO_NATIVE=1 编这份主机，不要把它打进日常 zip。
 --features asio 还会编 cpal 的 ASIO 后端，需要本机 libclang。
 
-3. UPnP Renderer / Chromecast（未开始）
+3. UPnP Renderer / Chromecast（本版）
 ---------------------------------------
+网络页扫描后，媒体服务器仍是浏览并缓存到本机再播。
+UPnP 渲染器出现「推送到」。选中后，下一首普通音频由播放器在局域网地址上提供，再调用 AVTransport 播放。
+暂停、继续、停止和跳转发给渲染器。音量条仍是本机音量，不改渲染器音量，也不改 Windows 音量。
+SACD ISO、DSF、DFF 仍在本机播放。
+同一扫描会找 Chromecast。选中后用同一条 HTTP 地址发 Cast LOAD。
+对方若先要求设备认证，状态栏说明，然后改在本机播放。
+推送目标会记住。空着就是本机。没有选中时，播放和 0.2.4 一样。
 
 4. 资料库 M3U / CUE / Profiles（未开始）
 ----------------------------------------

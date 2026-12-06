@@ -53,6 +53,9 @@ pub struct AppState {
     /// PCM tries WASAPI exclusive on the selected device. Missing in old libraries.
     #[serde(default)]
     pub prefer_exclusive: bool,
+    /// Empty plays on this PC. `upnp\tlocation\tname` or `cc\thost\tport\tname`.
+    #[serde(default)]
+    pub cast_target: String,
 }
 
 fn default_true() -> bool {
@@ -322,6 +325,7 @@ mod tests {
             output_device: String::new(),
             lyrics_offsets: HashMap::new(),
             prefer_exclusive: false,
+            cast_target: String::new(),
         };
         apply_session(
             &mut state,
@@ -351,6 +355,7 @@ mod tests {
             output_device: String::new(),
             lyrics_offsets: HashMap::new(),
             prefer_exclusive: true,
+            cast_target: String::new(),
         };
         let mut value = serde_json::to_value(&state).unwrap();
         value.as_object_mut().unwrap().remove("prefer_exclusive");

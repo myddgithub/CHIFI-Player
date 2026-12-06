@@ -5,10 +5,10 @@
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product
       Id="*"
-      Name="HiFi Player"
+      Name="CHIFI"
       Language="1033"
       Version="$(var.ProductVersion)"
-      Manufacturer="HiFi Player"
+      Manufacturer="CHIFI"
       UpgradeCode="B7E2C4A1-9D3F-4E8B-A1C2-5F60718293A4">
     <Package
         InstallerVersion="500"
@@ -17,22 +17,22 @@
         Description="Windows B-tier HiFi music player" />
 
     <MajorUpgrade
-        DowngradeErrorMessage="A newer version of HiFi Player is already installed." />
+        DowngradeErrorMessage="A newer version of CHIFI is already installed." />
 
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="HiFiPlayerIcon" SourceFile="$(var.IconSource)" />
 
-    <Feature Id="ProductFeature" Title="HiFi Player" Level="1">
+    <Feature Id="ProductFeature" Title="CHIFI" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
     </Feature>
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
-        <Directory Id="INSTALLFOLDER" Name="HiFiPlayer" />
+        <Directory Id="INSTALLFOLDER" Name="CHIFI" />
       </Directory>
       <Directory Id="ProgramMenuFolder">
-        <Directory Id="ApplicationProgramsFolder" Name="HiFi Player" />
+        <Directory Id="ApplicationProgramsFolder" Name="CHIFI" />
       </Directory>
     </Directory>
 
@@ -40,9 +40,9 @@
       <Component Id="ApplicationShortcut" Guid="*">
         <Shortcut
             Id="HiFiPlayerStartMenu"
-            Name="HiFi Player"
-            Description="HiFi Player"
-            Target="[INSTALLFOLDER]HiFiPlayer.exe"
+            Name="CHIFI"
+            Description="CHIFI"
+            Target="[INSTALLFOLDER]CHIFI.exe"
             WorkingDirectory="INSTALLFOLDER"
             Icon="HiFiPlayerIcon"
             IconIndex="0" />
@@ -62,7 +62,7 @@
         <File
             Id="HiFiPlayerExe"
             Source="$(var.ExeSource)"
-            Name="HiFiPlayer.exe"
+            Name="CHIFI.exe"
             KeyPath="yes" />
       </Component>
       <Component Id="Readme" Guid="*">

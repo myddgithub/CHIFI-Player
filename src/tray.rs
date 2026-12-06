@@ -2,7 +2,7 @@
 //!
 //! The close button hides the player and leaves playback running.
 //! Only the tray item 退出 closes the process.
-//! The icon host is a hidden popup, not the main "HiFi Player" window:
+//! The icon host is a hidden popup, not the main CHIFI window:
 //! `FindWindow` by that title must keep finding the egui window.
 //!
 //! Close does not call `Visible(false)`. A hidden window stops receiving
@@ -206,7 +206,7 @@ unsafe extern "system" fn find_player(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let n = GetWindowTextW(hwnd, &mut buf);
     if n > 0 {
         let title = String::from_utf16_lossy(&buf[..n as usize]);
-        if title == "HiFi Player" {
+        if title == crate::brand::APP_TITLE {
             *found = hwnd;
             return BOOL(0);
         }
@@ -407,7 +407,7 @@ fn add_icon(hwnd: HWND, icon: HICON) -> bool {
             hIcon: icon,
             ..Default::default()
         };
-        let tip = wide("HiFi Player");
+        let tip = wide(crate::brand::APP_TITLE);
         for (i, unit) in tip.iter().enumerate() {
             if i >= nid.szTip.len() {
                 break;

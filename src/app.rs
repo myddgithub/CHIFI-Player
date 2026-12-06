@@ -3319,7 +3319,7 @@ impl HiFiApp {
                 .default_open(false)
                 .show(ui, |ui| {
                     ui.label(
-                        bright(&format!("HiFi Player v{}", env!("CARGO_PKG_VERSION"))).small(),
+                        bright(&format!("{} v{}", crate::brand::APP_TITLE, env!("CARGO_PKG_VERSION"))).small(),
                     );
                     ui.label(
                         bright(&format!(
@@ -3925,12 +3925,12 @@ impl eframe::App for HiFiApp {
                                         .fit_to_exact_size(egui::vec2(side, side))
                                         .rounding(egui::Rounding::same(6.0)),
                                 );
-                                logo_resp.on_hover_text("HiFi Player");
+                                logo_resp.on_hover_text(crate::brand::APP_TITLE);
                                 ui.add_space(8.0);
                                 ui.vertical(|ui| {
                                     ui.add_space(1.0);
                                     ui.label(
-                                        egui::RichText::new("HiFi Player")
+                                        egui::RichText::new(crate::brand::APP_TITLE)
                                             .color(theme::TEXT_BRIGHT())
                                             .size(14.0)
                                             .strong(),
@@ -3946,7 +3946,7 @@ impl eframe::App for HiFiApp {
                                 });
                             } else {
                                 ui.label(
-                                    egui::RichText::new("HiFi Player")
+                                    egui::RichText::new(crate::brand::APP_TITLE)
                                         .color(theme::TEXT_BRIGHT())
                                         .strong(),
                                 );

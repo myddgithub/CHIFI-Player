@@ -1,5 +1,5 @@
 # Create/update a GitHub Release from local dist/*.zip and the per-user MSI
-# when dist\msi\HiFiPlayer-<version>-win64.msi exists (no Actions minutes).
+# when dist\msi\CHIFI-<version>-win64.msi exists (no Actions minutes).
 # Prerequisites: gh auth login; pack scripts already produced zips.
 #
 #   pwsh ./packaging/pack-windows.ps1
@@ -19,9 +19,12 @@ $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matc
 if (-not $ver) { throw "Cannot read version from Cargo.toml" }
 if (-not $Tag) { $Tag = "hifi-player-v$ver" }
 
-$zips = @(Get-ChildItem -Path dist -Filter "HiFiPlayer-*.zip" -ErrorAction SilentlyContinue)
+$zips = @(
+    Get-ChildItem -Path dist -Filter "CHIFI-*.zip" -ErrorAction SilentlyContinue
+    Get-ChildItem -Path dist -Filter "HiFiPlayer-*.zip" -ErrorAction SilentlyContinue
+)
 if ($zips.Count -eq 0) {
-    throw "No dist/HiFiPlayer-*.zip found. Run packaging\pack-windows.ps1 first."
+    throw "No dist/CHIFI-*.zip found. Run packaging\pack-windows.ps1 first."
 }
 
 Write-Host "==> tag $Tag"
@@ -35,7 +38,7 @@ if (-not $existing) {
 }
 
 $files = @($zips | ForEach-Object { $_.FullName })
-$msi = Join-Path $Root "dist\msi\HiFiPlayer-$ver-win64.msi"
+$msi = Join-Path $Root "dist\msi\CHIFI-$ver-win64.msi"
 if (Test-Path $msi) {
     $files += $msi
 }

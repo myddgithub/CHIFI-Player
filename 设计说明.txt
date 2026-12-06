@@ -1,9 +1,10 @@
-HiFi Player · C 档立项
-=====================
+CHIFI · C 档立项
+================
 
-版本 0.2.6。已做：WASAPI 独占 PCM、立体声 DoP、ASIO 原生 1-bit（日常包不链接）、UPnP 渲染器 / Chromecast、CUE 分轨和收听配置。
+版本 0.2.7。窗口、托盘和安装目录叫 CHIFI。资料库仍在 %APPDATA%\HiFiPlayer。
+已做：WASAPI 独占 PCM、立体声 DoP、ASIO 原生 1-bit（日常包不链接）、UPnP 渲染器 / Chromecast、CUE 分轨和收听配置。
 日常安装包不编 ASIO。原生 1-bit 要用本机 SDK 另编；驱动不接受时改走 DoP。
-其余未做：品牌改名。Chromecast 若要求设备认证，这一版改回本机播放。
+Chromecast 若要求设备认证，这一版改回本机播放。
 
 1. Exclusive PCM（本版）
 -----------------------
@@ -58,6 +59,8 @@ CUE 只在本次查看里有效。点「全部音乐」、文件夹或打开 M3U
 点名称就换上。改任何一项后，高亮取消。配置不含曲目，也不改推送目标。
 旧资料库没有配置时就是空的，打开程序不会因此重写资料库。
 
-5. 品牌改名（未开始）
+5. 品牌改名（本版）
 --------------------
-窗口名、托盘名、安装目录仍是 HiFi Player。
+窗口标题、托盘提示、顶栏、关于页，以及解压目录都叫 CHIFI。
+安装包是 dist\CHIFI-windows-x64\CHIFI.exe。
+资料库、播放进度和 UPnP 缓存仍在 %APPDATA%\HiFiPlayer，不另开一份。

@@ -28,7 +28,7 @@ pub fn set_app_user_model_id() {
         return;
     }
     // Stable id (no spaces) so Explorer groups under our logo, not a stale path cache.
-    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(w!("HiFiPlayer.App")) };
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(w!("CHIFI.App")) };
 }
 
 /// After the egui window exists, load icons from this .exe and push them onto the HWND.
@@ -37,7 +37,9 @@ pub fn apply_exe_icons_to_window() {
     if HWND_ICON_APPLIED.load(Ordering::SeqCst) {
         return;
     }
-    let hwnd = unsafe { FindWindowW(None, w!("HiFi Player")) }.unwrap_or(HWND::default());
+    let wide = crate::brand::title_wide();
+    let hwnd = unsafe { FindWindowW(None, windows::core::PCWSTR(wide.as_ptr())) }
+        .unwrap_or(HWND::default());
     if hwnd.is_invalid() {
         return;
     }

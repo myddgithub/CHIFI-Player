@@ -60,7 +60,7 @@ mod imp {
                 return;
             }
             let config = PlatformConfig {
-                display_name: "HiFi Player",
+                display_name: crate::brand::APP_TITLE,
                 dbus_name: "com.hifiplayer.app",
                 hwnd,
             };
@@ -177,10 +177,11 @@ mod imp {
     fn current_hwnd() -> Option<*mut std::ffi::c_void> {
         #[cfg(target_os = "windows")]
         {
-            use windows::core::w;
+            use windows::core::PCWSTR;
             use windows::Win32::Foundation::HWND;
             use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
-            let hwnd = unsafe { FindWindowW(None, w!("HiFi Player")) }.unwrap_or(HWND::default());
+            let wide = crate::brand::title_wide();
+            let hwnd = unsafe { FindWindowW(None, PCWSTR(wide.as_ptr())) }.unwrap_or(HWND::default());
             if hwnd.is_invalid() {
                 None
             } else {

@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod brand;
 mod cast;
 mod cue;
 mod autoeq;
@@ -77,7 +78,7 @@ fn main() -> eframe::Result<()> {
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([1024.0, 680.0])
-        .with_title("HiFi Player");
+        .with_title(brand::APP_TITLE);
     if let Some(icon) = app_icon {
         viewport = viewport.with_icon(icon);
     }
@@ -89,7 +90,7 @@ fn main() -> eframe::Result<()> {
     // Do NOT load multi‑MB CJK fonts / probe audio in the creation callback —
     // that blocks the first window paint. Library path checks also run later.
     eframe::run_native(
-        "HiFi Player",
+        brand::APP_TITLE,
         native_options,
         Box::new(move |cc| {
             startup_log(&format!("window create callback {} ms", t0.elapsed().as_millis()));

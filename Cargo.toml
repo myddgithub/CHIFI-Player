@@ -1,8 +1,8 @@
 [package]
 name = "hifi_player"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
-description = "HiFi music player (Windows WASAPI exclusive PCM / shared + macOS CoreAudio shared)"
+description = "HiFi music player (Windows WASAPI exclusive PCM / DoP, optional ASIO 1-bit + macOS CoreAudio shared)"
 license = "MIT"
 publish = false
 

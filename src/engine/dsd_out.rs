@@ -20,7 +20,7 @@ pub enum DsdOutputMode {
     Pcm,
     /// DoP marker-encoded DSD over WASAPI Exclusive (bit-perfect to DoP DACs).
     Dop,
-    /// Native 1-bit via ASIOFuture (local SDK). Falls back to DoP until wired.
+    /// Native 1-bit via ASIO (local SDK). Everyday builds fall back to DoP.
     AsioNative,
 }
 

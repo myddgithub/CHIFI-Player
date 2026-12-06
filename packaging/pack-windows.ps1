@@ -52,6 +52,7 @@ HiFi Player v$ver (Windows x64)
 UPnP 缓存：%APPDATA%\HiFiPlayer\upnp-cache\
 关闭窗口会收到托盘并继续播放。托盘菜单「退出」才结束程序。
 设置里可勾选「优先 WASAPI 独占」。文件采样率不被接受时，会再试混音采样率的 24-bit、float 和 16-bit。不勾选时仍是共享模式。
+DSD 方式为 DoP 时，立体声 DSF 和立体声 SACD ISO 走 DoP。日常包不含 ASIO 原生 1-bit。
 
 详见 使用说明.txt 与 CHANGELOG.txt。
 本机打包：.\packaging\pack-windows.ps1

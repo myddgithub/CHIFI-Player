@@ -1,8 +1,9 @@
 HiFi Player · C 档立项
 =====================
 
-版本 0.2.0。四根柱子里，这一版只做第一根的 Exclusive PCM。
-其余三根本版不动：ASIO 1-bit 收尾、UPnP Renderer / Chromecast、资料库 M3U / CUE / Profiles、品牌改名。
+版本 0.2.4。第一根：WASAPI 独占 PCM、立体声 DoP（DSF 与 SACD ISO）、ASIO 原生 1-bit。
+日常安装包不编 ASIO。原生 1-bit 要用本机 SDK 另编；驱动不接受时改走 DoP。
+其余未做：UPnP Renderer / Chromecast、资料库 CUE / Profiles、品牌改名。
 
 1. Exclusive PCM（本版）
 -----------------------
@@ -27,9 +28,14 @@ DoP 和 ASIO 1-bit 仍走原来的路径。那两条在播时，不改用这条 
 
 macOS 没有这条独占。勾选框只在 Windows 上出现，共享 CoreAudio 不变。
 
-2. ASIO 1-bit 收尾（未开始）
----------------------------
-本版不编 ASIO，不收尾 1-bit。
+2. ASIO 1-bit（本版收尾）
+-------------------------
+日常 zip 仍链接 stub：设置里若选了原生 1-bit，会改走 DoP，再不行就转 PCM。
+本机另编（CPAL_ASIO_DIR 指向含 common\asio.h 的 SDK）之后，立体声 DSF 和立体声 SACD ISO
+会按驱动名打开 ASIO，设成 DSD 格式，建输出缓冲，在 bufferSwitch 里送 1-bit。
+MSB / LSB 由声道类型决定。多声道 SACD 和 DFF 仍转 PCM。这条路不加音量和均衡。
+没有 LLVM 时用环境变量 HIFI_ASIO_NATIVE=1 编这份主机，不要把它打进日常 zip。
+--features asio 还会编 cpal 的 ASIO 后端，需要本机 libclang。
 
 3. UPnP Renderer / Chromecast（未开始）
 ---------------------------------------

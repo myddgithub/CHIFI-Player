@@ -70,6 +70,34 @@ pub struct NativeDsdTrack {
     pub duration_secs: f64,
 }
 
+/// MSB-first planar channels → interleaved L,R,L,R bytes (the ASIO submit wire format).
+pub fn interleave_planar_msb(left: &[u8], right: &[u8]) -> Vec<u8> {
+    let n = left.len().min(right.len());
+    let mut out = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        out.push(left[i]);
+        out.push(right[i]);
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativePathKind {
+    Dsf,
+    Sacd,
+    Unsupported,
+}
+
+fn native_path_kind(path: &Path) -> NativePathKind {
+    if super::dsd::parse_sacd_path(path).is_some() {
+        return NativePathKind::Sacd;
+    }
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("dsf") => NativePathKind::Dsf,
+        _ => NativePathKind::Unsupported,
+    }
+}
+
 /// Decode DSF into a raw 1-bit stream suitable for ASIO DSD submit.
 pub fn load_dsf_native(path: &Path) -> Result<NativeDsdTrack> {
     let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -125,13 +153,7 @@ pub fn load_dsf_native(path: &Path) -> Result<NativeDsdTrack> {
     if channels == 1 {
         ch_bytes.push(ch_bytes[0].clone());
     }
-    // Interleave L/R by byte for submit.
-    let n = ch_bytes[0].len().min(ch_bytes[1].len());
-    let mut out = Vec::with_capacity(n * 2);
-    for i in 0..n {
-        out.push(ch_bytes[0][i]);
-        out.push(ch_bytes[1][i]);
-    }
+    let out = interleave_planar_msb(&ch_bytes[0], &ch_bytes[1]);
     let duration_secs = sample_count as f64 / dsd_rate as f64;
     Ok(NativeDsdTrack {
         bytes: out,
@@ -139,6 +161,28 @@ pub fn load_dsf_native(path: &Path) -> Result<NativeDsdTrack> {
         channels: 2,
         duration_secs,
     })
+}
+
+/// DSF, or stereo/mono SACD ISO. DFF and other files are rejected before ASIOInit.
+pub fn load_native_track(path: &Path) -> Result<NativeDsdTrack> {
+    match native_path_kind(path) {
+        NativePathKind::Sacd => {
+            let (iso, area, track) = super::dsd::parse_sacd_path(path).context("SACD path")?;
+            let (left, right) = super::dsd::read_sacd_stereo_dsd(&iso, area, track)?;
+            let n = left.len().min(right.len());
+            let bytes = interleave_planar_msb(&left[..n], &right[..n]);
+            let dsd_rate = 2_822_400u32;
+            let samples = n as u64 * 8;
+            Ok(NativeDsdTrack {
+                bytes,
+                dsd_rate,
+                channels: 2,
+                duration_secs: samples as f64 / f64::from(dsd_rate),
+            })
+        }
+        NativePathKind::Dsf => load_dsf_native(path),
+        NativePathKind::Unsupported => bail!("原生 1-bit 只支持 DSF 和立体声 SACD ISO"),
+    }
 }
 
 /// Live native playback session (stops on drop).
@@ -172,7 +216,7 @@ pub fn try_start_native_dsd(path: &Path, driver_hint: Option<&str>) -> Result<Na
              (set CPAL_ASIO_DIR and rebuild with --features asio; use DoP for now)"
         );
     }
-    let track = load_dsf_native(path)?;
+    let track = load_native_track(path)?;
     let c_clsid = driver_hint
         .map(|s| std::ffi::CString::new(s).context("CLSID"))
         .transpose()?;
@@ -236,20 +280,79 @@ pub fn try_start_native_dsd(path: &Path, driver_hint: Option<&str>) -> Result<Na
     })
 }
 
-/// Pick a Sony-ish CLSID from enumerated drivers, if any.
-pub fn prefer_sony_clsid(drivers: &[crate::engine::dsd_out::AsioDriverInfo]) -> Option<&str> {
+/// Driver name for `loadAsioDriver` (it compares names, not CLSIDs).
+/// Sony / Walkman first. A CLSID is used only when that entry has no name;
+/// the shim maps `{...}` back to the registry key.
+pub fn prefer_sony_driver(drivers: &[crate::engine::dsd_out::AsioDriverInfo]) -> Option<&str> {
+    fn token(d: &crate::engine::dsd_out::AsioDriverInfo) -> Option<&str> {
+        if !d.name.is_empty() {
+            Some(d.name.as_str())
+        } else if !d.clsid.is_empty() {
+            Some(d.clsid.as_str())
+        } else {
+            None
+        }
+    }
     drivers
         .iter()
         .find(|d| {
             let n = d.name.to_ascii_lowercase();
             n.contains("sony") || n.contains("walkman") || n.contains("nw-")
         })
-        .map(|d| d.clsid.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            drivers
-                .iter()
-                .map(|d| d.clsid.as_str())
-                .find(|s| !s.is_empty())
-        })
+        .and_then(token)
+        .or_else(|| drivers.iter().find_map(token))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interleave_pairs_left_then_right() {
+        let bytes = interleave_planar_msb(&[0x11, 0x22], &[0x55, 0x66]);
+        assert_eq!(bytes, vec![0x11, 0x55, 0x22, 0x66]);
+    }
+
+    fn byte_for_driver(msb: u8, lsb_first: bool) -> u8 {
+        if lsb_first {
+            msb.reverse_bits()
+        } else {
+            msb
+        }
+    }
+
+    fn expand_ner8(msb: u8) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        for i in 0..8 {
+            out[i] = (msb >> (7 - i)) & 1;
+        }
+        out
+    }
+
+    #[test]
+    fn lsb_driver_reverses_msb_byte() {
+        assert_eq!(byte_for_driver(0b1111_0000, false), 0b1111_0000);
+        assert_eq!(byte_for_driver(0b1111_0000, true), 0b0000_1111);
+    }
+
+    #[test]
+    fn ner8_expands_msb_first() {
+        assert_eq!(expand_ner8(0b1000_0001), [1, 0, 0, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn sacd_is_native_dff_is_not() {
+        assert_eq!(
+            native_path_kind(Path::new(r"Z:\music\a.iso|SACD|0|1")),
+            NativePathKind::Sacd
+        );
+        assert_eq!(
+            native_path_kind(Path::new(r"Z:\music\a.dsf")),
+            NativePathKind::Dsf
+        );
+        assert_eq!(
+            native_path_kind(Path::new(r"Z:\music\a.dff")),
+            NativePathKind::Unsupported
+        );
+    }
 }

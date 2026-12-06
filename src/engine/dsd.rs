@@ -194,7 +194,7 @@ pub fn read_sacd_stereo_dsd(iso: &Path, area_slot: u8, track: u8) -> Result<(Vec
     let channels = area.channel_count;
     if !(1..=2).contains(&channels) {
         return Err(anyhow!(
-            "DoP 只支持 SACD 立体声或单声道（这一区是 {channels} 声道）"
+            "只支持 SACD 立体声或单声道（这一区是 {channels} 声道）"
         ));
     }
     let _ = area

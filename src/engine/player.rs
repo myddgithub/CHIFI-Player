@@ -1156,12 +1156,20 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
                     // ASIO native / DoP only for real DSD — never run `reg query` on MP3/FLAC.
                     if dsd_mode == DsdOutputMode::AsioNative && is_dsd {
+                        if super::asio_dsd::native_dsd_available() {
+                            // ASIOInit needs the endpoint. The stub build never reaches this.
+                            output_worker.close_timeout(Duration::from_secs(2));
+                            output_open = false;
+                            pcm_exclusive = false;
+                            shared_needs_reopen = true;
+                            snap.lock().status = format!("正在准备 ASIO 1-bit… ({name})");
+                        }
                         let hint = {
                             if asio_driver_cache.is_none() {
                                 asio_driver_cache = Some(dsd_out::list_asio_drivers());
                             }
                             let drivers = asio_driver_cache.as_deref().unwrap_or(&[]);
-                            super::asio_dsd::prefer_sony_clsid(drivers).map(|s| s.to_string())
+                            super::asio_dsd::prefer_sony_driver(drivers).map(|s| s.to_string())
                         };
                         match super::asio_dsd::try_start_native_dsd(
                             &path,

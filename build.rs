@@ -32,9 +32,13 @@ fn main() {
     build.include("native");
     build.file("native/asio_dsd_shim_stub.cpp");
 
-    // When building with --features asio AND a local SDK, also compile the real shim
-    // and prefer it by defining a switch (stub symbols would clash — so replace stub).
-    if asio_feature && sdk_ok {
+    // `--features asio` pulls cpal's asio-sys, which already compiles the SDK
+    // objects (and needs LLVM/bindgen). `HIFI_ASIO_NATIVE=1` compiles those
+    // objects here instead, for a machine without libclang. Never set that
+    // for the default zip: the stub keeps DoP as the everyday path.
+    let native_env = env::var_os("HIFI_ASIO_NATIVE").is_some();
+    let compile_real = sdk_ok && (asio_feature || native_env);
+    if compile_real {
         let sdk = sdk.unwrap();
         let common = sdk.join("common");
         let host = sdk.join("host");
@@ -48,35 +52,38 @@ fn main() {
         if host_pc.is_dir() {
             real.include(&host_pc);
         }
+        real.warnings(false);
+        // SDK host sources use the ANSI registry API.
+        real.flag("-UUNICODE");
+        real.flag("-U_UNICODE");
         real.define("HIFI_ASIO_NATIVE_SDK", None);
+        real.define("HIFI_HAS_LOAD_ASIO_DRIVER", None);
         real.file("native/asio_dsd_shim.cpp");
 
-        // Optional SDK host helpers for loadAsioDriver.
-        let drivers = host.join("asiodrivers.cpp");
-        if drivers.is_file() {
-            real.file(&drivers);
-            real.define("HIFI_HAS_LOAD_ASIO_DRIVER", None);
-        }
-        let asiolist = host_pc.join("asiolist.cpp");
-        if asiolist.is_file() {
-            real.file(&asiolist);
+        // With --features asio, asio-sys already links asio.cpp / asiodrivers.cpp /
+        // asiolist.cpp. Compiling them again duplicates ASIOInit.
+        if native_env && !asio_feature {
+            real.file(common.join("asio.cpp"));
+            real.file(host.join("asiodrivers.cpp"));
+            real.file(host_pc.join("asiolist.cpp"));
+            println!("cargo:warning=ASIO native DSD: compiling SDK host objects (HIFI_ASIO_NATIVE)");
+        } else {
+            println!("cargo:warning=ASIO native DSD shim against {}; SDK objects come from asio-sys", common.display());
         }
 
         if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows") {
-            real.define("_WIN32", None);
             println!("cargo:rustc-link-lib=ole32");
             println!("cargo:rustc-link-lib=user32");
+            println!("cargo:rustc-link-lib=advapi32");
         }
 
-        // Drop the stub — only compile the real shim.
         real.compile("hifi_asio_dsd");
         println!("cargo:rustc-cfg=asio_native_sdk");
-        println!("cargo:warning=ASIO native DSD shim: compiling against {}", common.display());
     } else {
         build.compile("hifi_asio_dsd");
-        if asio_feature && !sdk_ok {
+        if (asio_feature || native_env) && !sdk_ok {
             println!(
-                "cargo:warning=ASIO feature on but CPAL_ASIO_DIR/asio.h missing — native DSD stub linked"
+                "cargo:warning=ASIO native requested but CPAL_ASIO_DIR/asio.h missing — stub linked"
             );
         }
     }

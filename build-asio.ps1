@@ -47,6 +47,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $exe = Join-Path $PSScriptRoot "target\release\hifi_player.exe"
 Write-Host "OK: $exe (ASIO-enabled)"
-Write-Host "Native 1-bit DSD shim compiled if asio.h was found under CPAL_ASIO_DIR."
-Write-Host "Settings → DSD output → ASIO native 1-bit to try; otherwise falls back to DoP."
+Write-Host "Native 1-bit creates ASIO buffers and fills DSD in bufferSwitch when asio.h was found."
+Write-Host "Settings → DSD output → ASIO native 1-bit. If the driver rejects DSD, playback uses DoP."
+Write-Host "Do not replace dist\HiFiPlayer-windows-x64 with this exe."
 Write-Host "MSI: .\packaging\build-msi.ps1   Sign: .\packaging\sign.ps1 -Path <file>"

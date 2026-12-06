@@ -91,7 +91,7 @@ package_one() {
   local bin="target/${target}/release/hifi_player"
   if [[ ! -f "$bin" ]]; then
     echo "missing $bin" >&2
-    exit 1
+    return 1
   fi
   local app="dist/${zip_name}/CHIFI.app"
   rm -rf "dist/${zip_name}"

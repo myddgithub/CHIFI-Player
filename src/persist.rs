@@ -56,6 +56,28 @@ pub struct AppState {
     /// Empty plays on this PC. `upnp\tlocation\tname` or `cc\thost\tport\tname`.
     #[serde(default)]
     pub cast_target: String,
+    /// Named snapshots of DSP, output device, exclusive, and DSD mode.
+    /// Missing in old libraries. Does not include the track list.
+    #[serde(default)]
+    pub profiles: Vec<ListenProfile>,
+    /// Name of the profile last applied. Empty if the user then changed a setting.
+    #[serde(default)]
+    pub active_profile: String,
+}
+
+/// One saved listening setup. Volume lives inside `dsp`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ListenProfile {
+    pub name: String,
+    pub dsp: DspSettings,
+    #[serde(default)]
+    pub eq_preset: Option<String>,
+    #[serde(default)]
+    pub output_device: String,
+    #[serde(default)]
+    pub prefer_exclusive: bool,
+    #[serde(default)]
+    pub dsd_mode: DsdModePersist,
 }
 
 fn default_true() -> bool {
@@ -326,6 +348,8 @@ mod tests {
             lyrics_offsets: HashMap::new(),
             prefer_exclusive: false,
             cast_target: String::new(),
+            profiles: Vec::new(),
+            active_profile: String::new(),
         };
         apply_session(
             &mut state,
@@ -356,10 +380,24 @@ mod tests {
             lyrics_offsets: HashMap::new(),
             prefer_exclusive: true,
             cast_target: String::new(),
+            profiles: vec![ListenProfile {
+                name: "night".into(),
+                dsp: crate::engine::dsp::DspSettings::default(),
+                eq_preset: None,
+                output_device: String::new(),
+                prefer_exclusive: false,
+                dsd_mode: crate::engine::dsd_out::DsdModePersist::default(),
+            }],
+            active_profile: "night".into(),
         };
         let mut value = serde_json::to_value(&state).unwrap();
-        value.as_object_mut().unwrap().remove("prefer_exclusive");
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("prefer_exclusive");
+        obj.remove("profiles");
+        obj.remove("active_profile");
         let back: AppState = serde_json::from_value(value).unwrap();
         assert!(!back.prefer_exclusive);
+        assert!(back.profiles.is_empty());
+        assert!(back.active_profile.is_empty());
     }
 }

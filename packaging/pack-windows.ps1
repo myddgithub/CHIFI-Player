@@ -54,6 +54,7 @@ UPnP 缓存：%APPDATA%\HiFiPlayer\upnp-cache\
 设置里可勾选「优先 WASAPI 独占」。文件采样率不被接受时，会再试混音采样率的 24-bit、float 和 16-bit。不勾选时仍是共享模式。
 DSD 方式为 DoP 时，立体声 DSF 和立体声 SACD ISO 走 DoP。日常包不含 ASIO 原生 1-bit。
 网络页可将普通音频推送到 UPnP 渲染器。未选时仍在本机播放。
+可打开 CUE 分轨。设置里可保存收听配置。
 
 详见 使用说明.txt 与 CHANGELOG.txt。
 本机打包：.\packaging\pack-windows.ps1

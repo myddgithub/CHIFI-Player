@@ -5,6 +5,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::cover;
+use crate::cue;
 use crate::engine::dsp::{DspSettings, ReplayGainMode, EQ_BANDS, EQ_FREQS};
 use crate::engine::{EngineCommand, PlaybackEngine, PlaybackMode};
 use crate::fonts::{self, FontLoadRx};
@@ -33,6 +34,8 @@ enum LibFilter {
     Folder(PathBuf),
     /// Session M3U order. Not saved in library.json — `sort_tracks` would drop it.
     Playlist { name: String, paths: Vec<PathBuf> },
+    /// Session CUE. Track ranges live in `HiFiApp::cue`, not in the library.
+    Cue { name: String },
 }
 
 /// Background cover resolve result: track path → optional image path.
@@ -56,6 +59,15 @@ pub struct HiFiApp {
     status_line: String,
     prefer_exclusive: bool,
     cast_target: Option<crate::cast::CastTarget>,
+    /// Saved listening setups. The track library is not part of a profile.
+    profiles: Vec<persist::ListenProfile>,
+    active_profile: String,
+    profile_draft: String,
+    /// Open CUE sheet. Session only; leaving this view drops it.
+    cue: Option<cue::CueSheet>,
+    cue_index: Option<usize>,
+    /// After LoadAndPlay, seek here once the file has a duration. Does not pause.
+    cue_seek: Option<(PathBuf, f64)>,
     /// When false, hide lyrics panel so wave/VU can expand.
     show_lyrics: bool,
     /// Spectrogram vs pitch contour in the lyrics-off meter slot.
@@ -221,6 +233,18 @@ impl HiFiApp {
         let cast_target = saved
             .as_ref()
             .and_then(|s| crate::cast::parse_cast_target(&s.cast_target));
+        let mut profiles = saved
+            .as_ref()
+            .map(|s| s.profiles.clone())
+            .unwrap_or_default();
+        profiles.truncate(24);
+        let mut active_profile = saved
+            .as_ref()
+            .map(|s| s.active_profile.trim().to_string())
+            .unwrap_or_default();
+        if !profiles.iter().any(|p| p.name == active_profile) {
+            active_profile.clear();
+        }
         let (
             mut library,
             show_lyrics,
@@ -398,6 +422,12 @@ impl HiFiApp {
             status_line,
             prefer_exclusive,
             cast_target,
+            profiles,
+            active_profile,
+            profile_draft: String::new(),
+            cue: None,
+            cue_index: None,
+            cue_seek: None,
             show_lyrics,
             viz_mode,
             lyrics_font_size,
@@ -527,6 +557,8 @@ impl HiFiApp {
                 .as_ref()
                 .map(crate::cast::format_cast_target)
                 .unwrap_or_default(),
+            profiles: self.profiles.clone(),
+            active_profile: self.active_profile.clone(),
         }
     }
 
@@ -943,6 +975,8 @@ impl HiFiApp {
     }
 
     fn play_index(&mut self, idx: usize) {
+        self.cue_index = None;
+        self.cue_seek = None;
         if let Some(t) = self.library.tracks.get(idx).cloned() {
             self.selected = Some(idx);
             // Re-try cover lookup for this track (prior miss may have been a Z: glitch).
@@ -964,6 +998,335 @@ impl HiFiApp {
             self.begin_lyrics_for(&t);
         } else {
             self.status_line = format!("▶ 无效曲目索引 {idx}");
+        }
+    }
+
+    fn clear_cue(&mut self) {
+        self.cue = None;
+        self.cue_index = None;
+        self.cue_seek = None;
+    }
+
+    fn current_cue_track(&self, playing: Option<&Path>) -> Option<&cue::CueTrack> {
+        let idx = self.cue_index?;
+        let track = self.cue.as_ref()?.tracks.get(idx)?;
+        let path = playing?;
+        if m3u::same_path(path, &track.audio) {
+            Some(track)
+        } else {
+            None
+        }
+    }
+
+    /// Slider origin and length. A CUE track shows time inside that track.
+    fn cue_slider(&self, _file_pos: f64, file_dur: f64) -> (f64, f64) {
+        let file_dur = file_dur.max(0.0);
+        let Some(track) = self.current_cue_track(self.engine.snapshot().path.as_deref()) else {
+            return (0.0, file_dur);
+        };
+        let origin = track.start_secs.clamp(0.0, file_dur);
+        let end = track
+            .end_secs
+            .unwrap_or(file_dur)
+            .clamp(origin, file_dur.max(origin));
+        (origin, (end - origin).max(0.0))
+    }
+
+    fn play_cue(&mut self, index: usize) {
+        let Some(sheet) = self.cue.clone() else {
+            return;
+        };
+        let Some(track) = sheet.tracks.get(index).cloned() else {
+            return;
+        };
+        self.engine.send(EngineCommand::DropPrime);
+        self.cue_index = Some(index);
+        if !track.audio.is_file() {
+            self.cue_seek = None;
+            self.status_line = self.tr().tf("cue_missing", &track.title);
+            return;
+        }
+        if let Some(lib) = self
+            .library
+            .tracks
+            .iter()
+            .find(|t| m3u::same_path(&t.path, &track.audio))
+            .cloned()
+        {
+            self.apply_replaygain_for_track(&lib);
+            self.selected = self
+                .library
+                .tracks
+                .iter()
+                .position(|t| m3u::same_path(&t.path, &track.audio));
+            self.begin_lyrics_for(&lib);
+        }
+        let snap = self.engine.snapshot();
+        let same = snap
+            .path
+            .as_ref()
+            .is_some_and(|p| m3u::same_path(p, &track.audio));
+        self.status_line = format!("▶ {}", track.title);
+        if same {
+            self.cue_seek = None;
+            self.engine.send(EngineCommand::Seek(track.start_secs));
+            if !snap.playing {
+                self.engine.send(EngineCommand::Resume);
+            }
+            return;
+        }
+        self.cue_seek = if track.start_secs > 0.15 {
+            Some((track.audio.clone(), track.start_secs))
+        } else {
+            None
+        };
+        self.engine
+            .send(EngineCommand::LoadAndPlay(track.audio.clone()));
+    }
+
+    fn play_cue_step(&mut self, dir: i32) {
+        let Some(sheet) = self.cue.clone() else {
+            return;
+        };
+        let n = sheet.tracks.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.cue_index.unwrap_or(0).min(n - 1);
+        if self.mode == PlaybackMode::RepeatOne && dir > 0 {
+            self.play_cue(cur);
+            return;
+        }
+        if dir > 0 && cur + 1 >= n {
+            if self.mode == PlaybackMode::RepeatAll {
+                self.play_cue(0);
+            }
+            return;
+        }
+        if dir < 0 && cur == 0 {
+            if self.mode == PlaybackMode::RepeatAll {
+                self.play_cue(n - 1);
+            } else {
+                self.play_cue(0);
+            }
+            return;
+        }
+        let next = (cur as isize + dir as isize) as usize;
+        self.play_cue(next);
+    }
+
+    fn open_cue_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(&self.tr().t("cue_filter"), &["cue"])
+            .pick_file()
+        {
+            self.open_cue_files(&[path]);
+        }
+    }
+
+    fn open_cue_files(&mut self, files: &[PathBuf]) {
+        let Some(path) = files.first() else {
+            return;
+        };
+        match cue::load(path) {
+            Ok(sheet) => {
+                let name = sheet.name.clone();
+                let n = sheet.tracks.len();
+                let missing = sheet.missing;
+                let audio: Vec<PathBuf> = sheet
+                    .tracks
+                    .iter()
+                    .filter(|t| t.audio.is_file())
+                    .map(|t| t.audio.clone())
+                    .collect();
+                self.cue = Some(sheet);
+                self.cue_index = None;
+                self.cue_seek = None;
+                self.lib_filter = LibFilter::Cue { name: name.clone() };
+                self.right_tab = RightTab::Playlist;
+                let added = self.library.add_files(audio);
+                if added > 0 {
+                    self.mark_persist();
+                }
+                self.status_line = self
+                    .tr()
+                    .t("cue_opened")
+                    .replace("{0}", &name)
+                    .replace("{1}", &n.to_string())
+                    .replace("{2}", &missing.to_string());
+            }
+            Err(_) => {
+                self.status_line = self.tr().t("cue_fail");
+            }
+        }
+    }
+
+    fn paint_cue_playlist(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        let Some(sheet) = self.cue.clone() else {
+            self.lib_filter = LibFilter::All;
+            return;
+        };
+        ui.label(
+            egui::RichText::new(tr.tf2("cue_header", &sheet.name, sheet.tracks.len()))
+                .color(theme::TEXT())
+                .small(),
+        );
+        let mut play: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (i, track) in sheet.tracks.iter().enumerate() {
+                    let dur = match track.end_secs {
+                        Some(end) => format_time((end - track.start_secs).max(0.0)),
+                        None => "—:—".into(),
+                    };
+                    let label = format!("{:02}  {}    {dur}", track.number, track.title);
+                    let selected = self.cue_index == Some(i);
+                    if ui
+                        .selectable_label(
+                            selected,
+                            egui::RichText::new(label).color(theme::TEXT_BRIGHT()),
+                        )
+                        .on_hover_text(format!(
+                            "{}\n{}",
+                            if track.performer.is_empty() {
+                                sheet.performer.clone()
+                            } else {
+                                track.performer.clone()
+                            },
+                            track.audio.display()
+                        ))
+                        .clicked()
+                    {
+                        play = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = play {
+            self.play_cue(i);
+        }
+    }
+
+    fn save_listening_profile(&mut self) {
+        let name: String = self
+            .profile_draft
+            .trim()
+            .chars()
+            .take(40)
+            .collect();
+        if name.is_empty() {
+            self.status_line = self.tr().t("profile_need_name");
+            return;
+        }
+        let profile = persist::ListenProfile {
+            name: name.clone(),
+            dsp: self.dsp.clone(),
+            eq_preset: self.eq_preset.map(|s| s.to_string()),
+            output_device: self.output_device.clone(),
+            prefer_exclusive: self.prefer_exclusive,
+            dsd_mode: self.dsd_mode.into(),
+        };
+        if let Some(slot) = self.profiles.iter_mut().find(|p| p.name == name) {
+            *slot = profile;
+        } else if self.profiles.len() >= 24 {
+            self.status_line = self.tr().t("profile_full");
+            return;
+        } else {
+            self.profiles.push(profile);
+        }
+        self.active_profile = name.clone();
+        self.mark_persist();
+        self.status_line = self.tr().tf("profile_saved", name);
+    }
+
+    fn apply_listening_profile(&mut self, name: &str) {
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+        else {
+            return;
+        };
+        self.dsp = profile.dsp.clone();
+        self.eq_preset = profile.eq_preset.as_deref().and_then(eq_preset_key);
+        self.apply_dsp();
+        if self.prefer_exclusive != profile.prefer_exclusive {
+            self.prefer_exclusive = profile.prefer_exclusive;
+            self.engine
+                .send(EngineCommand::SetPreferExclusive(profile.prefer_exclusive));
+        }
+        let mode = crate::engine::dsd_out::DsdOutputMode::from(profile.dsd_mode);
+        if self.dsd_mode != mode {
+            self.dsd_mode = mode;
+            self.engine.send(EngineCommand::SetDsdMode(mode));
+        }
+        if self.output_device != profile.output_device {
+            self.set_output_device(profile.output_device.clone());
+        }
+        if let Some(idx) = self.selected {
+            if let Some(track) = self.library.tracks.get(idx).cloned() {
+                self.apply_replaygain_for_track(&track);
+            }
+        }
+        self.active_profile = profile.name.clone();
+        self.mark_persist();
+        self.status_line = self.tr().tf("profile_applied", profile.name);
+    }
+
+    fn delete_listening_profile(&mut self, name: &str) {
+        self.profiles.retain(|p| p.name != name);
+        if self.active_profile == name {
+            self.active_profile.clear();
+        }
+        self.mark_persist();
+        self.status_line = self.tr().tf("profile_deleted", name);
+    }
+
+    fn paint_profiles(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(tr.t("profiles")).color(theme::TEXT_BRIGHT()).strong());
+        ui.label(
+            egui::RichText::new(tr.t("profiles_hint"))
+                .color(theme::TEXT_DIM())
+                .small(),
+        );
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.profile_draft)
+                    .id(egui::Id::new("hifi_profile_name"))
+                    .desired_width(140.0)
+                    .hint_text(tr.t("profile_name")),
+            );
+            if ui.button(tr.t("profile_save")).clicked() {
+                self.save_listening_profile();
+            }
+        });
+        let names: Vec<String> = self.profiles.iter().map(|p| p.name.clone()).collect();
+        let mut apply: Option<String> = None;
+        let mut delete: Option<String> = None;
+        for name in names {
+            ui.horizontal(|ui| {
+                let selected = self.active_profile == name;
+                if ui
+                    .selectable_label(selected, egui::RichText::new(&name).color(theme::TEXT_BRIGHT()))
+                    .clicked()
+                    && !selected
+                {
+                    apply = Some(name.clone());
+                }
+                if ui.button(tr.t("profile_delete")).clicked() {
+                    delete = Some(name.clone());
+                }
+            });
+        }
+        if let Some(name) = apply {
+            self.apply_listening_profile(&name);
+        }
+        if let Some(name) = delete {
+            self.delete_listening_profile(&name);
         }
     }
 
@@ -1106,6 +1469,7 @@ impl HiFiApp {
             Some(self.search_blobs.as_slice())
         };
         self.visible_rows = match &self.lib_filter {
+            LibFilter::Cue { .. } => Vec::new(),
             LibFilter::Playlist { .. } => {
                 if q.is_empty() {
                     self.playlist_rows.clone()
@@ -1185,6 +1549,10 @@ impl HiFiApp {
     }
 
     fn prime_following_track(&mut self) {
+        if self.cue_index.is_some() && matches!(self.lib_filter, LibFilter::Cue { .. }) {
+            self.engine.send(EngineCommand::DropPrime);
+            return;
+        }
         if matches!(self.sleep, SleepPlan::EndOfTrack) {
             self.engine.send(EngineCommand::DropPrime);
             return;
@@ -1463,6 +1831,10 @@ impl HiFiApp {
                 return;
             }
         }
+        if matches!(self.lib_filter, LibFilter::Cue { .. }) && self.cue.is_some() {
+            self.play_cue_step(dir);
+            return;
+        }
         let indices = self.visible_indices();
         if indices.is_empty() {
             return;
@@ -1541,6 +1913,10 @@ impl HiFiApp {
     }
 
     fn save_m3u_dialog(&mut self) {
+        if matches!(self.lib_filter, LibFilter::Cue { .. }) {
+            self.status_line = self.tr().t("cue_not_m3u");
+            return;
+        }
         self.refresh_playlist_rows();
         let indices = match &self.lib_filter {
             LibFilter::Playlist { .. } => self.playlist_rows.clone(),
@@ -1599,6 +1975,7 @@ impl HiFiApp {
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned()),
             LibFilter::Folder(path) => path.file_name().map(|s| s.to_string_lossy().into_owned()),
+            LibFilter::Cue { name } => Some(name.clone()),
             LibFilter::All | LibFilter::Favorites => None,
         };
         match stem {
@@ -1609,6 +1986,7 @@ impl HiFiApp {
 
     /// Load one or more playlists as the session queue, in file order.
     fn open_m3u_files(&mut self, files: &[PathBuf]) {
+        self.clear_cue();
         let mut known: HashMap<String, PathBuf> = HashMap::with_capacity(self.library.tracks.len());
         for track in &self.library.tracks {
             known
@@ -1732,19 +2110,22 @@ impl HiFiApp {
         let mut files = Vec::new();
         let mut folders = Vec::new();
         let mut playlists = Vec::new();
+        let mut cues = Vec::new();
         for f in dropped {
             let Some(path) = f.path else {
                 continue;
             };
             if path.is_dir() {
                 folders.push(path);
+            } else if cue::is_cue(&path) {
+                cues.push(path);
             } else if m3u::is_playlist(&path) {
                 playlists.push(path);
             } else {
                 files.push(path);
             }
         }
-        if files.is_empty() && folders.is_empty() && playlists.is_empty() {
+        if files.is_empty() && folders.is_empty() && playlists.is_empty() && cues.is_empty() {
             return;
         }
         if !files.is_empty() || !folders.is_empty() {
@@ -1753,6 +2134,9 @@ impl HiFiApp {
         }
         if !playlists.is_empty() {
             self.open_m3u_files(&playlists);
+        }
+        if !cues.is_empty() {
+            self.open_cue_files(&cues);
         }
     }
 
@@ -1800,7 +2184,11 @@ impl HiFiApp {
         // in egui that is true for ANY focused widget (volume slider, buttons…), which
         // silently ate ArrowLeft/Right/Up/Down while Space still seemed to work.
         let search_id = egui::Id::new("hifi_search");
-        if ctx.memory(|m| m.focused() == Some(search_id)) {
+        let profile_id = egui::Id::new("hifi_profile_name");
+        if ctx.memory(|m| {
+            let focused = m.focused();
+            focused == Some(search_id) || focused == Some(profile_id)
+        }) {
             return;
         }
 
@@ -1939,6 +2327,7 @@ impl HiFiApp {
     }
 
     fn apply_dsp(&mut self) {
+        self.active_profile.clear();
         self.engine.send(EngineCommand::SetDsp(self.dsp.clone()));
         self.mark_persist();
     }
@@ -2107,6 +2496,7 @@ impl HiFiApp {
         self.folder_reveal = Some(folder.clone());
         self.scroll_lib_to_folder = true;
         self.folder_reveal_frames = 12;
+        self.clear_cue();
         self.lib_filter = LibFilter::Folder(folder);
     }
 
@@ -2478,6 +2868,7 @@ impl HiFiApp {
     }
 
     fn set_output_device(&mut self, name: String) {
+        self.active_profile.clear();
         self.output_device = name.trim().to_string();
         let pref = if self.output_device.is_empty() {
             None
@@ -2668,6 +3059,7 @@ impl HiFiApp {
                     .checkbox(&mut want_exclusive, bright(&tr.t("prefer_exclusive")))
                     .on_hover_text(exclusive_tip);
                 if exclusive_resp.changed() {
+                    self.active_profile.clear();
                     self.prefer_exclusive = want_exclusive;
                     self.engine
                         .send(EngineCommand::SetPreferExclusive(want_exclusive));
@@ -2694,6 +3086,9 @@ impl HiFiApp {
                         resp = resp.on_hover_text(tr.t(tip_key));
                     }
                     if resp.clicked() {
+                        if !selected {
+                            self.active_profile.clear();
+                        }
                         self.dsd_mode = m;
                         self.engine
                             .send(EngineCommand::SetDsdMode(m));
@@ -2733,6 +3128,7 @@ impl HiFiApp {
                     });
             }
 
+            self.paint_profiles(ui);
             ui.separator();
             ui.label(bright(&tr.t("network")).strong());
             ui.horizontal(|ui| {
@@ -2887,6 +3283,7 @@ impl HiFiApp {
                     self.library = Library::default();
                     self.invalidate_list_view();
                     self.selected = None;
+                    self.clear_cue();
                     self.lib_filter = LibFilter::All;
                     self.play_queue.clear();
                     self.playlist_rows.clear();
@@ -3294,6 +3691,31 @@ impl eframe::App for HiFiApp {
             }
         }
 
+        if let Some((path, pos)) = self.cue_seek.clone() {
+            if snap.path.as_ref().is_some_and(|p| m3u::same_path(p, &path))
+                && snap.duration_secs > 0.25
+            {
+                let max_pos = (snap.duration_secs - 0.05).max(0.0);
+                self.engine.send(EngineCommand::Seek(pos.min(max_pos)));
+                self.cue_seek = None;
+            } else if snap.error.is_some() {
+                self.cue_seek = None;
+            }
+        } else if self.cue_seek.is_none()
+            && matches!(self.lib_filter, LibFilter::Cue { .. })
+            && self.cue_index.is_some()
+        {
+            if let Some(path) = snap.path.clone() {
+                if let Some(i) = self
+                    .cue
+                    .as_ref()
+                    .and_then(|sheet| cue::track_at(&sheet.tracks, &path, snap.position_secs))
+                {
+                    self.cue_index = Some(i);
+                }
+            }
+        }
+
         // Remember last track / position for the next launch (disk write throttled).
         if let Some(path) = snap.path.as_ref() {
             let path_changed = self.last_track_path.as_ref() != Some(path);
@@ -3346,7 +3768,7 @@ impl eframe::App for HiFiApp {
 
         // Publish Now Playing / SMTC metadata for OS media keys.
         {
-            let (title, artist, album, cover) = if let Some(path) = snap.path.as_ref() {
+            let (mut title, mut artist, mut album, cover) = if let Some(path) = snap.path.as_ref() {
                 self.library
                     .tracks
                     .iter()
@@ -3372,6 +3794,17 @@ impl eframe::App for HiFiApp {
             } else {
                 (String::new(), String::new(), String::new(), None)
             };
+            if let Some(track) = self.current_cue_track(snap.path.as_deref()) {
+                title = track.title.clone();
+                if !track.performer.is_empty() {
+                    artist = track.performer.clone();
+                }
+                if let Some(sheet) = self.cue.as_ref() {
+                    if !sheet.album.is_empty() {
+                        album = sheet.album.clone();
+                    }
+                }
+            }
             self.os_media.sync(
                 &title,
                 &artist,
@@ -3541,6 +3974,9 @@ impl eframe::App for HiFiApp {
                         if ui.button(tr.t("open_m3u")).clicked() {
                             self.open_m3u_dialog();
                         }
+                        if ui.button(tr.t("open_cue")).clicked() {
+                            self.open_cue_dialog();
+                        }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.query)
                                 .id(egui::Id::new("hifi_search"))
@@ -3632,16 +4068,22 @@ impl eframe::App for HiFiApp {
                     .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
             )
             .show(ctx, |ui| {
-                let title = self
+                let mut title = self
                     .selected
                     .and_then(|i| self.library.tracks.get(i))
                     .map(|t| t.title.clone())
                     .unwrap_or_else(|| "—".into());
-                let artist = self
+                let mut artist = self
                     .selected
                     .and_then(|i| self.library.tracks.get(i))
                     .map(|t| t.display_artist(&tr.t("unknown_artist")))
                     .unwrap_or_default();
+                if let Some(track) = self.current_cue_track(snap.path.as_deref()) {
+                    title = track.title.clone();
+                    if !track.performer.is_empty() {
+                        artist = track.performer.clone();
+                    }
+                }
 
                 // Row 1: three equal columns — title | large transport | volume
                 let (row1, _) = ui.allocate_exact_size(
@@ -3926,10 +4368,13 @@ impl eframe::App for HiFiApp {
 
                 // Row 2: seek bar (expands) + truncated device info on the right
                 ui.horizontal(|ui| {
-                    let mut pos = snap.position_secs as f32;
-                    let dur = snap.duration_secs.max(0.001) as f32;
+                    let (cue_origin, cue_len) =
+                        self.cue_slider(snap.position_secs, snap.duration_secs);
+                    let shown = (snap.position_secs - cue_origin).clamp(0.0, cue_len.max(0.0));
+                    let mut pos = shown as f32;
+                    let dur = cue_len.max(0.001) as f32;
                     ui.label(
-                        egui::RichText::new(format_time(snap.position_secs))
+                        egui::RichText::new(format_time(shown))
                             .color(theme::TEXT_DIM())
                             .monospace()
                             .small(),
@@ -3947,11 +4392,11 @@ impl eframe::App for HiFiApp {
                             )
                             .changed()
                         {
-                            self.engine.send(EngineCommand::Seek(pos as f64));
+                            self.engine.send(EngineCommand::Seek(cue_origin + pos as f64));
                         }
                     });
                     ui.label(
-                        egui::RichText::new(format_time(snap.duration_secs))
+                        egui::RichText::new(format_time(cue_len))
                             .color(theme::TEXT_DIM())
                             .monospace()
                             .small(),
@@ -4015,6 +4460,7 @@ impl eframe::App for HiFiApp {
                         )
                         .clicked()
                     {
+                        self.clear_cue();
                         self.lib_filter = LibFilter::All;
                     }
                     if ui
@@ -4026,10 +4472,13 @@ impl eframe::App for HiFiApp {
                         )
                         .clicked()
                     {
+                        self.clear_cue();
                         self.lib_filter = LibFilter::Favorites;
                     }
                     let playlist_name = match &self.lib_filter {
-                        LibFilter::Playlist { name, .. } => Some(name.clone()),
+                        LibFilter::Playlist { name, .. } | LibFilter::Cue { name } => {
+                            Some(name.clone())
+                        }
                         _ => None,
                     };
                     if let Some(name) = playlist_name {
@@ -4054,6 +4503,9 @@ impl eframe::App for HiFiApp {
                             ui.set_min_width(ui.available_width());
                             self.paint_folder_browser(ui, &open_label);
                         });
+                    if !matches!(self.lib_filter, LibFilter::Cue { .. }) {
+                        self.clear_cue();
+                    }
                 }
             });
 
@@ -4107,6 +4559,9 @@ impl eframe::App for HiFiApp {
                 ui.separator();
                 match self.right_tab {
                     RightTab::Playlist => {
+                        if matches!(self.lib_filter, LibFilter::Cue { .. }) {
+                            self.paint_cue_playlist(ui);
+                        } else {
                         let list_caption = match &self.lib_filter {
                             LibFilter::Playlist { name, .. } => {
                                 tr.tf2("m3u_header", name, indices.len())
@@ -4472,6 +4927,7 @@ impl eframe::App for HiFiApp {
                                 self.mark_persist();
                             }
                         }
+                        }
                     }
                     RightTab::Queue => {
                         self.draw_queue_panel(ui, &tr);
@@ -4828,6 +5284,19 @@ fn draw_spectrum_bars(ui: &mut egui::Ui, rect: egui::Rect, bars: &[f32]) {
         painter.rect_filled(bar, 0.0, color);
     }
     painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
+}
+
+fn eq_preset_key(name: &str) -> Option<&'static str> {
+    match name {
+        "flat" => Some("flat"),
+        "bass" => Some("bass"),
+        "rock" => Some("rock"),
+        "vocal" => Some("vocal"),
+        "classical" => Some("classical"),
+        "jazz" => Some("jazz"),
+        "pop" => Some("pop"),
+        _ => None,
+    }
 }
 
 fn format_time(secs: f64) -> String {

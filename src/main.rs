@@ -2,6 +2,7 @@
 
 mod app;
 mod cast;
+mod cue;
 mod autoeq;
 mod cover;
 mod engine;

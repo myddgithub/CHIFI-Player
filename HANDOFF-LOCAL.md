@@ -29,14 +29,34 @@
 
 ### macOS 发版（补到同一 0.2.7）
 
-Windows zip 已在 [hifi-player-v0.2.7](https://github.com/myddgithub/mypy/releases/tag/hifi-player-v0.2.7)。云端 Linux **不能**打 `.app`，需在 Mac 上：
+Windows zip 已在 [hifi-player-v0.2.7](https://github.com/myddgithub/mypy/releases/tag/hifi-player-v0.2.7)。云端 Linux **不能**打 `.app`。
+
+**不要**在家目录 `~` 直接 `git checkout`——那里没有仓库。先克隆（或 `cd` 进已有 clone），再打包。
+
+前提：已装 Xcode CLT、Rust（`curl https://sh.rustup.rs -sSf | sh`）、`gh` 且 `gh auth login` 能访问私有库。
 
 ```bash
-git checkout cursor/hifi-player-macos-cfd3 && git pull
+# 1) 若还没有仓库：克隆到任意目录（示例用 ~/src）
+mkdir -p ~/src && cd ~/src
+git clone https://github.com/myddgithub/mypy.git
+cd mypy
+
+# 若以前克隆过，改成：cd ~/你的路径/mypy
+
+# 2) 切到含 CHIFI mac 脚本的分支
+git fetch origin
+git checkout cursor/hifi-player-macos-cfd3
+git pull
+
+# 3) 打包并上传到已有 0.2.7（与 Windows zip 同页）
 cd 音频播放器/hifi-player-windows
 ./packaging/pack-macos.sh --all
 ./packaging/release-local.sh hifi-player-v0.2.7
 ```
+
+若 `git clone` 报 SSL / 网络失败：在 GitHub 网页下载该分支 ZIP，解压后进目录执行第 3 步；上传可用  
+`gh release upload hifi-player-v0.2.7 --repo myddgithub/mypy --clobber dist/CHIFI-macos-*.zip`  
+（需本机已 `gh auth login`）。
 
 产物：`CHIFI-macos-arm64.zip`、`CHIFI-macos-x86_64.zip`（`CHIFI.app`）。资料库仍在 `~/Library/Application Support/HiFiPlayer/`。
 

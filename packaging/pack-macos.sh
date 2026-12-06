@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Build + zip HiFi Player .app for macOS (local, no GitHub Actions).
+# Build + zip CHIFI .app for macOS (local, no GitHub Actions).
 #   cd 音频播放器/hifi-player-windows
 #   ./packaging/pack-macos.sh            # native arch only
 #   ./packaging/pack-macos.sh --all      # arm64 + x86_64 (needs both targets)
 #   ./packaging/pack-macos.sh --skip-build
+#
+# Upload to existing Release (e.g. 0.2.7):
+#   ./packaging/release-local.sh hifi-player-v0.2.7
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,7 +19,7 @@ for arg in "$@"; do
     --all) ALL=1 ;;
     --skip-build) SKIP_BUILD=1 ;;
     -h|--help)
-      sed -n '2,8p' "$0"
+      sed -n '2,10p' "$0"
       exit 0
       ;;
   esac
@@ -29,11 +32,11 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 native=$(uname -m)
 if [[ "$native" == "arm64" ]]; then
   NATIVE_TARGET=aarch64-apple-darwin
-  NATIVE_ZIP=HiFiPlayer-macos-arm64
+  NATIVE_ZIP=CHIFI-macos-arm64
   NATIVE_LABEL="Apple Silicon / arm64"
 else
   NATIVE_TARGET=x86_64-apple-darwin
-  NATIVE_ZIP=HiFiPlayer-macos-x86_64
+  NATIVE_ZIP=CHIFI-macos-x86_64
   NATIVE_LABEL="Intel / x86_64"
 fi
 
@@ -79,11 +82,11 @@ package_one() {
     echo "missing $bin" >&2
     exit 1
   fi
-  local app="dist/${zip_name}/HiFiPlayer.app"
+  local app="dist/${zip_name}/CHIFI.app"
   rm -rf "dist/${zip_name}"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-  cp "$bin" "$app/Contents/MacOS/HiFiPlayer"
-  chmod +x "$app/Contents/MacOS/HiFiPlayer"
+  cp "$bin" "$app/Contents/MacOS/CHIFI"
+  chmod +x "$app/Contents/MacOS/CHIFI"
   make_icns "$app/Contents/Resources"
   cp 构建说明.txt "dist/${zip_name}/使用说明.txt"
   if [[ -f CHANGELOG.txt ]]; then cp CHANGELOG.txt "dist/${zip_name}/CHANGELOG.txt"; fi
@@ -93,11 +96,11 @@ package_one() {
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-  <key>CFBundleExecutable</key><string>HiFiPlayer</string>
-  <key>CFBundleIdentifier</key><string>com.hifiplayer.app</string>
+  <key>CFBundleExecutable</key><string>CHIFI</string>
+  <key>CFBundleIdentifier</key><string>com.chifi.app</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>HiFi Player</string>
-  <key>CFBundleDisplayName</key><string>HiFi Player</string>
+  <key>CFBundleName</key><string>CHIFI</string>
+  <key>CFBundleDisplayName</key><string>CHIFI</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${ver}</string>
@@ -105,7 +108,7 @@ package_one() {
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSHumanReadableCopyright</key><string>Copyright © HiFi Player</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © CHIFI</string>
 </dict>
 </plist>
 PLIST
@@ -114,16 +117,17 @@ PLIST
   codesign --verify --verbose=2 "$app" || true
   xattr -cr "$app" || true
   cat > "dist/${zip_name}/README.txt" <<EOF
-HiFi Player v${ver} (macOS ${arch_label})
-=========================================
+CHIFI v${ver} (macOS ${arch_label})
+===================================
 请下载与本机芯片匹配的包：Apple Silicon 用 arm64，Intel 用 x86_64。
-1. 解压后打开 HiFiPlayer.app
-2. 若提示「已损坏」：xattr -cr /解压路径/HiFiPlayer.app
+1. 解压后打开 CHIFI.app
+2. 若提示「已损坏」：xattr -cr /解压路径/CHIFI.app
 3. 若提示身份不明：系统设置 → 隐私与安全性 → 仍要打开
 
-资料库：~/Library/Application Support/HiFiPlayer/
+资料库仍在：~/Library/Application Support/HiFiPlayer/
 详见 使用说明.txt 与 CHANGELOG.txt。
 本机打包：./packaging/pack-macos.sh
+上传：./packaging/release-local.sh hifi-player-v${ver}
 EOF
   ( cd dist && ditto -c -k --sequesterRsrc --keepParent "${zip_name}" "${zip_name}.zip" )
   echo "==> OK  dist/${zip_name}.zip"
@@ -131,8 +135,8 @@ EOF
 
 mkdir -p dist
 if [[ "$ALL" == "1" ]]; then
-  package_one aarch64-apple-darwin HiFiPlayer-macos-arm64 "Apple Silicon / arm64"
-  package_one x86_64-apple-darwin HiFiPlayer-macos-x86_64 "Intel / x86_64"
+  package_one aarch64-apple-darwin CHIFI-macos-arm64 "Apple Silicon / arm64"
+  package_one x86_64-apple-darwin CHIFI-macos-x86_64 "Intel / x86_64"
 else
   package_one "$NATIVE_TARGET" "$NATIVE_ZIP" "$NATIVE_LABEL"
 fi

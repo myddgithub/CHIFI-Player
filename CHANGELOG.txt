@@ -11,8 +11,11 @@ CHIFI — 变更摘要
 0.2.7
 -----
 - 窗口、托盘和安装目录改叫 CHIFI
-  · 解压后运行 CHIFI.exe，目录是 CHIFI-windows-x64
-  · 资料库仍在 %APPDATA%\HiFiPlayer，曲目和设置还在
+  · Windows：解压后运行 CHIFI.exe，目录是 CHIFI-windows-x64
+  · macOS：CHIFI.app（zip 名 CHIFI-macos-arm64 / CHIFI-macos-x86_64）
+  · 资料库仍在 %APPDATA%\HiFiPlayer 与 ~/Library/Application Support/HiFiPlayer/
+- mac 本地打包：./packaging/pack-macos.sh [--all]
+  · 上传到已有 Release：./packaging/release-local.sh hifi-player-v0.2.7
 
 0.2.6
 -----

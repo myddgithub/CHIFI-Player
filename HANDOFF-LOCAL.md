@@ -27,6 +27,19 @@
 
 0.2.8：蓝牙端点（BTHENUM / BTHHFENUM）跳过独占，改走共享。设备列表把 WASAPI 活动端点并进 cpal 名单。偏好设备短暂不在列表里时，打开前再等约一秒。新出现的蓝牙音箱写入当前输出。
 
+### macOS 发版（补到同一 0.2.7）
+
+Windows zip 已在 [hifi-player-v0.2.7](https://github.com/myddgithub/mypy/releases/tag/hifi-player-v0.2.7)。云端 Linux **不能**打 `.app`，需在 Mac 上：
+
+```bash
+git checkout cursor/hifi-player-macos-cfd3 && git pull
+cd 音频播放器/hifi-player-windows
+./packaging/pack-macos.sh --all
+./packaging/release-local.sh hifi-player-v0.2.7
+```
+
+产物：`CHIFI-macos-arm64.zip`、`CHIFI-macos-x86_64.zip`（`CHIFI.app`）。资料库仍在 `~/Library/Application Support/HiFiPlayer/`。
+
 ## B 档
 
 **已做：** 休眠 WASAPI 恢复、快捷键、拖放入库、ReplayGain、SMTC、本机打包脚本、方向键焦点修复（0.1.48）、M3U 打开/保存（0.1.49）、睡眠定时与播放队列（0.1.50）、输出设备选择（0.1.51）、输出热插拔（0.1.52）、大库性能（0.1.53）、托盘与当前用户 MSI（0.1.54）。

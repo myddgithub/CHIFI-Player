@@ -4,6 +4,7 @@ name: HiFi Player Build
 # 本仓库是公开库，手动 Run workflow 使用公开仓库的 Actions 额度。
 # 不在 push/tag 时自动构建，避免无意中消耗额度。
 # 需要云端构建时：Actions → 本工作流 → Run workflow。
+# This file must live on the default branch for Actions to list it.
 on:
   workflow_dispatch:
     inputs:

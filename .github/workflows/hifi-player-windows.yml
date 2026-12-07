@@ -1,7 +1,8 @@
 name: HiFi Player Build
 
 # Local-first: packaging + Release 默认在本机完成（见 packaging/）。
-# 私有库跑 GitHub-hosted runner 会扣额度；因此不再在 push/tag 时自动构建。
+# 本仓库是公开库，手动 Run workflow 使用公开仓库的 Actions 额度。
+# 不在 push/tag 时自动构建，避免无意中消耗额度。
 # 需要云端构建时：Actions → 本工作流 → Run workflow。
 on:
   workflow_dispatch:
@@ -13,10 +14,6 @@ on:
 
 permissions:
   contents: write
-
-defaults:
-  run:
-    working-directory: 音频播放器/hifi-player-windows
 
 jobs:
   build-windows:
@@ -32,7 +29,7 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: 音频播放器/hifi-player-windows
+          workspaces: .
           key: windows
 
       - name: Build + pack zip
@@ -42,8 +39,8 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HiFiPlayer-windows-x64
-          path: 音频播放器/hifi-player-windows/dist/HiFiPlayer-windows-x64.zip
+          name: CHIFI-windows-x64
+          path: dist/CHIFI-windows-x64.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -58,7 +55,7 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: 音频播放器/hifi-player-windows
+          workspaces: .
           key: macos-split-arch
       - name: Build + pack zips
         env:
@@ -66,14 +63,14 @@ jobs:
         run: ./packaging/pack-macos.sh --all
       - uses: actions/upload-artifact@v4
         with:
-          name: HiFiPlayer-macos-arm64
-          path: 音频播放器/hifi-player-windows/dist/HiFiPlayer-macos-arm64.zip
+          name: CHIFI-macos-arm64
+          path: dist/CHIFI-macos-arm64.zip
           if-no-files-found: error
           retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
-          name: HiFiPlayer-macos-x86_64
-          path: 音频播放器/hifi-player-windows/dist/HiFiPlayer-macos-x86_64.zip
+          name: CHIFI-macos-x86_64
+          path: dist/CHIFI-macos-x86_64.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -89,17 +86,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: HiFiPlayer-windows-x64
+          name: CHIFI-windows-x64
           path: release-assets
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: HiFiPlayer-macos-arm64
+          name: CHIFI-macos-arm64
           path: release-assets
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: HiFiPlayer-macos-x86_64
+          name: CHIFI-macos-x86_64
           path: release-assets
       - name: List release assets
         working-directory: ${{ github.workspace }}
@@ -111,14 +108,14 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/hifi-player-* ]]; then
             echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-            ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "音频播放器/hifi-player-windows/Cargo.toml" | head -1)
+            ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
             echo "name=hifi-player-v${ver}" >> "$GITHUB_OUTPUT"
           fi
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.name }}
           files: release-assets/*.zip
-          body_path: 音频播放器/hifi-player-windows/CHANGELOG.txt
+          body_path: CHANGELOG.txt
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

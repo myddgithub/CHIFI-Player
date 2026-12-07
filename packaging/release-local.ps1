@@ -8,7 +8,7 @@
 
 param(
     [string]$Tag = "",
-    [string]$Repo = "myddgithub/mypy"
+    [string]$Repo = "myddgithub/chifi-player"
 )
 
 $ErrorActionPreference = "Stop"

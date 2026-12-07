@@ -36,7 +36,7 @@
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
-cd ~/src/mypy/音频播放器/hifi-player-windows   # 按你的实际 clone 路径改
+cd ~/src/chifi-player   # 公开库 https://github.com/myddgithub/chifi-player ，按实际 clone 路径改
 git pull
 ./packaging/pack-macos.sh --all
 ./packaging/release-local.sh hifi-player-v0.2.8

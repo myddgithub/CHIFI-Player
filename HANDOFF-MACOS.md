@@ -4,12 +4,12 @@
 
 | 项 | 值 |
 | --- | --- |
-| 仓库 | `https://github.com/myddgithub/mypy`（私有） |
-| 分支 | `cursor/hifi-player-macos-cfd3` |
-| 工程目录 | `音频播放器/hifi-player-windows/` |
+| 仓库 | `https://github.com/myddgithub/chifi-player`（公开） |
+| 分支 | `main` |
+| 工程目录 | 仓库根目录 |
 | 当前版本 | **0.2.8**（Cargo.toml） |
-| Windows 已发 | [hifi-player-v0.2.7](https://github.com/myddgithub/mypy/releases/tag/hifi-player-v0.2.7) 仅有 `CHIFI-windows-x64.zip` |
-| PR | https://github.com/myddgithub/mypy/pull/3 |
+| 历史 Windows 包 | 仍在私有库 [mypy `hifi-player-v0.2.7`](https://github.com/myddgithub/mypy/releases/tag/hifi-player-v0.2.7)，仅有 `CHIFI-windows-x64.zip`。新包发到本仓库。 |
+| 来源 | 从 [myddgithub/mypy](https://github.com/myddgithub/mypy) 的 `cursor/hifi-player-macos-cfd3` 拆出（[PR #3](https://github.com/myddgithub/mypy/pull/3)） |
 
 **当前卡点（用户已复现）：** 仓库已 clone，分支已切换，但本机没有 `rustup` → `pack-macos.sh --all` 失败，因而没有 `dist/CHIFI-*.zip`。
 
@@ -17,18 +17,14 @@
 
 ## 0. 你现在在哪
 
-若终端提示符已在 `…/hifi-player-windows`（用户机器上常见路径 `~/src/mypy/音频播放器/hifi-player-windows`），**跳过克隆**，从第 1 步装 Rust 开始。
+若终端已经在本仓库根目录（常见路径 `~/src/chifi-player`），**跳过克隆**，从第 1 步装 Rust 开始。
 
 若还没有仓库：
 
 ```bash
 mkdir -p ~/src && cd ~/src
-git clone https://github.com/myddgithub/mypy.git
-cd mypy
-git fetch origin
-git checkout cursor/hifi-player-macos-cfd3
-git pull
-cd 音频播放器/hifi-player-windows
+git clone https://github.com/myddgithub/chifi-player.git
+cd chifi-player
 ```
 
 ---
@@ -69,15 +65,15 @@ Apple Silicon 上编 x86_64 需要系统能交叉链接（一般 CLT 即可）�
 ```bash
 brew install gh
 gh auth login
-# 选 GitHub.com → HTTPS → 登录有权限的账号（能看私有库 myddgithub/mypy）
-gh release view hifi-player-v0.2.7 --repo myddgithub/mypy
+# 选 GitHub.com → HTTPS → 登录 myddgithub（或对本仓库有写权限的账号）
+gh release view hifi-player-v0.2.7 --repo myddgithub/mypy   # 历史 Windows 包仍在私有库
 ```
 
 ---
 
 ## 2. 打包（本机）
 
-在 `音频播放器/hifi-player-windows`：
+在仓库根目录：
 
 ```bash
 source "$HOME/.cargo/env"   # 若本终端还没有 rustup
@@ -118,12 +114,12 @@ ls -lh dist/CHIFI-macos-*.zip
 手动上传备选：
 
 ```bash
-gh release upload hifi-player-v0.2.8 --repo myddgithub/mypy --clobber dist/CHIFI-macos-*.zip
+gh release upload hifi-player-v0.2.8 --repo myddgithub/chifi-player --clobber dist/CHIFI-macos-*.zip
 # 若 tag 还不存在：
-# gh release create hifi-player-v0.2.8 --repo myddgithub/mypy --title "CHIFI 0.2.8" --generate-notes dist/CHIFI-macos-*.zip
+# gh release create hifi-player-v0.2.8 --repo myddgithub/chifi-player --title "CHIFI 0.2.8" --generate-notes dist/CHIFI-macos-*.zip
 ```
 
-打开页面确认资产：https://github.com/myddgithub/mypy/releases
+打开页面确认资产：https://github.com/myddgithub/chifi-player/releases
 
 ---
 
@@ -144,7 +140,7 @@ gh release upload hifi-player-v0.2.8 --repo myddgithub/mypy --clobber dist/CHIFI
 | `Failed to connect to 127.0.0.1 port 1082`（下 crate 失败） | 本机代理没开。先 `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY`，或关掉终端代理插件；Apple Silicon 可先不要 `--all`，只打 arm64 |
 | `No dist/CHIFI-*.zip` | 先让 `pack-macos.sh` 成功，再跑 `release-local.sh` |
 | `不是 git 仓库` | 在家目录跑了命令；先 `cd` 进 clone |
-| `gh` 401 / 看不到私有 Release | `gh auth login`，确认账号有 `myddgithub/mypy` 权限 |
+| `gh` 401 / 无法上传 | `gh auth login`，确认账号对 `myddgithub/chifi-player` 有写权限 |
 | 编译缺 SDK / linker | `xcode-select --install`，装完重开终端 |
 | 只要本机芯片包 | 用 `./packaging/pack-macos.sh`（不要 `--all`） |
 
@@ -152,7 +148,7 @@ gh release upload hifi-player-v0.2.8 --repo myddgithub/mypy --clobber dist/CHIFI
 
 ## 6. 不要做
 
-- 不要跑付费 GitHub Actions（私有库曾触发 spending limit）
+- 不要在 push/tag 上自动跑 Actions。需要云端构建时手动 Run workflow（公开库额度）。私有库 mypy 上的旧自动构建曾触发 spending limit。
 - 不要在云端 Linux 上打 macOS `.app`
 - 不要改资料库目录名（继续用 `HiFiPlayer`）
 

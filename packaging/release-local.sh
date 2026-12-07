@@ -8,7 +8,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-REPO="${REPO:-myddgithub/mypy}"
+REPO="${REPO:-myddgithub/chifi-player}"
 ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
 ver=${ver:-0.0.0}
 TAG="${1:-hifi-player-v${ver}}"

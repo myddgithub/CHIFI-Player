@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build + zip CHIFI .app for macOS (local, no GitHub Actions).
-#   cd 音频播放器/hifi-player-windows
+#   cd to the repository root (this project)
 #   ./packaging/pack-macos.sh            # native arch only
 #   ./packaging/pack-macos.sh --all      # arm64 + x86_64 (needs both targets)
 #   ./packaging/pack-macos.sh --skip-build

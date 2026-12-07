@@ -17,7 +17,7 @@ CHIFI · C 档（Windows / macOS）· 本机优先
 - Windows：Visual Studio Build Tools（「使用 C++ 的桌面开发」）
 - macOS：Xcode Command Line Tools（xcode-select --install）
 
-  cd 音频播放器/hifi-player-windows
+  # 在本仓库根目录（公开库 myddgithub/chifi-player）
 
 日常运行：
   cargo run --release
@@ -29,7 +29,7 @@ CHIFI · C 档（Windows / macOS）· 本机优先
   macOS：
     ./packaging/pack-macos.sh          # 只打本机芯片
     ./packaging/pack-macos.sh --all    # arm64 + Intel（较慢）
-    → dist/HiFiPlayer-macos-*.zip
+    → dist/CHIFI-macos-arm64.zip 与 dist/CHIFI-macos-x86_64.zip
 
 发 GitHub Release（本机 gh，不扣 Actions 额度）：
   先 gh auth login（一次性）
@@ -63,9 +63,10 @@ macOS：
 - 资料库：Windows → %APPDATA%\HiFiPlayer\ ；macOS → ~/Library/Application Support/HiFiPlayer/
 
 
-三、云端构建（可选，会扣私有库 Actions 额度）
+三、云端构建（可选，公开库 Actions 额度）
 ----------------------------------------------
-默认已关闭 push/tag 自动构建，避免意外扣费。
+本仓库已从私有库 myddgithub/mypy 拆出，手动构建走公开仓库额度。
+默认已关闭 push/tag 自动构建。
 需要时：GitHub → Actions →「HiFi Player Build」→ Run workflow
 可勾选「Also publish GitHub Release」。
 
@@ -76,7 +77,7 @@ SDK 示例：D:\SDKs\ASIO-SDK_2.3.4（需含 common\asio.h）
 另需 LLVM，设置 LIBCLANG_PATH。
 
   $env:CPAL_ASIO_DIR = "D:\SDKs\ASIO-SDK_2.3.4"
-  cd 音频播放器\hifi-player-windows
+  # 在本仓库根目录
   # 没有 LLVM 时（本机 GNU 工具链）：只编原生 1-bit 主机，不要打进日常 zip
   $env:HIFI_ASIO_NATIVE = "1"
   cargo build --release
@@ -99,4 +100,4 @@ SDK 示例：D:\SDKs\ASIO-SDK_2.3.4（需含 common\asio.h）
 
 六、与网页版关系
 ----------------
-同目录上层「高保真音频播放器.html」可浏览器试用交互；本 exe/.app 才是原生听感路线。
+浏览器原型「高保真音频播放器.html」仍在私有库 myddgithub/mypy 的「音频播放器」目录；本 exe/.app 才是原生听感路线。

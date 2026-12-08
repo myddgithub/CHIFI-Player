@@ -157,111 +157,207 @@ pub fn probe_exclusive_pcm24(sample_rate: u32) -> Result<bool> {
 }
 
 /// Bit-perfect DoP render: interleaved i32 words (low 24 bits = DoP), no DSP.
+/// Returns only after exclusive 24-bit at `sample_rate` has started. A format
+/// check alone used to report success while the render thread exited immediately.
 pub fn start_exclusive_dop_render(
     samples: Arc<Mutex<DopShared>>,
     running: Arc<AtomicBool>,
     sample_rate: u32,
     preferred: Option<&str>,
-) -> Result<String> {
-    let (ok, name, fell_back) = exclusive_pcm24_supported(preferred, sample_rate)?;
-    if !ok {
-        return Err(anyhow!(
-            "WASAPI Exclusive rejected 24-bit PCM @ {sample_rate} Hz on {name} (needed for DoP)"
-        ));
-    }
+) -> Result<(String, String)> {
+    let (tx, rx) = mpsc::channel();
+    let running_th = running.clone();
     let preferred_owned = preferred.map(str::to_string);
-    thread::Builder::new()
+    let join = thread::Builder::new()
         .name("wasapi-dop".into())
         .spawn(move || {
-            if let Err(e) = exclusive_dop_loop(samples, running, sample_rate, preferred_owned) {
-                eprintln!("WASAPI DoP ended: {e:#}");
-            }
-        })?;
-    let fb = if fell_back { " fallback" } else { "" };
-    Ok(format!("DoP Exclusive @ {sample_rate} Hz · {name}{fb}"))
-}
-
-fn exclusive_pcm24_supported(
-    preferred: Option<&str>,
-    sample_rate: u32,
-) -> Result<(bool, String, bool)> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let pick = pick_render_device(preferred)?;
-        if pick.bluetooth {
-            return Ok((false, pick.name, pick.fell_back));
-        }
-        let client: IAudioClient = pick.device.Activate(CLSCTX_ALL, None)?;
-        let fmt = make_pcm24_stereo(sample_rate);
-        let ok = client
-            .IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &fmt.Format, None)
-            .is_ok();
-        Ok((ok, pick.name, pick.fell_back))
-    }
-}
-
-fn exclusive_dop_loop(
-    buffer: Arc<Mutex<DopShared>>,
-    running: Arc<AtomicBool>,
-    sample_rate: u32,
-    preferred: Option<String>,
-) -> Result<()> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let pick = pick_render_device(preferred.as_deref())?;
-        if pick.bluetooth {
-            return Err(anyhow!("蓝牙音箱保持共享模式"));
-        }
-        let client: IAudioClient = pick.device.Activate(CLSCTX_ALL, None)?;
-        let fmt = make_pcm24_stereo(sample_rate);
-        let hns = 100_000i64;
-        client.Initialize(
-            AUDCLNT_SHAREMODE_EXCLUSIVE,
-            0,
-            hns,
-            hns,
-            &fmt.Format,
-            None,
-        )?;
-        let render: IAudioRenderClient = client.GetService()?;
-        let frame_size = client.GetBufferSize()?;
-        client.Start()?;
-
-        while running.load(Ordering::SeqCst) {
-            let mut guard = buffer.lock();
-            if !guard.playing {
-                drop(guard);
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-            let need = frame_size as usize;
-            let mut tmp = vec![0i32; need * 2];
-            for i in 0..need {
-                if guard.cursor + 1 < guard.samples.len() {
-                    // Pack 24-bit DoP into 32-bit container (left-justified in some DACs;
-                    // we keep value in low 24 bits which matches many USB receivers).
-                    tmp[i * 2] = guard.samples[guard.cursor] << 8;
-                    tmp[i * 2 + 1] = guard.samples[guard.cursor + 1] << 8;
-                    guard.cursor += 2;
-                } else {
-                    guard.playing = false;
-                    guard.finished = true;
-                    break;
+            match prepare_dop(sample_rate, preferred_owned.as_deref()) {
+                Ok(ready) => {
+                    let msg = format!(
+                        "DoP Exclusive @ {} Hz · {}",
+                        ready.sample_rate, ready.device_name
+                    );
+                    let dev = ready.device_name.clone();
+                    if tx.send(Ok((msg, dev))).is_err() {
+                        running_th.store(false, Ordering::SeqCst);
+                    }
+                    pump_dop(ready, samples, running_th);
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("{e:#}")));
                 }
             }
-            drop(guard);
-
-            let ptr = render.GetBuffer(frame_size)?;
-            let bytes = need * 2 * 4;
-            std::ptr::copy_nonoverlapping(tmp.as_ptr() as *const u8, ptr, bytes);
-            render.ReleaseBuffer(frame_size, 0)?;
-            thread::sleep(Duration::from_millis(
-                (frame_size as u64 * 1000 / sample_rate as u64).max(1),
-            ));
+        })?;
+    match rx.recv_timeout(Duration::from_secs(7)) {
+        Ok(Ok(info)) => Ok(info),
+        Ok(Err(e)) => {
+            running.store(false, Ordering::SeqCst);
+            let _ = join.join();
+            Err(anyhow!(e))
         }
-        let _ = client.Stop();
+        Err(_) => {
+            running.store(false, Ordering::SeqCst);
+            thread::Builder::new()
+                .name("wasapi-dop-join".into())
+                .spawn(move || {
+                    let _ = join.join();
+                })
+                .ok();
+            Err(anyhow!("DoP 独占打开超时"))
+        }
+    }
+}
+
+struct ReadyDop {
+    sample_rate: u32,
+    device_name: String,
+    client: IAudioClient,
+    render: IAudioRenderClient,
+    event: HANDLE,
+    frames: u32,
+}
+
+fn prepare_dop(sample_rate: u32, preferred: Option<&str>) -> Result<ReadyDop> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let pick = pick_render_device(preferred)?;
+    if pick.bluetooth {
+        return Err(anyhow!("蓝牙音箱保持共享模式"));
+    }
+    let candidate = ExclusiveCandidate {
+        sample_rate,
+        layout: ExclusiveLayout::Pcm24In32,
+    };
+    if !format_supported(&pick.device, candidate)? {
+        return Err(anyhow!(
+            "WASAPI Exclusive rejected 24-bit PCM @ {sample_rate} Hz on {} (needed for DoP)",
+            pick.name
+        ));
+    }
+    let (client, event, frames) = activate_exclusive(&pick.device, candidate)?;
+    let render: IAudioRenderClient = unsafe { client.GetService()? };
+    preroll_dop(&render, frames)?;
+    unsafe { client.Start()? };
+    Ok(ReadyDop {
+        sample_rate,
+        device_name: pick.name,
+        client,
+        render,
+        event,
+        frames,
+    })
+}
+
+fn preroll_dop(render: &IAudioRenderClient, frames: u32) -> Result<()> {
+    unsafe {
+        let ptr = render.GetBuffer(frames)?;
+        let dst = ptr as *mut i32;
+        let mut marker_hi = true;
+        for i in 0..frames as usize {
+            let word = dop_silence_i32(marker_hi);
+            marker_hi = !marker_hi;
+            dst.add(i * 2).write(word);
+            dst.add(i * 2 + 1).write(word);
+        }
+        render.ReleaseBuffer(frames, 0)?;
     }
     Ok(())
+}
+
+/// Left-aligned 24-bit DoP silence (marker + 0x69 0x69). Same container as PCM exclusive.
+fn dop_silence_i32(marker_hi: bool) -> i32 {
+    let marker: i32 = if marker_hi { 0x05 } else { 0xFA };
+    let word = (marker << 16) | (0x69 << 8) | 0x69;
+    word << 8
+}
+
+fn plan_dop(guard: &DopShared, frames: usize, marker_hi: &mut bool) -> (Vec<i32>, usize, bool) {
+    let mut words = Vec::with_capacity(frames * 2);
+    let mut consume = 0usize;
+    let mut ended = false;
+    for _ in 0..frames {
+        if guard.playing && guard.cursor + consume + 1 < guard.samples.len() {
+            let left = guard.samples[guard.cursor + consume];
+            let right = guard.samples[guard.cursor + consume + 1];
+            words.push(left << 8);
+            words.push(right << 8);
+            consume += 2;
+            let marker = ((left >> 16) & 0xff) as u8;
+            *marker_hi = marker != 0x05;
+        } else {
+            if guard.playing {
+                ended = true;
+            }
+            let word = dop_silence_i32(*marker_hi);
+            *marker_hi = !*marker_hi;
+            words.push(word);
+            words.push(word);
+        }
+    }
+    (words, consume, ended)
+}
+
+fn pump_dop(ready: ReadyDop, buffer: Arc<Mutex<DopShared>>, running: Arc<AtomicBool>) {
+    let ReadyDop {
+        client,
+        render,
+        event,
+        frames,
+        ..
+    } = ready;
+    let mut marker_hi = true;
+    while running.load(Ordering::SeqCst) {
+        let wait = unsafe { WaitForSingleObject(event, 200) };
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
+        if wait == WAIT_TIMEOUT {
+            continue;
+        }
+        if wait != WAIT_OBJECT_0 {
+            note_dop_fail(&buffer, "DoP exclusive event failed");
+            break;
+        }
+        let (words, consume, ended) = {
+            let guard = buffer.lock();
+            plan_dop(&guard, frames as usize, &mut marker_hi)
+        };
+        let write_ok = unsafe {
+            match render.GetBuffer(frames) {
+                Ok(ptr) => {
+                    let dst = ptr as *mut i32;
+                    for (i, word) in words.iter().enumerate() {
+                        dst.add(i).write(*word);
+                    }
+                    render.ReleaseBuffer(frames, 0).is_ok()
+                }
+                Err(_) => false,
+            }
+        };
+        if !write_ok {
+            note_dop_fail(&buffer, "DoP exclusive buffer failed");
+            break;
+        }
+        let mut guard = buffer.lock();
+        guard.cursor += consume;
+        if ended {
+            guard.playing = false;
+            guard.finished = true;
+        }
+    }
+    unsafe {
+        let _ = client.Stop();
+        let _ = CloseHandle(event);
+    }
+}
+
+fn note_dop_fail(buffer: &Mutex<DopShared>, err: &str) {
+    let mut guard = buffer.lock();
+    guard.playing = false;
+    if guard.failed.is_none() {
+        guard.failed = Some(err.to_string());
+    }
 }
 
 fn exclusive_loop(

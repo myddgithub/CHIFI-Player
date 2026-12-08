@@ -76,6 +76,8 @@ pub struct DopShared {
     pub cursor: usize,
     pub playing: bool,
     pub finished: bool,
+    /// Set when the exclusive render thread stops before the track ends.
+    pub failed: Option<String>,
 }
 
 /// Decoded DoP stream ready for exclusive integer render.

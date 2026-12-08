@@ -571,6 +571,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut current_path: Option<PathBuf> = None;
     let mut duration = 0.0f64;
     let mut dsd_direct = false;
+    let mut dop_fault_logged = false;
     let mut primed_next: Option<ReadyTrack> = None;
     let dop_buf = Arc::new(Mutex::new(DopShared::default()));
     let dop_running = Arc::new(AtomicBool::new(false));
@@ -1131,6 +1132,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         s.status = format!("准备播放 {name}…");
                     }
                     elog(&format!("LoadAndPlay begin {name}"));
+                    dop_fault_logged = false;
 
                     let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
                     let is_dsd = super::dsd::is_dsd_file(&path)
@@ -1402,13 +1404,14 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     dop.sample_rate,
                                     preferred_output.as_deref(),
                                 ) {
-                                    Ok(msg) => {
+                                    Ok((msg, dev)) => {
                                         {
                                             let mut d = dop_buf.lock();
                                             d.samples = dop.samples;
                                             d.cursor = 0;
                                             d.playing = true;
                                             d.finished = false;
+                                            d.failed = None;
                                         }
                                         duration = dop.duration_secs;
                                         current_path = Some(path.clone());
@@ -1424,6 +1427,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                         s.exclusive = true;
                                         s.finished = false;
                                         s.playing = true;
+                                        s.device_name = dev;
                                         s.status = format!(
                                             "{msg} · DSD{} DoP",
                                             dop.dsd_rate / 44100
@@ -1733,11 +1737,20 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     dsd_direct = false;
                 }
             } else if dsd_direct {
-                let d = dop_buf.lock();
-                let pos = (d.cursor as f64 / 2.0) / target_sr as f64;
+                let (pos, playing, finished, failed) = {
+                    let d = dop_buf.lock();
+                    let pos = (d.cursor as f64 / 2.0) / target_sr.max(1) as f64;
+                    (pos, d.playing, d.finished, d.failed.clone())
+                };
+                if let Some(ref err) = failed {
+                    if !dop_fault_logged {
+                        elog(&format!("DoP stream ended: {err}"));
+                        dop_fault_logged = true;
+                    }
+                }
                 let mut s = snap.lock();
-                s.playing = d.playing;
-                s.finished = d.finished;
+                s.playing = playing && failed.is_none();
+                s.finished = finished;
                 s.position_secs = pos;
                 s.duration_secs = duration;
                 s.path = current_path.clone();
@@ -1751,7 +1764,10 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.live_spectrogram = SpecGram::empty();
                             s.live_pitch = PitchContour::empty();
                 s.live_spectrum.clear();
-                if d.finished {
+                if let Some(err) = failed {
+                    s.error = Some(err);
+                    s.status = "DoP 中断".into();
+                } else if finished {
                     s.status = "finished".into();
                 }
             } else {

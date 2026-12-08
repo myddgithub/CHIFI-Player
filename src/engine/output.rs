@@ -17,6 +17,8 @@ pub struct SharedBuffer {
     pub cursor: usize,
     pub playing: bool,
     pub finished: bool,
+    /// Decoder has appended every sample. Until then, hitting the buffer end is an underrun.
+    pub input_done: bool,
     pub dsp: DspChain,
     /// Tempo multiplier with pitch preserved (WSOLA). 1.0 = normal.
     pub playback_rate: f32,
@@ -36,6 +38,7 @@ impl SharedBuffer {
             cursor: 0,
             playing: false,
             finished: false,
+            input_done: false,
             dsp: DspChain::new(sample_rate),
             playback_rate: 1.0,
             rate_frac: 0.0,
@@ -215,17 +218,12 @@ pub fn fill_stereo_frames(guard: &mut SharedBuffer, frames: usize) -> Vec<f32> {
             if guard.cursor + 1 < guard.samples.len() {
                 tmp[i * 2] = guard.samples[guard.cursor];
                 tmp[i * 2 + 1] = guard.samples[guard.cursor + 1];
-                if guard.cursor + 3 < guard.samples.len() {
-                    guard.cursor += 2;
-                } else {
-                    guard.cursor = guard.samples.len().saturating_sub(2);
-                    guard.playing = false;
-                    guard.finished = true;
-                    break;
-                }
-            } else {
+                guard.cursor += 2;
+            } else if guard.input_done {
                 guard.playing = false;
                 guard.finished = true;
+                break;
+            } else {
                 break;
             }
         }
@@ -241,7 +239,7 @@ pub fn fill_stereo_frames(guard: &mut SharedBuffer, frames: usize) -> Vec<f32> {
             stretch.set_rate(rate);
             stretch.fill(samples, cursor, &mut tmp)
         };
-        if done {
+        if done && guard.input_done {
             guard.playing = false;
             guard.finished = true;
             guard.rate_frac = 0.0;

@@ -5,7 +5,8 @@ use rubato::{FftFixedIn, Resampler};
 use std::fs::File;
 use std::path::Path;
 use symphonia::core::audio::{AudioBufferRef, Signal};
-use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::formats::FormatReader;
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
@@ -224,6 +225,281 @@ fn resample_stereo(
     Ok((out_l, out_r, dst_sr))
 }
 
+/// Incremental PCM/compressed decode. Pull a few seconds, start playback, then keep filling.
+pub struct PcmStream {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track_id: u32,
+    dst_sr: u32,
+    channels: usize,
+    resampler: Option<FftFixedIn<f32>>,
+    pend_l: Vec<f32>,
+    pend_r: Vec<f32>,
+    eof_src: bool,
+    eof_out: bool,
+    duration_secs: f64,
+}
+
+impl PcmStream {
+    pub fn open(path: &Path, target_sr: u32) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mss = MediaSourceStream::new(Box::new(file), Default::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            hint.with_extension(ext);
+        }
+        let probed = symphonia::default::get_probe()
+            .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+            .context("probe audio")?;
+        let format = probed.format;
+        let track = format
+            .tracks()
+            .iter()
+            .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+            .ok_or_else(|| anyhow!("no supported audio track"))?
+            .clone();
+        let src_sr = track
+            .codec_params
+            .sample_rate
+            .ok_or_else(|| anyhow!("missing sample rate"))?;
+        let dst_sr = if target_sr == 0 { src_sr } else { target_sr };
+        let channels = track
+            .codec_params
+            .channels
+            .map(|c| c.count())
+            .unwrap_or(2)
+            .max(1);
+        let decoder =
+            symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+        let duration_secs = probe_info(path).map(|p| p.duration_secs).unwrap_or(0.0);
+        let resampler = if src_sr == dst_sr {
+            None
+        } else {
+            Some(
+                FftFixedIn::<f32>::new(src_sr as usize, dst_sr as usize, 1024, 2, 2)
+                    .context("create resampler")?,
+            )
+        };
+        Ok(Self {
+            format,
+            decoder,
+            track_id: track.id,
+            dst_sr,
+            channels,
+            resampler,
+            pend_l: Vec::new(),
+            pend_r: Vec::new(),
+            eof_src: false,
+            eof_out: false,
+            duration_secs,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.dst_sr
+    }
+
+    pub fn duration_secs(&self) -> f64 {
+        self.duration_secs
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.eof_out
+    }
+
+    /// Interleaved stereo, at most `max_frames` frames. Empty means EOF.
+    pub fn pull(&mut self, max_frames: usize) -> Result<Vec<f32>> {
+        if self.eof_out || max_frames == 0 {
+            self.eof_out = true;
+            return Ok(Vec::new());
+        }
+        if self.resampler.is_none() {
+            self.pull_native(max_frames)
+        } else {
+            self.pull_resampled(max_frames)
+        }
+    }
+
+    fn pull_native(&mut self, max_frames: usize) -> Result<Vec<f32>> {
+        let mut out = Vec::with_capacity(max_frames * 2);
+        while out.len() / 2 < max_frames {
+            if self.pend_l.is_empty() && !self.decode_packet()? {
+                self.eof_out = true;
+                break;
+            }
+            let n = (max_frames - out.len() / 2).min(self.pend_l.len());
+            for i in 0..n {
+                let l = self.pend_l[i];
+                let r = self.pend_r.get(i).copied().unwrap_or(l);
+                out.push(l);
+                out.push(r);
+            }
+            self.pend_l.drain(..n);
+            let rn = n.min(self.pend_r.len());
+            self.pend_r.drain(..rn);
+        }
+        Ok(out)
+    }
+
+    fn pull_resampled(&mut self, max_frames: usize) -> Result<Vec<f32>> {
+        const CHUNK: usize = 1024;
+        let mut out = Vec::with_capacity(max_frames * 2);
+        while out.len() / 2 < max_frames {
+            while self.pend_l.len() < CHUNK && !self.eof_src {
+                if !self.decode_packet()? {
+                    break;
+                }
+            }
+            let resampler = self.resampler.as_mut().expect("resampler");
+            if self.pend_l.len() >= CHUNK {
+                let l: Vec<f32> = self.pend_l.drain(..CHUNK).collect();
+                let r: Vec<f32> = if self.pend_r.len() >= CHUNK {
+                    self.pend_r.drain(..CHUNK).collect()
+                } else {
+                    let mut v = self.pend_r.drain(..).collect::<Vec<_>>();
+                    v.resize(CHUNK, 0.0);
+                    v
+                };
+                let frames = resampler.process(&[&l, &r], None).context("resample")?;
+                push_interleaved(&mut out, &frames[0], &frames[1]);
+            } else if self.eof_src {
+                let rem = self.pend_l.len();
+                if rem == 0 {
+                    if let Ok(frames) = resampler.process_partial::<Vec<f32>>(None, None) {
+                        push_interleaved(&mut out, &frames[0], &frames[1]);
+                    }
+                    self.eof_out = true;
+                    break;
+                }
+                let l = self.pend_l.drain(..).collect::<Vec<_>>();
+                let mut r = self.pend_r.drain(..).collect::<Vec<_>>();
+                r.resize(l.len(), 0.0);
+                let frames = resampler
+                    .process_partial(Some(&[l, r]), None)
+                    .context("resample tail")?;
+                push_interleaved(&mut out, &frames[0], &frames[1]);
+                self.eof_out = true;
+                break;
+            } else {
+                break;
+            }
+        }
+        if out.len() / 2 > max_frames {
+            out.truncate(max_frames * 2);
+        }
+        Ok(out)
+    }
+
+    /// Decode one packet into the pending source buffers. `false` when the source is exhausted.
+    fn decode_packet(&mut self) -> Result<bool> {
+        if self.eof_src {
+            return Ok(false);
+        }
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(p) => p,
+                Err(SymError::ResetRequired) => {
+                    self.decoder.reset();
+                    continue;
+                }
+                Err(SymError::IoError(_)) => {
+                    self.eof_src = true;
+                    return Ok(false);
+                }
+                Err(_) => {
+                    self.eof_src = true;
+                    return Ok(false);
+                }
+            };
+            if packet.track_id() != self.track_id {
+                continue;
+            }
+            match self.decoder.decode(&packet) {
+                Ok(buf) => {
+                    push_audio_ref(&mut self.pend_l, &mut self.pend_r, self.channels, &buf);
+                    return Ok(!self.pend_l.is_empty());
+                }
+                Err(SymError::DecodeError(_)) => continue,
+                Err(SymError::IoError(_)) => {
+                    self.eof_src = true;
+                    return Ok(false);
+                }
+                Err(_) => {
+                    self.eof_src = true;
+                    return Ok(false);
+                }
+            }
+        }
+    }
+}
+
+fn push_interleaved(out: &mut Vec<f32>, left: &[f32], right: &[f32]) {
+    let n = left.len().min(right.len());
+    for i in 0..n {
+        out.push(left[i]);
+        out.push(right[i]);
+    }
+}
+
+fn push_audio_ref(left: &mut Vec<f32>, right: &mut Vec<f32>, channels: usize, buf: &AudioBufferRef<'_>) {
+    let before = left.len();
+    match buf {
+        AudioBufferRef::F32(b) => {
+            let chs = b.spec().channels.count().min(channels.max(1));
+            if chs == 0 {
+                return;
+            }
+            left.extend_from_slice(b.chan(0));
+            if chs >= 2 {
+                right.extend_from_slice(b.chan(1));
+            }
+        }
+        AudioBufferRef::S16(b) => push_converted(left, right, b, |x| x as f32 / 32768.0),
+        AudioBufferRef::S24(b) => push_converted(left, right, b, |x| x.inner() as f32 / 8_388_608.0),
+        AudioBufferRef::S32(b) => push_converted(left, right, b, |x| x as f32 / 2_147_483_648.0),
+        AudioBufferRef::F64(b) => push_converted(left, right, b, |x| x as f32),
+        AudioBufferRef::U8(b) => push_converted(left, right, b, |x| (x as f32 - 128.0) / 128.0),
+        AudioBufferRef::U16(b) => {
+            push_converted(left, right, b, |x| (x as f32 - 32768.0) / 32768.0)
+        }
+        AudioBufferRef::U24(b) => push_converted(left, right, b, |x| {
+            (x.inner() as f32 - 8_388_608.0) / 8_388_608.0
+        }),
+        AudioBufferRef::U32(b) => push_converted(left, right, b, |x| {
+            (x as f32 - 2_147_483_648.0) / 2_147_483_648.0
+        }),
+        AudioBufferRef::S8(b) => push_converted(left, right, b, |x| x as f32 / 128.0),
+    }
+    if right.len() < left.len() {
+        let start = right.len().saturating_sub(left.len() - before);
+        let _ = start;
+        let extra = left[right.len()..].to_vec();
+        right.extend_from_slice(&extra);
+    }
+}
+
+fn push_converted<T>(
+    left: &mut Vec<f32>,
+    right: &mut Vec<f32>,
+    buf: &symphonia::core::audio::AudioBuffer<T>,
+    f: impl Fn(T) -> f32,
+) where
+    T: symphonia::core::sample::Sample + Copy,
+{
+    let chs = buf.spec().channels.count();
+    if chs == 0 {
+        return;
+    }
+    for &s in buf.chan(0) {
+        left.push(f(s));
+    }
+    if chs >= 2 {
+        for &s in buf.chan(1) {
+            right.push(f(s));
+        }
+    }
+}
+
 /// Lightweight duration + ReplayGain probe (headers/tags only — no full decode).
 pub fn probe_info(path: &Path) -> Option<ProbeInfo> {
     if super::dsd::parse_sacd_path(path).is_some() {
@@ -421,5 +697,53 @@ mod tests {
         let d = decode_file(&p, 48000).expect("decode");
         assert!(d.samples.len() > 1000);
         assert_eq!(d.channels, 2);
+    }
+
+    #[test]
+    fn stream_matches_full_decode_length() {
+        let path = std::env::temp_dir().join("hifi-stream-smoke.wav");
+        write_tone_wav(&path, 8_000, 2400);
+        let full = decode_file(&path, 8_000).expect("full");
+        let mut stream = PcmStream::open(&path, 8_000).expect("stream");
+        let mut got = Vec::new();
+        while !stream.is_eof() {
+            let chunk = stream.pull(512).expect("pull");
+            if chunk.is_empty() {
+                break;
+            }
+            got.extend_from_slice(&chunk);
+        }
+        let frames_full = full.samples.len() / 2;
+        let frames_stream = got.len() / 2;
+        assert!(
+            frames_stream + 8 >= frames_full && frames_stream <= frames_full + 8,
+            "stream {frames_stream} full {frames_full}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn write_tone_wav(path: &std::path::Path, sr: u32, frames: u32) {
+        let mut body = Vec::with_capacity(frames as usize * 4);
+        for i in 0..frames {
+            let s = ((i as f32 * 440.0 * 2.0 * std::f32::consts::PI / sr as f32).sin() * 8000.0) as i16;
+            body.extend_from_slice(&s.to_le_bytes());
+            body.extend_from_slice(&s.to_le_bytes());
+        }
+        let data_len = body.len() as u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&body);
+        std::fs::write(path, wav).unwrap();
     }
 }

@@ -1,5 +1,15 @@
 //! Lightweight F0 / melody pitch contour for the UI (autocorrelation, vocal-ish band).
 
+/// Lowest fundamental searched. The plot can zoom its floor between 50 and 100 Hz.
+pub const F0_MIN_HZ: f32 = 50.0;
+/// Highest fundamental searched. The plot can zoom its ceiling between 800 and 1600 Hz.
+/// 1600 Hz covers soprano high C (C6 ≈ 1047 Hz) and F6 (≈ 1397 Hz).
+pub const F0_MAX_HZ: f32 = 1600.0;
+/// Default plot floor. Old libraries without a saved range use this.
+pub const F0_VIEW_MIN_DEFAULT: f32 = 80.0;
+/// Default plot ceiling.
+pub const F0_VIEW_MAX_DEFAULT: f32 = 1600.0;
+
 /// Time series of estimated fundamental frequency (Hz). `0` = unvoiced / silent.
 #[derive(Clone, Debug, Default)]
 pub struct PitchContour {
@@ -18,15 +28,14 @@ impl PitchContour {
 /// Estimate a pitch contour from mono PCM (e.g. live window at full sample rate).
 ///
 /// Uses normalized autocorrelation in an approximate vocal / melody band
-/// (~80–800 Hz). Not a full multi-pitch separator, but tracks the dominant
+/// (~50–1600 Hz). Not a full multi-pitch separator, but tracks the dominant
 /// pitched component (often lead vocal / main melody on music mixes).
 pub fn contour_from_mono(mono: &[f32], sample_rate: u32, cols: usize) -> PitchContour {
     if mono.len() < 64 || cols == 0 || sample_rate < 2000 {
         return PitchContour::empty();
     }
     let sr = sample_rate as f32;
-    let lag_max = ((sr / 80.0) as usize).clamp(8, mono.len() / 2);
-    let lag_min = ((sr / 800.0) as usize).clamp(2, lag_max.saturating_sub(1));
+    let (lag_min, lag_max) = lag_bounds(sr, mono.len() / 2);
     // ~40 ms analysis window, hop across the buffer.
     let win = ((sr * 0.04) as usize).clamp(256, 4096).min(mono.len());
     let hop = (mono.len().saturating_sub(win) / cols.max(1)).max(1);
@@ -59,8 +68,7 @@ pub fn contour_from_stereo_overview(
     }
     let sr = sample_rate as f32;
     let win = ((sr * 0.04) as usize).clamp(256, 4096).min(frames);
-    let lag_max = ((sr / 80.0) as usize).clamp(8, win / 2);
-    let lag_min = ((sr / 800.0) as usize).clamp(2, lag_max.saturating_sub(1));
+    let (lag_min, lag_max) = lag_bounds(sr, win / 2);
 
     let mut hz = vec![0.0f32; cols];
     let mut conf = vec![0.0f32; cols];
@@ -125,8 +133,6 @@ fn estimate_f0(win: &[f32], sr: f32, lag_min: usize, lag_max: usize) -> (f32, f3
         x[i] = s - mean;
     }
 
-    let mut best_lag = 0usize;
-    let mut best_r = 0.0f32;
     let mut r0 = 0.0f32;
     for &v in &x {
         r0 += v * v;
@@ -135,31 +141,6 @@ fn estimate_f0(win: &[f32], sr: f32, lag_min: usize, lag_max: usize) -> (f32, f3
         return (0.0, 0.0);
     }
 
-    for lag in lag_min..=lag_max.min(n - 1) {
-        let mut num = 0.0f32;
-        let mut d1 = 0.0f32;
-        let mut d2 = 0.0f32;
-        let m = n - lag;
-        for i in 0..m {
-            let a = x[i];
-            let b = x[i + lag];
-            num += a * b;
-            d1 += a * a;
-            d2 += b * b;
-        }
-        let den = (d1 * d2).sqrt().max(1e-12);
-        let r = num / den;
-        if r > best_r {
-            best_r = r;
-            best_lag = lag;
-        }
-    }
-
-    if best_lag == 0 || best_r < 0.45 {
-        return (0.0, best_r.clamp(0.0, 1.0));
-    }
-
-    // Parabolic refinement around the peak lag.
     let r_at = |lag: usize| -> f32 {
         if lag == 0 || lag >= n {
             return 0.0;
@@ -177,11 +158,33 @@ fn estimate_f0(win: &[f32], sr: f32, lag_min: usize, lag_max: usize) -> (f32, f3
         }
         num / (d1 * d2).sqrt().max(1e-12)
     };
+
+    // A pure tone correlates at the period and at every multiple. Among local
+    // peaks nearly as strong as the best, keep the shortest lag so a soprano
+    // high C is not reported an octave or more too low.
+    let last = lag_max.min(n - 1);
+    let scores: Vec<f32> = (lag_min..=last).map(r_at).collect();
+    let best_r = scores.iter().copied().fold(0.0f32, f32::max);
+    if best_r < 0.45 {
+        return (0.0, best_r.clamp(0.0, 1.0));
+    }
+    let threshold = best_r * 0.85;
+    let best_lag = scores
+        .iter()
+        .enumerate()
+        .find(|(i, r)| {
+            let left = if *i == 0 { 0.0 } else { scores[i - 1] };
+            let right = scores.get(i + 1).copied().unwrap_or(0.0);
+            **r >= threshold && **r >= left && **r >= right
+        })
+        .map(|(i, _)| lag_min + i)
+        .unwrap_or(lag_min);
+    let idx = best_lag - lag_min;
+    let y0 = scores[idx];
     let mut lag_f = best_lag as f32;
-    if best_lag > lag_min && best_lag < lag_max {
-        let ym1 = r_at(best_lag - 1);
-        let y0 = best_r;
-        let yp1 = r_at(best_lag + 1);
+    if idx > 0 && idx + 1 < scores.len() {
+        let ym1 = scores[idx - 1];
+        let yp1 = scores[idx + 1];
         let denom = 2.0 * (2.0 * y0 - yp1 - ym1);
         if denom.abs() > 1e-6 {
             lag_f = best_lag as f32 + (ym1 - yp1) / denom;
@@ -189,8 +192,87 @@ fn estimate_f0(win: &[f32], sr: f32, lag_min: usize, lag_max: usize) -> (f32, f3
     }
 
     let f0 = sr / lag_f.max(1.0);
-    if !(80.0..=800.0).contains(&f0) {
-        return (0.0, best_r.clamp(0.0, 1.0));
+    if !(F0_MIN_HZ..=F0_MAX_HZ).contains(&f0) {
+        return (0.0, y0.clamp(0.0, 1.0));
     }
-    (f0, best_r.clamp(0.0, 1.0))
+    (f0, y0.clamp(0.0, 1.0))
+}
+
+/// Round Hz marks used on the left of the pitch plot.
+pub fn hz_scale_marks(f_min: f32, f_max: f32) -> Vec<f32> {
+    [50.0, 100.0, 200.0, 400.0, 800.0, 1600.0]
+        .into_iter()
+        .filter(|hz| *hz >= f_min - 0.5 && *hz <= f_max + 0.5)
+        .collect()
+}
+
+/// C and G of each octave inside the plot window, labeled like `C3` / `G5`.
+pub fn note_scale_marks(f_min: f32, f_max: f32) -> Vec<(f32, String)> {
+    let mut out = Vec::new();
+    for octave in 1..=7 {
+        for (semi, name) in [(0, "C"), (7, "G")] {
+            let midi = (octave + 1) * 12 + semi;
+            let hz = 440.0 * 2.0f32.powf((midi as f32 - 69.0) / 12.0);
+            if hz >= f_min && hz <= f_max {
+                out.push((hz, format!("{name}{octave}")));
+            }
+        }
+    }
+    out
+}
+
+fn lag_bounds(sr: f32, max_lag: usize) -> (usize, usize) {
+    let lag_max = ((sr / F0_MIN_HZ) as usize).clamp(8, max_lag.max(8));
+    let lag_min = ((sr / F0_MAX_HZ) as usize).clamp(2, lag_max.saturating_sub(1));
+    (lag_min, lag_max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contour_from_mono;
+
+    fn sine(sr: u32, hz: f32, secs: f32) -> Vec<f32> {
+        let n = (sr as f32 * secs) as usize;
+        (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * hz * i as f32 / sr as f32).sin() * 0.5)
+            .collect()
+    }
+
+    #[test]
+    fn soprano_high_c_stays_in_band() {
+        let sr = 16_000;
+        let target = 1046.5;
+        let contour = contour_from_mono(&sine(sr, target, 0.12), sr, 4);
+        let hit = contour
+            .hz
+            .iter()
+            .copied()
+            .find(|hz| *hz > 0.0)
+            .expect("high C voiced");
+        assert!(
+            (hit - target).abs() / target < 0.06,
+            "expected ~{target} Hz, got {hit}"
+        );
+    }
+
+    #[test]
+    fn concert_a_stays_near_440() {
+        let sr = 16_000;
+        let contour = contour_from_mono(&sine(sr, 440.0, 0.12), sr, 4);
+        let hit = contour
+            .hz
+            .iter()
+            .copied()
+            .find(|hz| *hz > 0.0)
+            .expect("A4 voiced");
+        assert!((hit - 440.0).abs() < 20.0, "got {hit}");
+    }
+
+    #[test]
+    fn note_marks_name_c3_and_g5() {
+        let marks = super::note_scale_marks(50.0, 1600.0);
+        assert!(marks.iter().any(|(hz, name)| name == "C3" && (*hz - 130.81).abs() < 0.2));
+        assert!(marks.iter().any(|(hz, name)| name == "G5" && (*hz - 783.99).abs() < 0.2));
+        assert!(super::hz_scale_marks(80.0, 800.0) == vec![100.0, 200.0, 400.0, 800.0]);
+    }
 }

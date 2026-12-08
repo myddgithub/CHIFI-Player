@@ -63,6 +63,12 @@ pub struct AppState {
     /// Name of the profile last applied. Empty if the user then changed a setting.
     #[serde(default)]
     pub active_profile: String,
+    /// Pitch-plot floor, Hz. Clamped to 50–100. Missing in old libraries.
+    #[serde(default = "default_f0_min_hz")]
+    pub f0_min_hz: f32,
+    /// Pitch-plot ceiling, Hz. Clamped to 800–1600. Missing in old libraries.
+    #[serde(default = "default_f0_max_hz")]
+    pub f0_max_hz: f32,
 }
 
 /// One saved listening setup. Volume lives inside `dsp`.
@@ -86,6 +92,14 @@ fn default_true() -> bool {
 
 fn default_lyrics_font_size() -> f32 {
     15.0
+}
+
+fn default_f0_min_hz() -> f32 {
+    crate::engine::pitch::F0_VIEW_MIN_DEFAULT
+}
+
+fn default_f0_max_hz() -> f32 {
+    crate::engine::pitch::F0_VIEW_MAX_DEFAULT
 }
 
 /// Center-meter visualization when lyrics are off.
@@ -350,6 +364,8 @@ mod tests {
             cast_target: String::new(),
             profiles: Vec::new(),
             active_profile: String::new(),
+            f0_min_hz: 80.0,
+            f0_max_hz: 1600.0,
         };
         apply_session(
             &mut state,
@@ -389,15 +405,21 @@ mod tests {
                 dsd_mode: crate::engine::dsd_out::DsdModePersist::default(),
             }],
             active_profile: "night".into(),
+            f0_min_hz: 80.0,
+            f0_max_hz: 1600.0,
         };
         let mut value = serde_json::to_value(&state).unwrap();
         let obj = value.as_object_mut().unwrap();
         obj.remove("prefer_exclusive");
         obj.remove("profiles");
         obj.remove("active_profile");
+        obj.remove("f0_min_hz");
+        obj.remove("f0_max_hz");
         let back: AppState = serde_json::from_value(value).unwrap();
         assert!(!back.prefer_exclusive);
         assert!(back.profiles.is_empty());
         assert!(back.active_profile.is_empty());
+        assert_eq!(back.f0_min_hz, 80.0);
+        assert_eq!(back.f0_max_hz, 1600.0);
     }
 }

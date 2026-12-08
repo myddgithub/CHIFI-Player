@@ -72,6 +72,9 @@ pub struct HiFiApp {
     show_lyrics: bool,
     /// Spectrogram vs pitch contour in the lyrics-off meter slot.
     viz_mode: VizModePersist,
+    /// Pitch-plot floor (50–100 Hz) and ceiling (800–1600 Hz).
+    f0_min_hz: f32,
+    f0_max_hz: f32,
     /// Active lyric line font size in points (inactive ≈ size − 2).
     lyrics_font_size: f32,
     /// Last track path (kept for persist / resume).
@@ -232,6 +235,16 @@ impl HiFiApp {
             .map(|s| s.output_device.trim().to_string())
             .unwrap_or_default();
         let prefer_exclusive = saved.as_ref().map(|s| s.prefer_exclusive).unwrap_or(false);
+        let f0_min_hz = saved
+            .as_ref()
+            .map(|s| s.f0_min_hz)
+            .unwrap_or(crate::engine::pitch::F0_VIEW_MIN_DEFAULT)
+            .clamp(50.0, 100.0);
+        let f0_max_hz = saved
+            .as_ref()
+            .map(|s| s.f0_max_hz)
+            .unwrap_or(crate::engine::pitch::F0_VIEW_MAX_DEFAULT)
+            .clamp(500.0, 1600.0);
         let cast_target = saved
             .as_ref()
             .and_then(|s| crate::cast::parse_cast_target(&s.cast_target));
@@ -432,6 +445,8 @@ impl HiFiApp {
             cue_seek: None,
             show_lyrics,
             viz_mode,
+            f0_min_hz,
+            f0_max_hz,
             lyrics_font_size,
             last_track_path,
             last_position_secs,
@@ -544,6 +559,8 @@ impl HiFiApp {
             show_lyrics: self.show_lyrics,
             viz_mode: self.viz_mode,
             lyrics_font_size: self.lyrics_font_size,
+            f0_min_hz: self.f0_min_hz,
+            f0_max_hz: self.f0_max_hz,
             dsp: self.dsp.clone(),
             eq_preset: self.eq_preset.map(|s| s.to_string()),
             last_track_path: self
@@ -2982,6 +2999,32 @@ impl HiFiApp {
                     self.mark_persist();
                 }
             });
+            ui.label(bright(&tr.t("viz_f0_min")).small());
+            let mut f0_min = self.f0_min_hz;
+            if ui
+                .add(
+                    egui::Slider::new(&mut f0_min, 50.0..=100.0)
+                        .integer()
+                        .suffix(" Hz"),
+                )
+                .changed()
+            {
+                self.f0_min_hz = f0_min;
+                self.mark_persist();
+            }
+            ui.label(bright(&tr.t("viz_f0_max")).small());
+            let mut f0_max = self.f0_max_hz;
+            if ui
+                .add(
+                    egui::Slider::new(&mut f0_max, 500.0..=1600.0)
+                        .integer()
+                        .suffix(" Hz"),
+                )
+                .changed()
+            {
+                self.f0_max_hz = f0_max;
+                self.mark_persist();
+            }
 
             ui.separator();
             ui.label(bright(&tr.t("lang")));
@@ -5019,7 +5062,7 @@ impl eframe::App for HiFiApp {
                     |ui| {
                         let dur = snap.duration_secs.max(0.001);
                         let progress = (snap.position_secs / dur).clamp(0.0, 1.0) as f32;
-                        let live = snap.playing && !snap.live_wave.is_empty();
+                        let live = snap.live_window_secs > 0.0 && !snap.live_wave.is_empty();
                         let bar_w = ui.available_width();
 
                         let left_t = if live {
@@ -5071,7 +5114,15 @@ impl eframe::App for HiFiApp {
                         } else {
                             &snap.waveform
                         };
-                        draw_waveform_stereo(ui, wave_rect, wave_bins, wave_progress);
+                        let (inset_l, inset_r) = viz_time_insets(ui);
+                        draw_waveform_stereo(
+                            ui,
+                            wave_rect,
+                            wave_bins,
+                            wave_progress,
+                            inset_l,
+                            inset_r,
+                        );
                         if time_in_wave {
                             let painter = ui.painter();
                             painter.text(
@@ -5091,8 +5142,8 @@ impl eframe::App for HiFiApp {
                         }
                         if wave_resp.clicked() || wave_resp.dragged() {
                             if let Some(pos) = wave_resp.interact_pointer_pos() {
-                                let frac = ((pos.x - wave_rect.left() - 14.0)
-                                    / (wave_rect.width() - 16.0).max(1.0))
+                                let frac = ((pos.x - wave_rect.left() - inset_l)
+                                    / (wave_rect.width() - inset_l - inset_r).max(1.0))
                                 .clamp(0.0, 1.0)
                                     as f64;
                                 let seek = if live {
@@ -5119,7 +5170,14 @@ impl eframe::App for HiFiApp {
                                     } else {
                                         &snap.spectrogram
                                     };
-                                    draw_spectrogram(ui, gram_rect, spec, wave_progress);
+                                    draw_spectrogram(
+                                        ui,
+                                        gram_rect,
+                                        spec,
+                                        wave_progress,
+                                        inset_l,
+                                        inset_r,
+                                    );
                                 }
                                 VizModePersist::Pitch => {
                                     let contour = if live && !snap.live_pitch.hz.is_empty() {
@@ -5127,13 +5185,22 @@ impl eframe::App for HiFiApp {
                                     } else {
                                         &snap.pitch
                                     };
-                                    draw_pitch_contour(ui, gram_rect, contour, wave_progress);
+                                    draw_pitch_contour(
+                                        ui,
+                                        gram_rect,
+                                        contour,
+                                        wave_progress,
+                                        self.f0_min_hz,
+                                        self.f0_max_hz,
+                                        inset_l,
+                                        inset_r,
+                                    );
                                 }
                             }
                             if gram_resp.clicked() || gram_resp.dragged() {
                                 if let Some(pos) = gram_resp.interact_pointer_pos() {
-                                    let frac = ((pos.x - gram_rect.left() - 14.0)
-                                        / (gram_rect.width() - 16.0).max(1.0))
+                                    let frac = ((pos.x - gram_rect.left() - inset_l)
+                                        / (gram_rect.width() - inset_l - inset_r).max(1.0))
                                     .clamp(0.0, 1.0)
                                         as f64;
                                     let seek = if live {
@@ -5150,7 +5217,12 @@ impl eframe::App for HiFiApp {
                                 egui::vec2(bar_w, spectrum_h),
                                 egui::Sense::hover(),
                             );
-                            draw_spectrum_bars(ui, spectrum_rect, &snap.live_spectrum);
+                            draw_spectrum_bars(
+                                ui,
+                                spectrum_rect,
+                                &snap.live_spectrum,
+                                snap.sample_rate,
+                            );
                         }
 
                         ui.add_space(ROW_GAP);
@@ -5261,12 +5333,16 @@ fn draw_cover_fill(
     painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
 }
 
-/// Live 2D spectrum analyzer (frequency bars).
-fn draw_spectrum_bars(ui: &mut egui::Ui, rect: egui::Rect, bars: &[f32]) {
-    let painter = ui.painter();
+/// Live 2D spectrum analyzer (frequency bars) with a log Hz axis along the bottom.
+fn draw_spectrum_bars(ui: &mut egui::Ui, rect: egui::Rect, bars: &[f32], sample_rate: u32) {
+    let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 2.0, theme::BG_RAISED());
     let pad = 4.0_f32;
-    let inner = rect.shrink2(egui::vec2(pad, 2.0));
+    let label_h = 14.0_f32;
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + pad, rect.top() + 2.0),
+        egui::pos2(rect.right() - pad, rect.bottom() - label_h),
+    );
     if bars.is_empty() || inner.width() < 4.0 || inner.height() < 4.0 {
         painter.text(
             rect.center(),
@@ -5275,6 +5351,7 @@ fn draw_spectrum_bars(ui: &mut egui::Ui, rect: egui::Rect, bars: &[f32]) {
             egui::FontId::proportional(11.0),
             theme::TEXT_DIM(),
         );
+        painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
         return;
     }
     let n = bars.len();
@@ -5295,6 +5372,16 @@ fn draw_spectrum_bars(ui: &mut egui::Ui, rect: egui::Rect, bars: &[f32]) {
         );
         painter.rect_filled(bar, 0.0, color);
     }
+    let fft_n = crate::engine::spectrogram::live_spectrum_fft_n(sample_rate);
+    draw_horizontal_hz_axis(
+        &painter,
+        inner.left(),
+        inner.right(),
+        rect.bottom() - 1.0,
+        sample_rate,
+        fft_n,
+        crate::engine::spectrogram::SPECTRUM_CURVE,
+    );
     painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
 }
 
@@ -5371,22 +5458,14 @@ fn draw_spectrogram(
     rect: egui::Rect,
     spec: &crate::engine::spectrogram::SpecGram,
     progress: f32,
+    inset_l: f32,
+    inset_r: f32,
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, theme::BG_PANEL());
     painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
 
-    let plot = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 14.0, rect.top() + 1.0),
-        egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
-    );
-    painter.text(
-        egui::pos2(rect.left() + 3.0, plot.center().y),
-        egui::Align2::LEFT_CENTER,
-        "Hz",
-        egui::FontId::proportional(9.0),
-        theme::TEXT_DIM(),
-    );
+    let plot = viz_time_plot(rect, inset_l, inset_r);
 
     if spec.cols == 0 || spec.rows == 0 || spec.data.is_empty() {
         painter.text(
@@ -5428,6 +5507,15 @@ fn draw_spectrogram(
         );
     }
 
+    draw_vertical_hz_axis(
+        &painter,
+        plot,
+        rect.left() + VIZ_EDGE_PAD,
+        spec.sample_rate,
+        spec.fft_n,
+        crate::engine::spectrogram::SPECTROGRAM_CURVE,
+    );
+
     let px = plot.left() + plot.width() * progress.clamp(0.0, 1.0);
     painter.vline(
         px,
@@ -5436,46 +5524,188 @@ fn draw_spectrogram(
     );
 }
 
-/// Continuous F0 / melody pitch contour (Hz), log-ish vertical scale.
+/// Gap between a scale label and the panel edge.
+const VIZ_EDGE_PAD: f32 = 1.0;
+/// Gap between a scale label and the shared time plot.
+const VIZ_LABEL_GAP: f32 = 2.0;
+
+fn viz_axis_font() -> egui::FontId {
+    egui::FontId::monospace(10.0)
+}
+
+fn viz_text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = viz_axis_font();
+    ui.fonts(|fonts| {
+        fonts
+            .layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE)
+            .rect
+            .width()
+    })
+}
+
+/// Shared time-plot gutters. Left fits `1600`, right fits `G5`, both flush to the panel.
+fn viz_time_insets(ui: &egui::Ui) -> (f32, f32) {
+    let left = VIZ_EDGE_PAD + viz_text_width(ui, "1600") + VIZ_LABEL_GAP;
+    let right = VIZ_EDGE_PAD + viz_text_width(ui, "G5") + VIZ_LABEL_GAP;
+    (left.ceil(), right.ceil())
+}
+
+fn viz_time_plot(rect: egui::Rect, inset_l: f32, inset_r: f32) -> egui::Rect {
+    egui::Rect::from_min_max(
+        egui::pos2(rect.left() + inset_l, rect.top() + 1.0),
+        egui::pos2(rect.right() - inset_r, rect.bottom() - 1.0),
+    )
+}
+
+fn format_hz_label(hz: f32) -> String {
+    if hz >= 1000.0 {
+        let k = hz / 1000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{k:.0}k")
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        format!("{hz:.0}")
+    }
+}
+
+fn freq_marks_in(sample_rate: u32, fft_n: usize, curve: f32) -> Vec<(f32, f32)> {
+    const MARKS: [f32; 10] = [
+        20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
+    ];
+    MARKS
+        .into_iter()
+        .filter_map(|hz| {
+            crate::engine::spectrogram::log_freq_t(hz, sample_rate, fft_n, curve)
+                .map(|t| (hz, t))
+        })
+        .collect()
+}
+
+fn draw_vertical_hz_axis(
+    painter: &egui::Painter,
+    plot: egui::Rect,
+    label_x: f32,
+    sample_rate: u32,
+    fft_n: usize,
+    curve: f32,
+) {
+    let mut last_y = f32::NAN;
+    for (hz, t) in freq_marks_in(sample_rate, fft_n, curve) {
+        let y = plot.bottom() - t * plot.height();
+        let label_y = y.clamp(plot.top() + 7.0, plot.bottom() - 7.0);
+        if last_y.is_finite() && (label_y - last_y).abs() < 12.0 {
+            continue;
+        }
+        last_y = label_y;
+        painter.hline(
+            plot.x_range(),
+            y,
+            egui::Stroke::new(1.0_f32, theme::BORDER().gamma_multiply(0.35)),
+        );
+        painter.text(
+            egui::pos2(label_x, label_y),
+            egui::Align2::LEFT_CENTER,
+            &format_hz_label(hz),
+            viz_axis_font(),
+            theme::TEXT_DIM(),
+        );
+    }
+}
+
+fn draw_horizontal_hz_axis(
+    painter: &egui::Painter,
+    left: f32,
+    right: f32,
+    baseline: f32,
+    sample_rate: u32,
+    fft_n: usize,
+    curve: f32,
+) {
+    let width = (right - left).max(1.0);
+    let mut last_x = f32::NAN;
+    for (hz, t) in freq_marks_in(sample_rate, fft_n, curve) {
+        let x = left + t * width;
+        if last_x.is_finite() && (x - last_x).abs() < 28.0 {
+            continue;
+        }
+        last_x = x;
+        painter.text(
+            egui::pos2(x, baseline),
+            egui::Align2::CENTER_BOTTOM,
+            &format_hz_label(hz),
+            egui::FontId::monospace(10.0),
+            theme::TEXT_DIM(),
+        );
+    }
+}
+
+/// Continuous F0 / melody pitch contour. Left axis is Hz, right axis is note names.
 fn draw_pitch_contour(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     contour: &crate::engine::pitch::PitchContour,
     progress: f32,
+    f_min: f32,
+    f_max: f32,
+    inset_l: f32,
+    inset_r: f32,
 ) {
-    let painter = ui.painter();
+    let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, theme::BG_PANEL());
     painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
 
-    let plot = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 14.0, rect.top() + 1.0),
-        egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
-    );
-    painter.text(
-        egui::pos2(rect.left() + 3.0, plot.center().y),
-        egui::Align2::LEFT_CENTER,
-        "F0",
-        egui::FontId::proportional(9.0),
-        theme::TEXT_DIM(),
-    );
-
-    const F_MIN: f32 = 80.0;
-    const F_MAX: f32 = 800.0;
+    let f_min = f_min.clamp(50.0, 100.0);
+    let f_max = f_max.clamp(500.0, 1600.0);
+    let plot = viz_time_plot(rect, inset_l, inset_r);
     let y_for_hz = |hz: f32| -> f32 {
-        let t = ((hz.max(F_MIN).ln() - F_MIN.ln()) / (F_MAX.ln() - F_MIN.ln())).clamp(0.0, 1.0);
+        let t = ((hz.ln() - f_min.ln()) / (f_max.ln() - f_min.ln())).clamp(0.0, 1.0);
         plot.bottom() - t * plot.height()
     };
-
-    // Reference note guides (A2 / A3 / A4 / A5).
-    for hz in [110.0_f32, 220.0, 440.0, 880.0] {
-        if hz < F_MIN || hz > F_MAX {
-            continue;
+    let place_label = |y: f32, last: f32| -> Option<f32> {
+        let label_y = y.clamp(rect.top() + 7.0, rect.bottom() - 7.0);
+        if last.is_finite() && (label_y - last).abs() < 11.0 {
+            None
+        } else {
+            Some(label_y)
         }
+    };
+
+    let mut last_hz_y = f32::NAN;
+    for hz in crate::engine::pitch::hz_scale_marks(f_min, f_max) {
         let y = y_for_hz(hz);
         painter.hline(
             plot.x_range(),
             y,
             egui::Stroke::new(1.0_f32, theme::BORDER().gamma_multiply(0.55)),
+        );
+        let Some(label_y) = place_label(y, last_hz_y) else {
+            continue;
+        };
+        last_hz_y = label_y;
+        painter.text(
+            egui::pos2(rect.left() + VIZ_EDGE_PAD, label_y),
+            egui::Align2::LEFT_CENTER,
+            &format!("{hz:.0}"),
+            viz_axis_font(),
+            theme::TEXT_DIM(),
+        );
+    }
+
+    let mut last_note_y = f32::NAN;
+    for (hz, name) in crate::engine::pitch::note_scale_marks(f_min, f_max) {
+        let y = y_for_hz(hz);
+        let Some(label_y) = place_label(y, last_note_y) else {
+            continue;
+        };
+        last_note_y = label_y;
+        painter.text(
+            egui::pos2(rect.right() - VIZ_EDGE_PAD, label_y),
+            egui::Align2::RIGHT_CENTER,
+            &name,
+            viz_axis_font(),
+            theme::TEXT_DIM(),
         );
     }
 
@@ -5493,7 +5723,7 @@ fn draw_pitch_contour(
         let mut prev: Option<egui::Pos2> = None;
         for (i, &hz) in contour.hz.iter().enumerate() {
             let conf = contour.conf.get(i).copied().unwrap_or(0.0);
-            if hz <= 0.0 || conf < 0.25 {
+            if hz < f_min || hz > f_max || conf < 0.25 {
                 prev = None;
                 continue;
             }
@@ -5523,6 +5753,8 @@ fn draw_waveform_stereo(
     rect: egui::Rect,
     bins: &[crate::engine::player::WaveBin],
     progress: f32,
+    inset_l: f32,
+    inset_r: f32,
 ) {
     // Clip so R lane cannot be painted under / over the next panel.
     let painter = ui.painter().with_clip_rect(rect);
@@ -5531,8 +5763,8 @@ fn draw_waveform_stereo(
 
     let gap = 2.0_f32;
     let half = ((rect.height() - gap) * 0.5).floor().max(1.0);
-    let plot_left = rect.left() + 14.0;
-    let plot_right = rect.right() - 2.0;
+    let plot_left = rect.left() + inset_l;
+    let plot_right = rect.right() - inset_r;
     let l_rect = egui::Rect::from_min_max(
         egui::pos2(plot_left, rect.top()),
         egui::pos2(plot_right, rect.top() + half),
@@ -5543,14 +5775,14 @@ fn draw_waveform_stereo(
     );
 
     painter.text(
-        egui::pos2(rect.left() + 3.0, l_rect.center().y),
+        egui::pos2(rect.left() + VIZ_EDGE_PAD, l_rect.center().y),
         egui::Align2::LEFT_CENTER,
         "L",
         egui::FontId::proportional(10.0),
         theme::TEXT_BRIGHT(),
     );
     painter.text(
-        egui::pos2(rect.left() + 3.0, r_rect.center().y),
+        egui::pos2(rect.left() + VIZ_EDGE_PAD, r_rect.center().y),
         egui::Align2::LEFT_CENTER,
         "R",
         egui::FontId::proportional(10.0),
@@ -5576,7 +5808,7 @@ fn draw_waveform_stereo(
         egui::Stroke::new(1.0_f32, theme::BORDER()),
     );
 
-    let px = rect.left() + 14.0 + (rect.width() - 16.0) * progress.clamp(0.0, 1.0);
+    let px = plot_left + (plot_right - plot_left) * progress.clamp(0.0, 1.0);
     painter.vline(
         px,
         rect.y_range(),

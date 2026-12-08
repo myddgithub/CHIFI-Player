@@ -408,10 +408,20 @@ fn watch_output_endpoints(tx: Sender<EngineCommand>) {
     }
 }
 
-type PrimeWait = Option<(
-    PathBuf,
-    Receiver<Result<(PathBuf, decoder::DecodedTrack), String>>,
-)>;
+/// A track whose first samples are already decoded. `stream` continues after that head.
+struct ReadyTrack {
+    path: PathBuf,
+    samples: Vec<f32>,
+    sample_rate: u32,
+    duration_secs: f64,
+    stream: Option<decoder::PcmStream>,
+}
+
+type PrimeWait = Option<(PathBuf, Receiver<Result<ReadyTrack, String>>)>;
+
+const PCM_HEAD_SECS: f64 = 1.5;
+const PCM_AHEAD_SECS: f64 = 8.0;
+const PAGE_SECS: f64 = 4.0;
 
 /// Reopen the shared stream on `preferred` and keep the current PCM position.
 /// Volume and EQ stay on the buffer. A sample-rate change redecodes that position.
@@ -426,8 +436,9 @@ fn retarget_output(
     preferred: Option<&str>,
     current_path: &Option<PathBuf>,
     duration: &mut f64,
-    primed_next: &mut Option<(PathBuf, decoder::DecodedTrack, Vec<WaveBin>, SpecGram)>,
+    primed_next: &mut Option<ReadyTrack>,
     prime_rx: &mut PrimeWait,
+    current_decode: &mut Option<decoder::PcmStream>,
     stall_ticks: &mut u32,
     stall_cursor: &mut usize,
     force_playing: bool,
@@ -472,6 +483,7 @@ fn retarget_output(
     if *pcm_sr != old_sr {
         *primed_next = None;
         *prime_rx = None;
+        *current_decode = None;
         if let Some(path) = current_path.clone() {
             snap.lock().status = "正在按新设备采样率重解码…".into();
             match decoder::decode_file(&path, *pcm_sr) {
@@ -482,6 +494,7 @@ fn retarget_output(
                     {
                         let mut b = buffer.lock();
                         b.samples = decoded.samples;
+                        b.input_done = true;
                         let max_c = b.samples.len().saturating_sub(2);
                         b.cursor = (frame * 2).min(max_c);
                         b.finished = false;
@@ -558,25 +571,24 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut current_path: Option<PathBuf> = None;
     let mut duration = 0.0f64;
     let mut dsd_direct = false;
-    let mut primed_next: Option<(PathBuf, decoder::DecodedTrack, Vec<WaveBin>, SpecGram)> = None;
+    let mut primed_next: Option<ReadyTrack> = None;
     let dop_buf = Arc::new(Mutex::new(DopShared::default()));
     let dop_running = Arc::new(AtomicBool::new(false));
     let mut native_dsd: Option<super::asio_dsd::NativeDsdSession> = None;
     let mut cast_target: Option<crate::cast::CastTarget> = None;
     let mut casting: Option<crate::cast::CastSession> = None;
     let mut asio_driver_cache: Option<Vec<dsd_out::AsioDriverInfo>> = None;
-    let mut pending_overview_spec = false;
-    let mut pending_waveform = false;
-    let mut live_spec_cache = SpecGram::empty();
-    let mut live_pitch_cache = PitchContour::empty();
+    let mut current_decode: Option<decoder::PcmStream> = None;
+    let mut prime_wait: Option<PathBuf> = None;
+    let mut seek_need: Option<usize> = None;
+    let mut auto_start = false;
+    let mut page_shown: Option<u64> = None;
+    let mut page_complete = false;
     let mut live_spectrum_cache: Vec<f32> = Vec::new();
     let mut live_spec_tick: u32 = 0;
     let mut tick: u64 = 0;
     // Background DSD/PCM prime — keeps the engine loop free for meters while next track converts.
-    let mut prime_rx: Option<(
-        PathBuf,
-        Receiver<Result<(PathBuf, decoder::DecodedTrack), String>>,
-    )> = None;
+    let mut prime_rx: PrimeWait = None;
 
     loop {
         // Block briefly so we are not a pure spin loop, but wake as soon as a cmd arrives.
@@ -659,6 +671,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     if matches!(m, PlaybackMode::Shuffle) {
                         primed_next = None;
                         prime_rx = None;
+                        prime_wait = None;
                     }
                 }
                 EngineCommand::SetDsdMode(m) => {
@@ -703,6 +716,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         &mut duration,
                         &mut primed_next,
                         &mut prime_rx,
+                        &mut current_decode,
                         &mut stall_ticks,
                         &mut stall_cursor,
                         false,
@@ -737,6 +751,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         &mut duration,
                         &mut primed_next,
                         &mut prime_rx,
+                        &mut current_decode,
                         &mut stall_ticks,
                         &mut stall_cursor,
                         false,
@@ -800,6 +815,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             &mut duration,
                             &mut primed_next,
                             &mut prime_rx,
+                            &mut current_decode,
                             &mut stall_ticks,
                             &mut stall_cursor,
                             false,
@@ -849,6 +865,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             &mut duration,
                             &mut primed_next,
                             &mut prime_rx,
+                            &mut current_decode,
                             &mut stall_ticks,
                             &mut stall_cursor,
                             force,
@@ -864,65 +881,29 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::DropPrime => {
                     primed_next = None;
                     prime_rx = None;
+                    prime_wait = None;
                 }
                 EngineCommand::PrimeNext(path) => {
-                    // Same-path prime is intentional for RepeatOne gapless loops.
-                    let already = primed_next
-                        .as_ref()
-                        .map(|(p, _, _, _)| p == &path)
-                        .unwrap_or(false)
-                        || prime_rx
-                            .as_ref()
-                            .map(|(p, _)| p == &path)
-                            .unwrap_or(false);
-                    if already {
-                        continue;
-                    }
-                    if dsd_direct {
-                        primed_next = None;
-                        prime_rx = None;
+                    // Held until the current track is far enough ahead, then only the
+                    // next track's first seconds are decoded (DSD still converts fully).
+                    let already = primed_next.as_ref().is_some_and(|p| p.path == path)
+                        || prime_rx.as_ref().is_some_and(|(p, _)| p == &path)
+                        || prime_wait.as_ref().is_some_and(|p| p == &path);
+                    if already || dsd_direct {
+                        if dsd_direct {
+                            primed_next = None;
+                            prime_rx = None;
+                            prime_wait = None;
+                        }
                         continue;
                     }
                     primed_next = None;
-                    let heavy = super::dsd::is_dsd_file(&path)
-                        || super::dsd::parse_sacd_path(&path).is_some();
-                    let native = decoder::probe_info(&path).map(|info| info.sample_rate).unwrap_or(0);
-                    let sr = super::exclusive_plan::prime_target_rate(
-                        prefer_exclusive,
-                        pcm_exclusive,
-                        pcm_sr,
-                        native,
-                    );
-                    if heavy {
-                        // DSD convert off the engine thread so meters stay live and
-                        // the next track is ready before the current one ends.
-                        let (tx, rx) = unbounded();
-                        let path_bg = path.clone();
-                        thread::Builder::new()
-                            .name("hifi-prime".into())
-                            .spawn(move || {
-                                let r = decoder::decode_file(&path_bg, sr)
-                                    .map(|decoded| (path_bg, decoded))
-                                    .map_err(|e| format!("{e:#}"));
-                                let _ = tx.send(r);
-                            })
-                            .ok();
-                        prime_rx = Some((path, rx));
-                    } else {
-                        prime_rx = None;
-                        match decoder::decode_file(&path, sr) {
-                            Ok(decoded) => {
-                                let wave = build_waveform(&decoded.samples, 512);
-                                primed_next = Some((path, decoded, wave, SpecGram::empty()));
-                            }
-                            Err(_) => {
-                                primed_next = None;
-                            }
-                        }
-                    }
+                    prime_rx = None;
+                    prime_wait = Some(path);
                 }
                 EngineCommand::Pause => {
                     lost_while_playing = false;
+                    auto_start = false;
                     if let Some(sess) = casting.as_mut() {
                         if let Err(e) = sess.pause() {
                             snap.lock().status = format!("渲染器暂停失败：{e:#}");
@@ -959,6 +940,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             d.finished = false;
                         }
                     } else {
+                        auto_start = true;
                         // Monitor sleep often drops HDMI/DP audio. cpal may or may not
                         // fire DeviceNotAvailable — on Windows always re-open shared
                         // WASAPI on resume so play is never a silent "playing" lie.
@@ -1011,6 +993,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                             {
                                                 let mut b = buffer.lock();
                                                 b.samples = decoded.samples;
+                                                b.input_done = true;
+                                                current_decode = None;
                                                 let max_c = b.samples.len().saturating_sub(2);
                                                 b.cursor = (frame * 2).min(max_c);
                                                 b.finished = false;
@@ -1031,11 +1015,12 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         }
                         let mut b = buffer.lock();
                         if !b.samples.is_empty() {
-                            if b.finished || b.cursor >= b.samples.len() {
+                            if b.finished || (b.input_done && b.cursor + 1 >= b.samples.len()) {
                                 b.cursor = 0;
                             }
                             b.playing = true;
                             b.finished = false;
+                            auto_start = true;
                             stall_ticks = 0;
                             stall_cursor = b.cursor;
                         }
@@ -1043,6 +1028,10 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
                 EngineCommand::Stop => {
                     lost_while_playing = false;
+                    auto_start = false;
+                    current_decode = None;
+                    prime_wait = None;
+                    seek_need = None;
                     primed_next = None;
                     native_dsd = None;
                     casting = None;
@@ -1098,12 +1087,20 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         d.cursor = (frame * 2).min(d.samples.len().saturating_sub(2));
                         d.finished = false;
                     } else {
+                        let idx = (secs.max(0.0) * target_sr as f64) as usize * 2;
                         let mut b = buffer.lock();
-                        let frame = (secs.max(0.0) * target_sr as f64) as usize;
-                        b.cursor = (frame * 2).min(b.samples.len().saturating_sub(2));
                         b.finished = false;
                         b.rate_frac = 0.0;
                         b.stretch.reset();
+                        if b.input_done || idx + 1 < b.samples.len() {
+                            let max_c = b.samples.len().saturating_sub(2);
+                            b.cursor = idx.min(max_c);
+                            seek_need = None;
+                        } else {
+                            b.cursor = b.samples.len() & !1;
+                            seek_need = Some(idx);
+                        }
+                        page_shown = None;
                     }
                 }
                 EngineCommand::LoadAndPlay(path) => {
@@ -1114,8 +1111,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     casting = None;
                     buffer.lock().playing = false;
                     dsd_direct = false;
-                    pending_overview_spec = false;
-                    pending_waveform = false;
+                    current_decode = None;
+                    seek_need = None;
+                    page_shown = None;
+                    page_complete = false;
+                    auto_start = false;
 
                     // Stop waiting on in-flight prime; the worker may still finish and
                     // populate the 88.2 kHz mid cache for a later decode.
@@ -1198,29 +1198,32 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
                     // Reuse a completed prime when it matches the stream we are keeping.
                     let reused = match primed_next.take() {
-                        Some((p, decoded, _, _))
-                            if p == path
-                                && decoded.sample_rate == pcm_sr
+                        Some(ready)
+                            if ready.path == path
+                                && ready.sample_rate == pcm_sr
                                 && output_open
                                 && !stream_dead
                                 && !shared_needs_reopen
                                 && !was_exclusive
                                 && (!prefer_exclusive || pcm_exclusive) =>
                         {
-                            Some(decoded)
+                            Some(ready)
                         }
                         _ => None,
                     };
                     let mut exclusive_fallback: Option<String> = None;
 
-                    if let Some(decoded) = reused {
-                        duration = decoded.duration_secs;
+                    if let Some(ready) = reused {
+                        duration = ready.duration_secs;
                         current_path = Some(path.clone());
                         target_sr = pcm_sr;
                         dsd_direct = false;
+                        current_decode = ready.stream;
+                        auto_start = true;
                         {
                             let mut b = buffer.lock();
-                            b.samples = decoded.samples;
+                            b.samples = ready.samples;
+                            b.input_done = current_decode.is_none();
                             b.cursor = 0;
                             b.playing = true;
                             b.finished = false;
@@ -1248,9 +1251,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             s.live_spectrogram = SpecGram::empty();
                             s.live_pitch = PitchContour::empty();
                             s.live_wave.clear();
+                            s.live_window_secs = 0.0;
                         }
-                        pending_waveform = true;
-                        pending_overview_spec = true;
                         continue;
                     }
 
@@ -1476,61 +1478,108 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         target_sr = pcm_sr;
                     }
 
-                    match decoder::decode_file(&path, pcm_sr) {
-                        Ok(decoded) => {
-                            duration = decoded.duration_secs;
-                            current_path = Some(path.clone());
-                            target_sr = pcm_sr;
-                            dsd_direct = false;
-                            // Start audio immediately — defer full-track waveform/spectrogram
-                            // (O(n) over DSD→PCM buffers can take seconds on Mac).
-                            {
-                                let mut b = buffer.lock();
-                                b.samples = decoded.samples;
-                                b.cursor = 0;
-                                b.playing = true;
-                                b.finished = false;
-                                b.rate_frac = 0.0;
-                                b.stretch.reset();
-                            }
-                            {
-                                let mut s = snap.lock();
-                                s.path = Some(path);
-                                s.duration_secs = duration;
-                                s.sample_rate = pcm_sr;
-                                s.error = None;
-                                s.dsd_direct = false;
-                                s.finished = false;
-                                s.playing = true;
-                                s.status = pcm_play_status(
+                    if is_dsd {
+                        match decoder::decode_file(&path, pcm_sr) {
+                            Ok(decoded) => {
+                                duration = decoded.duration_secs;
+                                current_path = Some(path.clone());
+                                target_sr = pcm_sr;
+                                dsd_direct = false;
+                                auto_start = true;
+                                {
+                                    let mut b = buffer.lock();
+                                    b.samples = decoded.samples;
+                                    b.input_done = true;
+                                    b.cursor = 0;
+                                    b.playing = true;
+                                    b.finished = false;
+                                    b.rate_frac = 0.0;
+                                    b.stretch.reset();
+                                }
+                                publish_started(
+                                    &snap,
+                                    &path,
+                                    duration,
+                                    pcm_sr,
                                     pcm_exclusive,
                                     prefer_exclusive,
-                                    pcm_sr,
                                     exclusive_fallback.as_deref(),
+                                    mode,
                                 );
-                                s.mode = mode;
-                                s.waveform.clear();
-                                s.spectrogram = SpecGram::empty();
-                            s.pitch = PitchContour::empty();
-                                s.live_spectrogram = SpecGram::empty();
-                            s.live_pitch = PitchContour::empty();
-                                s.live_wave.clear();
+                                elog(&format!("playing ok dur={duration:.2}s sr={pcm_sr}"));
                             }
-                            elog(&format!("playing ok dur={duration:.2}s sr={pcm_sr}"));
-                            pending_waveform = true;
-                            pending_overview_spec = true;
+                            Err(e) => publish_decode_error(&snap, &e),
                         }
-                        Err(e) => {
-                            elog(&format!("decode error: {e:#}"));
-                            let mut s = snap.lock();
-                            s.error = Some(format!("{e:#}"));
-                            s.status = "decode error".into();
-                            s.waveform.clear();
-                            s.spectrogram = SpecGram::empty();
-                            s.pitch = PitchContour::empty();
-                            s.live_spectrogram = SpecGram::empty();
-                            s.live_pitch = PitchContour::empty();
-                            s.dsd_direct = false;
+                    } else {
+                        match decoder::PcmStream::open(&path, pcm_sr) {
+                            Ok(stream) => {
+                                duration = stream.duration_secs();
+                                if duration <= 0.0 {
+                                    duration = 1.0;
+                                }
+                                current_path = Some(path.clone());
+                                target_sr = pcm_sr;
+                                dsd_direct = false;
+                                current_decode = Some(stream);
+                                auto_start = true;
+                                {
+                                    let mut b = buffer.lock();
+                                    b.samples.clear();
+                                    b.input_done = false;
+                                    b.cursor = 0;
+                                    b.playing = false;
+                                    b.finished = false;
+                                    b.rate_frac = 0.0;
+                                    b.stretch.reset();
+                                }
+                                {
+                                    let mut s = snap.lock();
+                                    s.path = Some(path.clone());
+                                    s.duration_secs = duration;
+                                    s.sample_rate = pcm_sr;
+                                    s.error = None;
+                                    s.dsd_direct = false;
+                                    s.finished = false;
+                                    s.playing = false;
+                                    s.status = format!("decoding {name}…");
+                                    s.mode = mode;
+                                    clear_viz(&mut s);
+                                }
+                                for _ in 0..8 {
+                                    pump_pcm(
+                                        &mut current_decode,
+                                        &buffer,
+                                        pcm_sr,
+                                        auto_start,
+                                        &mut seek_need,
+                                    );
+                                    if buffer.lock().playing || current_decode.is_none() {
+                                        break;
+                                    }
+                                }
+                                if duration < 1.0 {
+                                    let frames = buffer.lock().samples.len() / 2;
+                                    let heard = frames as f64 / pcm_sr.max(1) as f64;
+                                    if heard > duration {
+                                        duration = heard;
+                                    }
+                                }
+                                let playing_now = buffer.lock().playing;
+                                if playing_now {
+                                    let mut s = snap.lock();
+                                    s.playing = true;
+                                    s.status = pcm_play_status(
+                                        pcm_exclusive,
+                                        prefer_exclusive,
+                                        pcm_sr,
+                                        exclusive_fallback.as_deref(),
+                                    );
+                                }
+                                elog(&format!(
+                                    "playing head dur={duration:.2}s sr={pcm_sr} started={playing_now}"
+                                ));
+                            }
+                            Err(e) => publish_decode_error(&snap, &e),
                         }
                     }
                 }
@@ -1555,7 +1604,15 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     b.samples.is_empty(),
                 )
             };
-            let stalled = if playing_buf && !finished_buf && !empty {
+            let waiting_decode = {
+                let b = buffer.lock();
+                b.playing && !b.input_done && b.cursor + 1 >= b.samples.len()
+            };
+            let stalled = if waiting_decode {
+                stall_cursor = cursor_now;
+                stall_ticks = 0;
+                false
+            } else if playing_buf && !finished_buf && !empty {
                 if cursor_now == stall_cursor {
                     stall_ticks = stall_ticks.saturating_add(1);
                 } else {
@@ -1683,15 +1740,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     s.status = "finished".into();
                 }
             } else {
-                // Collect finished background primes without blocking the meter tick.
+                // Collect a finished head (or a full DSD convert) without blocking.
                 if let Some((path_pending, rx)) = prime_rx.take() {
                     match rx.try_recv() {
-                        Ok(Ok((path, decoded))) => {
-                            let wave = {
-                                let slim = subsample_stereo_for_wave(&decoded.samples, 256_000);
-                                build_waveform(&slim, 512)
-                            };
-                            primed_next = Some((path, decoded, wave, SpecGram::empty()));
+                        Ok(Ok(ready)) => {
+                            primed_next = Some(ready);
                             elog("prime ready");
                         }
                         Ok(Err(e)) => {
@@ -1713,9 +1766,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 // idle tick (finished == false), so LoadAndPlay sits forever in the queue.
                 let finished_now = buffer.lock().finished;
                 if finished_now {
-                    if let Some((path, decoded, wave, spec)) = primed_next.take() {
-                        if pcm_exclusive && decoded.sample_rate != pcm_sr {
-                            let want = decoded.sample_rate;
+                    if let Some(ready) = primed_next.take() {
+                        if pcm_exclusive && ready.sample_rate != pcm_sr {
+                            let want = ready.sample_rate;
                             if open_for_pcm(
                                 &output_worker,
                                 &buffer,
@@ -1732,61 +1785,59 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 elog("gapless exclusive reopen failed");
                                 continue;
                             }
-                            let decoded = if decoded.sample_rate == pcm_sr {
-                                decoded
-                            } else {
-                                match decoder::decode_file(&path, pcm_sr) {
-                                    Ok(decoded) => decoded,
-                                    Err(e) => {
-                                        elog(&format!("gapless redecode: {e:#}"));
-                                        continue;
-                                    }
-                                }
-                            };
-                            duration = decoded.duration_secs;
-                            current_path = Some(path.clone());
-                            target_sr = pcm_sr;
-                            dsd_direct = false;
+                        }
+                        let path = ready.path.clone();
+                        if ready.sample_rate == pcm_sr {
+                            duration = ready.duration_secs.max(0.001);
+                            current_decode = ready.stream;
                             {
                                 let mut b = buffer.lock();
-                                b.samples = decoded.samples;
+                                b.samples = ready.samples;
+                                b.input_done = current_decode.is_none();
                                 b.cursor = 0;
                                 b.playing = true;
                                 b.finished = false;
                                 b.stretch.reset();
+                                b.rate_frac = 0.0;
                             }
-                            let mut s = snap.lock();
-                            s.path = Some(path);
-                            s.duration_secs = duration;
-                            s.sample_rate = pcm_sr;
-                            s.error = None;
-                            s.dsd_direct = false;
-                            s.finished = false;
-                            s.gapless_armed = false;
-                            s.status = pcm_play_status(pcm_exclusive, prefer_exclusive, pcm_sr, None);
-                            s.mode = mode;
-                            s.waveform.clear();
-                            s.spectrogram = SpecGram::empty();
-                            s.pitch = PitchContour::empty();
-                            s.live_spectrogram = SpecGram::empty();
-                            s.live_pitch = PitchContour::empty();
-                            s.live_spectrum.clear();
-                            pending_overview_spec = true;
-                            pending_waveform = true;
-                            continue;
+                        } else {
+                            match decoder::PcmStream::open(&path, pcm_sr) {
+                                Ok(stream) => {
+                                    duration = stream.duration_secs().max(0.001);
+                                    current_decode = Some(stream);
+                                    let mut b = buffer.lock();
+                                    b.samples.clear();
+                                    b.input_done = false;
+                                    b.cursor = 0;
+                                    b.playing = false;
+                                    b.finished = false;
+                                    b.stretch.reset();
+                                }
+                                Err(e) => {
+                                    elog(&format!("gapless redecode: {e:#}"));
+                                    continue;
+                                }
+                            }
+                            for _ in 0..8 {
+                                pump_pcm(
+                                    &mut current_decode,
+                                    &buffer,
+                                    pcm_sr,
+                                    true,
+                                    &mut seek_need,
+                                );
+                                if buffer.lock().playing || current_decode.is_none() {
+                                    break;
+                                }
+                            }
                         }
-                        duration = decoded.duration_secs;
                         current_path = Some(path.clone());
                         target_sr = pcm_sr;
                         dsd_direct = false;
-                        {
-                            let mut b = buffer.lock();
-                            b.samples = decoded.samples;
-                            b.cursor = 0;
-                            b.playing = true;
-                            b.finished = false;
-                            b.stretch.reset();
-                        }
+                        auto_start = true;
+                        page_shown = None;
+                        page_complete = false;
+                        seek_need = None;
                         let mut s = snap.lock();
                         s.path = Some(path);
                         s.duration_secs = duration;
@@ -1794,6 +1845,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         s.error = None;
                         s.dsd_direct = false;
                         s.finished = false;
+                        s.playing = buffer.lock().playing;
                         s.gapless_armed = false;
                         s.status = if pcm_exclusive {
                             pcm_play_status(true, true, pcm_sr, None)
@@ -1801,21 +1853,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             "playing · gapless".into()
                         };
                         s.mode = mode;
-                        s.waveform = wave;
-                        s.spectrogram = spec;
-                        s.pitch = PitchContour::empty();
-                        s.live_spectrogram = SpecGram::empty();
-                        s.live_pitch = PitchContour::empty();
-                        s.live_spectrum.clear();
-                        pending_overview_spec = true;
-                        pending_waveform = s.waveform.is_empty();
+                        clear_viz(&mut s);
                         continue;
                     }
                 }
-                // Snapshot meter inputs under a short lock, then run FFT outside it so
-                // the CoreAudio/WASAPI callback is not stalled (Mac DSF stutter root cause).
-                const LIVE_WINDOW_SECS: f64 = 4.0;
-                const LIVE_BINS: usize = 384;
+                // Meters and the short spectrum only. The 4 s page is built separately.
                 let (
                     playing_now,
                     finished_ui,
@@ -1825,40 +1867,24 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     peak_r,
                     rms_l,
                     rms_r,
-                    live,
-                    win_start,
-                    win_secs,
-                    mono_long,
                     mono_short,
                 ) = {
                     let b = buffer.lock();
-                    let pos = (b.cursor as f64 / 2.0) / target_sr as f64;
-                    let (live, win_start, win_secs) = if b.playing && !b.samples.is_empty() {
-                        extract_live_window(
-                            &b.samples,
-                            b.cursor,
-                            target_sr,
-                            LIVE_WINDOW_SECS,
-                            LIVE_BINS,
-                        )
-                    } else {
-                        (Vec::new(), 0.0, LIVE_WINDOW_SECS)
-                    };
+                    let pos = (b.cursor as f64 / 2.0) / target_sr.max(1) as f64;
                     live_spec_tick = live_spec_tick.wrapping_add(1);
-                    let need_long = b.playing && !b.samples.is_empty() && live_spec_tick % 5 == 0;
-                    let need_short = b.playing && !b.samples.is_empty();
-                    let mono_long = if need_long {
-                        Some(extract_live_mono(
-                            &b.samples,
-                            b.cursor,
-                            target_sr,
-                            LIVE_WINDOW_SECS,
-                        ).0)
-                    } else {
-                        None
-                    };
-                    let mono_short = if need_short {
-                        Some(extract_live_mono(&b.samples, b.cursor, target_sr, 0.046).0)
+                    let mono_short = if b.playing
+                        && !b.samples.is_empty()
+                        && live_spec_tick % 2 == 0
+                    {
+                        Some(
+                            extract_live_mono(
+                                &b.samples,
+                                b.cursor,
+                                target_sr,
+                                spectrogram::LIVE_SPECTRUM_SECS,
+                            )
+                            .0,
+                        )
                     } else {
                         None
                     };
@@ -1871,26 +1897,13 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         b.dsp.peak_r,
                         b.dsp.rms_l,
                         b.dsp.rms_r,
-                        live,
-                        win_start,
-                        win_secs,
-                        mono_long,
                         mono_short,
                     )
                 };
-                if let Some(mono) = mono_long {
-                    live_spec_cache = spectrogram::build_from_mono(&mono, 320, 128);
-                    live_pitch_cache = pitch::contour_from_mono(&mono, target_sr, 256);
-                }
                 if let Some(mono) = mono_short {
-                    live_spectrum_cache = spectrogram::spectrum_bars_from_mono(&mono, 96);
-                } else {
-                    live_spec_cache = SpecGram::empty();
-                    live_pitch_cache = PitchContour::empty();
-                    live_spectrum_cache.clear();
+                    let bars = spectrogram::spectrum_bars_from_mono(&mono, 96);
+                    smooth_bars(&mut live_spectrum_cache, &bars);
                 }
-                let live_spec = live_spec_cache.clone();
-                let live_pitch = live_pitch_cache.clone();
                 let live_spectrum = live_spectrum_cache.clone();
                 let mut s = snap.lock();
                 s.playing = playing_now;
@@ -1910,16 +1923,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     s.rms_l = 0.0;
                     s.rms_r = 0.0;
                 }
-                let prime_pending = prime_rx.is_some();
+                let prime_pending = prime_rx.is_some() || prime_wait.is_some();
                 s.mode = mode;
                 s.dsd_direct = false;
-                s.live_wave = live;
-                s.live_spectrogram = live_spec;
-                s.live_pitch = live_pitch;
                 s.live_spectrum = live_spectrum;
-                s.live_window_start = win_start;
-                s.live_window_secs = win_secs;
-                // Armed when ready OR still converting — UI must not LoadAndPlay over it.
+                // Armed while a head is ready, decoding, or waiting for spare CPU.
                 s.gapless_armed = primed_next.is_some() || prime_pending;
                 if finished_ui {
                     if primed_next.is_some() {
@@ -1946,96 +1954,302 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             prime_rx = None;
         }
 
-        // Deferred full-track waveform — subsample under a short lock, build outside.
-        if pending_waveform && !dsd_direct {
-            pending_waveform = false;
-            let slim = {
-                let b = buffer.lock();
-                subsample_stereo_for_wave(&b.samples, 256_000)
-            };
-            if !slim.is_empty() {
-                snap.lock().waveform = build_waveform(&slim, 512);
-            }
-        }
-
-        // Build overview spectrogram / pitch only after playback has already started.
-        if pending_overview_spec && !dsd_direct {
-            pending_overview_spec = false;
-            let (mono, pitch_stereo, pitch_sr) = {
-                let b = buffer.lock();
-                let mono = subsample_mono_overview(&b.samples, 48_000);
-                // Decimate toward ~16 kHz so F0 windows stay valid without cloning
-                // the full hi-res buffer under the audio lock.
-                let (stereo, sr) = decimate_stereo_for_pitch(&b.samples, target_sr.max(1), 16_000);
-                (mono, stereo, sr)
-            };
-            if mono.len() > 32 {
-                let spec = spectrogram::build_from_mono(&mono, 320, 96);
-                snap.lock().spectrogram = spec;
-            }
-            if pitch_stereo.len() > 128 {
-                let contour = pitch::contour_from_stereo_overview(&pitch_stereo, pitch_sr, 320);
-                snap.lock().pitch = contour;
-            }
+        if !dsd_direct {
+            pump_pcm(
+                &mut current_decode,
+                &buffer,
+                target_sr,
+                auto_start,
+                &mut seek_need,
+            );
+            maybe_start_prime(
+                &mut prime_wait,
+                &mut prime_rx,
+                &buffer,
+                &current_decode,
+                duration,
+                prefer_exclusive,
+                pcm_exclusive,
+                pcm_sr,
+            );
+            publish_page(
+                &buffer,
+                &snap,
+                target_sr,
+                duration,
+                &mut page_shown,
+                &mut page_complete,
+            );
         }
     }
 }
 
-/// Keep stereo interleaved but cap frame count so waveform build stays off the audio lock.
-fn subsample_stereo_for_wave(samples: &[f32], max_frames: usize) -> Vec<f32> {
-    let frames = samples.len() / 2;
-    if frames == 0 || max_frames == 0 {
-        return Vec::new();
-    }
-    if frames <= max_frames {
-        return samples.to_vec();
-    }
-    let step = (frames / max_frames).max(1);
-    let mut out = Vec::with_capacity((frames / step) * 2 + 2);
-    let mut i = 0usize;
-    while i < frames {
-        out.push(samples[i * 2]);
-        out.push(samples[i * 2 + 1]);
-        i += step;
-    }
-    out
+fn clear_viz(s: &mut PlayerSnapshot) {
+    s.waveform.clear();
+    s.spectrogram = SpecGram::empty();
+    s.pitch = PitchContour::empty();
+    s.live_wave.clear();
+    s.live_spectrogram = SpecGram::empty();
+    s.live_pitch = PitchContour::empty();
+    s.live_spectrum.clear();
+    s.live_window_start = 0.0;
+    s.live_window_secs = 0.0;
 }
 
-/// Decimate interleaved stereo toward `target_sr` (keeps pitch analysis tractable).
-fn decimate_stereo_for_pitch(samples: &[f32], src_sr: u32, target_sr: u32) -> (Vec<f32>, u32) {
-    let frames = samples.len() / 2;
-    if frames == 0 || src_sr == 0 {
-        return (Vec::new(), target_sr.max(1));
-    }
-    let step = (src_sr / target_sr.max(1)).max(1) as usize;
-    let out_sr = (src_sr / step as u32).max(1);
-    let mut out = Vec::with_capacity((frames / step + 1) * 2);
-    let mut i = 0usize;
-    while i < frames {
-        out.push(samples[i * 2]);
-        out.push(samples[i * 2 + 1]);
-        i += step;
-    }
-    (out, out_sr)
+fn publish_started(
+    snap: &Arc<Mutex<PlayerSnapshot>>,
+    path: &std::path::Path,
+    duration: f64,
+    pcm_sr: u32,
+    pcm_exclusive: bool,
+    prefer_exclusive: bool,
+    fallback: Option<&str>,
+    mode: PlaybackMode,
+) {
+    let mut s = snap.lock();
+    s.path = Some(path.to_path_buf());
+    s.duration_secs = duration;
+    s.sample_rate = pcm_sr;
+    s.error = None;
+    s.dsd_direct = false;
+    s.finished = false;
+    s.playing = true;
+    s.status = pcm_play_status(pcm_exclusive, prefer_exclusive, pcm_sr, fallback);
+    s.mode = mode;
+    clear_viz(&mut s);
 }
 
-/// Down-mix stereo PCM to ≤`max_frames` mono samples for a cheap overview spectrogram.
-fn subsample_mono_overview(samples: &[f32], max_frames: usize) -> Vec<f32> {
-    let frames = samples.len() / 2;
-    if frames == 0 || max_frames == 0 {
-        return Vec::new();
-    }
-    let step = (frames / max_frames).max(1);
-    let mut out = Vec::with_capacity((frames / step) + 1);
-    let mut i = 0usize;
-    while i < frames {
-        out.push((samples[i * 2] + samples[i * 2 + 1]) * 0.5);
-        i += step;
-    }
-    out
+fn publish_decode_error(snap: &Arc<Mutex<PlayerSnapshot>>, err: &anyhow::Error) {
+    elog(&format!("decode error: {err:#}"));
+    let mut s = snap.lock();
+    s.error = Some(format!("{err:#}"));
+    s.status = "decode error".into();
+    s.dsd_direct = false;
+    clear_viz(&mut s);
 }
 
-/// Mono slice of the live window (for spectrogram), same framing as `extract_live_window`.
+fn smooth_bars(prev: &mut Vec<f32>, next: &[f32]) {
+    if prev.len() != next.len() {
+        *prev = next.to_vec();
+        return;
+    }
+    for (p, n) in prev.iter_mut().zip(next) {
+        let a = if *n >= *p { 0.55 } else { 0.18 };
+        *p += (*n - *p) * a;
+    }
+}
+
+fn pump_pcm(
+    decode: &mut Option<decoder::PcmStream>,
+    buffer: &Arc<Mutex<SharedBuffer>>,
+    sr: u32,
+    auto_start: bool,
+    seek_need: &mut Option<usize>,
+) {
+    let Some(stream) = decode.as_mut() else {
+        return;
+    };
+    let sr_f = sr.max(1) as f64;
+    let (decoded_frames, cursor_frames) = {
+        let b = buffer.lock();
+        (b.samples.len() / 2, b.cursor / 2)
+    };
+    let ahead = decoded_frames.saturating_sub(cursor_frames) as f64 / sr_f;
+    let budget = if seek_need.is_some() || ahead < 2.0 {
+        48_000usize
+    } else if ahead < PCM_AHEAD_SECS {
+        16_384
+    } else {
+        0
+    };
+    let mut failed = false;
+    let mut left = budget;
+    while left > 0 && !stream.is_eof() {
+        let n = left.min(8192);
+        match stream.pull(n) {
+            Ok(chunk) if chunk.is_empty() => break,
+            Ok(chunk) => {
+                left = left.saturating_sub(chunk.len() / 2);
+                buffer.lock().samples.extend_from_slice(&chunk);
+            }
+            Err(e) => {
+                elog(&format!("stream decode: {e:#}"));
+                failed = true;
+                break;
+            }
+        }
+    }
+    let eof = failed || stream.is_eof();
+    if eof {
+        *decode = None;
+    }
+    let mut b = buffer.lock();
+    if eof {
+        b.input_done = true;
+    }
+    if let Some(idx) = *seek_need {
+        if b.samples.len() > idx || b.input_done {
+            let max_c = b.samples.len().saturating_sub(2);
+            b.cursor = idx.min(max_c);
+            b.finished = false;
+            b.rate_frac = 0.0;
+            b.stretch.reset();
+            *seek_need = None;
+            if auto_start && !b.samples.is_empty() {
+                b.playing = true;
+            }
+        }
+    } else if auto_start && !b.playing && !b.finished {
+        let frames = b.samples.len() / 2;
+        let enough = frames as f64 >= PCM_HEAD_SECS * sr_f || b.input_done;
+        if enough && frames > 0 {
+            b.playing = true;
+        }
+    }
+}
+
+fn maybe_start_prime(
+    prime_wait: &mut Option<PathBuf>,
+    prime_rx: &mut PrimeWait,
+    buffer: &Arc<Mutex<SharedBuffer>>,
+    current_decode: &Option<decoder::PcmStream>,
+    duration: f64,
+    prefer_exclusive: bool,
+    pcm_exclusive: bool,
+    pcm_sr: u32,
+) {
+    if prime_rx.is_some() || prime_wait.is_none() {
+        return;
+    }
+    let (ahead, pos) = {
+        let b = buffer.lock();
+        let sr = pcm_sr.max(1) as f64;
+        let decoded = b.samples.len() as f64 / 2.0 / sr;
+        let played = b.cursor as f64 / 2.0 / sr;
+        (decoded - played, played)
+    };
+    let remaining = (duration - pos).max(0.0);
+    let idle = current_decode.is_none();
+    if !(idle || ahead >= PCM_AHEAD_SECS || remaining < 6.0) {
+        return;
+    }
+    let Some(path) = prime_wait.take() else {
+        return;
+    };
+    let native = decoder::probe_info(&path)
+        .map(|info| info.sample_rate)
+        .unwrap_or(0);
+    let sr = super::exclusive_plan::prime_target_rate(
+        prefer_exclusive,
+        pcm_exclusive,
+        pcm_sr,
+        native,
+    );
+    let (tx, rx) = unbounded();
+    let path_bg = path.clone();
+    thread::Builder::new()
+        .name("hifi-prime".into())
+        .spawn(move || {
+            let _ = tx.send(prime_track(path_bg, sr));
+        })
+        .ok();
+    *prime_rx = Some((path, rx));
+}
+
+fn prime_track(path: PathBuf, sr: u32) -> Result<ReadyTrack, String> {
+    let heavy =
+        super::dsd::is_dsd_file(&path) || super::dsd::parse_sacd_path(&path).is_some();
+    if heavy {
+        let decoded = decoder::decode_file(&path, sr).map_err(|e| format!("{e:#}"))?;
+        return Ok(ReadyTrack {
+            path,
+            sample_rate: decoded.sample_rate,
+            duration_secs: decoded.duration_secs,
+            samples: decoded.samples,
+            stream: None,
+        });
+    }
+    let mut stream = decoder::PcmStream::open(&path, sr).map_err(|e| format!("{e:#}"))?;
+    let rate = stream.sample_rate();
+    let duration_secs = stream.duration_secs();
+    let want = ((2.0 * rate as f64).round() as usize).max(1);
+    let mut samples = Vec::new();
+    while !stream.is_eof() && samples.len() / 2 < want {
+        let chunk = stream.pull(8192).map_err(|e| format!("{e:#}"))?;
+        if chunk.is_empty() {
+            break;
+        }
+        samples.extend_from_slice(&chunk);
+    }
+    let stream = if stream.is_eof() { None } else { Some(stream) };
+    Ok(ReadyTrack {
+        path,
+        samples,
+        sample_rate: rate,
+        duration_secs,
+        stream,
+    })
+}
+
+fn publish_page(
+    buffer: &Arc<Mutex<SharedBuffer>>,
+    snap: &Arc<Mutex<PlayerSnapshot>>,
+    sr: u32,
+    duration: f64,
+    shown: &mut Option<u64>,
+    complete: &mut bool,
+) {
+    if sr == 0 || duration <= 0.0 {
+        return;
+    }
+    let (slice, page_start, page_secs) = {
+        let b = buffer.lock();
+        let frames = b.samples.len() / 2;
+        if frames == 0 {
+            return;
+        }
+        let pos = (b.cursor as f64 / 2.0) / sr as f64;
+        let page = if pos <= 0.0 {
+            0
+        } else {
+            (pos / PAGE_SECS) as u64
+        };
+        let page_start = page as f64 * PAGE_SECS;
+        let page_end = (page_start + PAGE_SECS).min(duration.max(page_start + 0.05));
+        let page_secs = (page_end - page_start).max(0.05);
+        let start_f = (page_start * sr as f64) as usize;
+        let end_f = ((page_end * sr as f64) as usize).max(start_f + 1);
+        if frames <= start_f {
+            return;
+        }
+        let have_end = frames >= end_f || b.input_done;
+        if *shown == Some(page) && (*complete || !have_end) {
+            return;
+        }
+        let take = end_f.min(frames);
+        let slice = b.samples[start_f * 2..take * 2].to_vec();
+        *shown = Some(page);
+        *complete = have_end;
+        (slice, page_start, page_secs)
+    };
+    let wave = build_waveform(&slice, 384);
+    let mut mono = Vec::with_capacity(slice.len() / 2);
+    let mut i = 0;
+    while i + 1 < slice.len() {
+        mono.push((slice[i] + slice[i + 1]) * 0.5);
+        i += 2;
+    }
+    let spec = spectrogram::build_from_mono(&mono, 160, 96, sr);
+    let contour = pitch::contour_from_mono(&mono, sr, 96);
+    let mut s = snap.lock();
+    s.live_wave = wave;
+    s.live_spectrogram = spec;
+    s.live_pitch = contour;
+    s.live_window_start = page_start;
+    s.live_window_secs = page_secs;
+}
+
+/// Mono slice centered on the play cursor, for the live spectrum bars.
 fn extract_live_mono(
     samples: &[f32],
     cursor: usize,
@@ -2062,51 +2276,6 @@ fn extract_live_mono(
     (mono, win_start, win_secs)
 }
 
-/// Multi-second stereo envelope around the play cursor (classic WAV-style columns).
-fn extract_live_window(
-    samples: &[f32],
-    cursor: usize,
-    sample_rate: u32,
-    window_secs: f64,
-    bins: usize,
-) -> (Vec<WaveBin>, f64, f64) {
-    let frames = samples.len() / 2;
-    let sr = sample_rate.max(1) as f64;
-    let win_frames = ((window_secs * sr).round() as usize).max(bins).min(frames.max(1));
-    let win_secs = win_frames as f64 / sr;
-    if frames == 0 || bins == 0 {
-        return (Vec::new(), 0.0, win_secs);
-    }
-    let cur_frame = (cursor / 2).min(frames.saturating_sub(1));
-    let half = win_frames / 2;
-    let start = cur_frame.saturating_sub(half);
-    let end = (start + win_frames).min(frames);
-    let start = end.saturating_sub(win_frames);
-    let win_start = start as f64 / sr;
-    let span = (end - start).max(1);
-    let mut out = vec![WaveBin::default(); bins];
-    for (i, bin) in out.iter_mut().enumerate() {
-        let f0 = start + i * span / bins;
-        let f1 = (start + (i + 1) * span / bins).max(f0 + 1).min(frames);
-        let mut l_mn = 0.0f32;
-        let mut l_mx = 0.0f32;
-        let mut r_mn = 0.0f32;
-        let mut r_mx = 0.0f32;
-        for f in f0..f1 {
-            let l = samples[f * 2];
-            let r = samples[f * 2 + 1];
-            l_mn = l_mn.min(l);
-            l_mx = l_mx.max(l);
-            r_mn = r_mn.min(r);
-            r_mx = r_mx.max(r);
-        }
-        bin.l_min = (l_mn * 1.25).clamp(-1.0, 1.0);
-        bin.l_max = (l_mx * 1.25).clamp(-1.0, 1.0);
-        bin.r_min = (r_mn * 1.25).clamp(-1.0, 1.0);
-        bin.r_max = (r_mx * 1.25).clamp(-1.0, 1.0);
-    }
-    (out, win_start, win_secs)
-}
 
 /// Downsample interleaved stereo f32 into `bins` L/R min/max columns.
 fn build_waveform(samples: &[f32], bins: usize) -> Vec<WaveBin> {

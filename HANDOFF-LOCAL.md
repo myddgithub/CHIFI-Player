@@ -52,7 +52,7 @@ git pull
 
 ## C 档
 
-当前是 0.2.9：播放器名 CHIFI Player。此前为 Exclusive PCM、立体声 DoP、ASIO 1-bit 主机（日常包不链接）、UPnP 渲染器推送 / Chromecast、CUE 分轨、收听配置，以及蓝牙音箱保持共享。立项说明在 `设计说明.txt`。
+当前是 0.2.12：播放器名 CHIFI Player。在 0.2.9 改名之上，接上音高图、4 秒分页和普通音频边解边播。此前为 Exclusive PCM、立体声 DoP、ASIO 1-bit 主机（日常包不链接）、UPnP 渲染器推送 / Chromecast、CUE 分轨、收听配置，以及蓝牙音箱保持共享。立项说明在 `设计说明.txt`。
 C 档五项都已落地。资料库目录没有改。
 
 分支：`cursor/hifi-player-macos-cfd3` · PR #3

@@ -1,5 +1,12 @@
 //! Lightweight STFT spectrogram for the UI (no external FFT crate).
 
+/// Log-frequency curve of the spectrogram rows (row 0 = low).
+pub const SPECTROGRAM_CURVE: f32 = 1.25;
+/// Log-frequency curve of the live spectrum bars (left = low).
+pub const SPECTRUM_CURVE: f32 = 1.35;
+/// Analysis length of the live bar spectrum. Must match the engine window.
+pub const LIVE_SPECTRUM_SECS: f64 = 0.046;
+
 /// Time × frequency heatmap, magnitudes normalized to `[0, 1]`.
 #[derive(Clone, Debug, Default)]
 pub struct SpecGram {
@@ -7,6 +14,9 @@ pub struct SpecGram {
     pub rows: usize,
     /// Column-major: `data[col * rows + row]`. Row 0 = lowest frequency (drawn at bottom).
     pub data: Vec<f32>,
+    /// Sample rate of the PCM that was transformed. `0` if the axis is unknown.
+    pub sample_rate: u32,
+    pub fft_n: usize,
 }
 
 impl SpecGram {
@@ -23,7 +33,7 @@ impl SpecGram {
 }
 
 /// Build a spectrogram from interleaved stereo f32 samples (mono mix).
-pub fn build_from_stereo(samples: &[f32], cols: usize, rows: usize) -> SpecGram {
+pub fn build_from_stereo(samples: &[f32], cols: usize, rows: usize, sample_rate: u32) -> SpecGram {
     if samples.len() < 4 || cols == 0 || rows == 0 {
         return SpecGram::empty();
     }
@@ -32,11 +42,11 @@ pub fn build_from_stereo(samples: &[f32], cols: usize, rows: usize) -> SpecGram 
     for i in 0..frames {
         mono.push((samples[i * 2] + samples[i * 2 + 1]) * 0.5);
     }
-    build_from_mono(&mono, cols, rows)
+    build_from_mono(&mono, cols, rows, sample_rate)
 }
 
 /// Spectrogram for a contiguous mono slice (e.g. live window).
-pub fn build_from_mono(mono: &[f32], cols: usize, rows: usize) -> SpecGram {
+pub fn build_from_mono(mono: &[f32], cols: usize, rows: usize, sample_rate: u32) -> SpecGram {
     if mono.len() < 32 || cols == 0 || rows == 0 {
         return SpecGram::empty();
     }
@@ -49,7 +59,7 @@ pub fn build_from_mono(mono: &[f32], cols: usize, rows: usize) -> SpecGram {
 
     // Milder log curve (1.25) spreads high-frequency rows for hi-res material;
     // absolute dB mapping (no per-frame peak stretch) keeps headroom so it is not all red.
-    const FREQ_CURVE: f32 = 1.25;
+    const FREQ_CURVE: f32 = SPECTROGRAM_CURVE;
     const DB_FLOOR: f32 = -90.0;
     const DB_RANGE: f32 = 90.0;
 
@@ -97,7 +107,34 @@ pub fn build_from_mono(mono: &[f32], cols: usize, rows: usize) -> SpecGram {
         cols,
         rows,
         data: mags,
+        sample_rate,
+        fft_n,
     }
+}
+
+/// FFT size the live bar spectrum uses for a buffer of `sample_count` frames.
+pub fn spectrum_fft_n(sample_count: usize) -> usize {
+    next_pow2(sample_count.min(4096).max(512))
+}
+
+/// FFT size matching [`LIVE_SPECTRUM_SECS`] at `sample_rate`.
+pub fn live_spectrum_fft_n(sample_rate: u32) -> usize {
+    let n = ((LIVE_SPECTRUM_SECS * sample_rate.max(1) as f64).round() as usize).max(64);
+    spectrum_fft_n(n)
+}
+
+/// Normalized position `t` in 0..1 (0 = low) for `hz` on a log-frequency axis.
+/// `None` when the tone sits outside the bins that were drawn.
+pub fn log_freq_t(hz: f32, sample_rate: u32, fft_n: usize, curve: f32) -> Option<f32> {
+    if sample_rate == 0 || fft_n < 4 || hz <= 0.0 || curve <= 0.0 {
+        return None;
+    }
+    let bins = (fft_n / 2).saturating_sub(1).max(1) as f32;
+    let bin = hz * fft_n as f32 / sample_rate as f32;
+    if bin < 1.0 || bin > bins {
+        return None;
+    }
+    Some((bin / bins).powf(1.0 / curve).clamp(0.0, 1.0))
 }
 
 fn next_pow2(n: usize) -> usize {
@@ -174,7 +211,7 @@ pub fn spectrum_bars_from_mono(mono: &[f32], bars: usize) -> Vec<f32> {
     let usable = fft_n / 2;
     let mut out = vec![0.0f32; bars];
     // Absolute dB scale with headroom — do NOT peak-normalize (that made every frame full-red).
-    const FREQ_CURVE: f32 = 1.35;
+    const FREQ_CURVE: f32 = SPECTRUM_CURVE;
     const DB_FLOOR: f32 = -75.0;
     const DB_RANGE: f32 = 75.0;
     for b in 0..bars {

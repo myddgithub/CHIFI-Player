@@ -1,6 +1,19 @@
 CHIFI Player — 变更摘要
 =======================
 
+0.2.12
+------
+- 公开库接到 0.2.12。窗口、托盘和安装名仍是 CHIFI Player
+  · Windows：CHIFI Player.exe，目录 CHIFI-Player-windows-x64
+  · macOS：CHIFI Player.app（zip 名 CHIFI-Player-macos-arm64 / CHIFI-Player-macos-x86_64）
+  · 资料库仍在 %APPDATA%\HiFiPlayer 与 ~/Library/Application Support/HiFiPlayer/
+- 波形、语图、音高按 4 秒分页：这一页不动，播放线从左走到右，走完换下一页
+- 频谱条加上平滑
+- 普通音频先解大约 1.5 秒就出声，其余边播边解。下一首只预解开头，当前这首优先保持超前
+- 波形、音高图、语图共用同一条时间轴。Hz 刻度贴左边，音名贴右边
+- 音高图可调显示范围：下限 50–100 Hz，上限 500–1600 Hz。纵轴标出基频，检测上限 1600 Hz
+- 语图左边和频谱图底部标出 Hz
+
 0.2.9
 -----
 - 播放器名称改为 CHIFI Player

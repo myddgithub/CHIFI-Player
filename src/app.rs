@@ -309,11 +309,11 @@ impl HiFiApp {
                 HashMap::new(),
             ),
         };
-        // Stub builds cannot do ASIO native — avoid a persisted mode that used to
-        // re-enumerate the registry on every click (felt like "nothing plays").
-        if dsd_mode == crate::engine::dsd_out::DsdOutputMode::AsioNative
-            && !crate::engine::asio_dsd::native_dsd_available()
-        {
+        // Stub builds cannot open an ASIO driver. Drop a saved AsioNative mode
+        // so the next play uses PCM (and exclusive, if that box is checked).
+        let asio_stub = dsd_mode == crate::engine::dsd_out::DsdOutputMode::AsioNative
+            && !crate::engine::asio_dsd::native_dsd_available();
+        if asio_stub {
             dsd_mode = crate::engine::dsd_out::DsdOutputMode::Pcm;
         }
         // DoP / WASAPI Exclusive are Windows-only; macOS/Linux always use PCM → CoreAudio/ALSA.
@@ -326,7 +326,9 @@ impl HiFiApp {
         // Re-sort with natural numeric order (older saves used lexicographic title order).
         library.sort_tracks();
         let tr = Tr::new(lang);
-        let status_line = if library.tracks.is_empty() {
+        let status_line = if asio_stub {
+            tr.t("dsd_asio_stub")
+        } else if library.tracks.is_empty() {
             tr.t("ready")
         } else {
             tr.tf("library_restored", library.tracks.len())
@@ -495,7 +497,7 @@ impl HiFiApp {
             right_tab: RightTab::Playlist,
             theme_id,
             eq_preset,
-            persist_dirty: false,
+            persist_dirty: asio_stub,
             library_save_rx: None,
             library_save_after: None,
             library_dirty_since: None,
@@ -3134,16 +3136,29 @@ impl HiFiApp {
                         resp = resp.on_hover_text(tr.t(tip_key));
                     }
                     if resp.clicked() {
-                        if !selected {
-                            self.active_profile.clear();
+                        if m == DsdOutputMode::AsioNative
+                            && !crate::engine::asio_dsd::native_dsd_available()
+                        {
+                            self.dsd_mode = DsdOutputMode::Pcm;
+                            self.engine
+                                .send(EngineCommand::SetDsdMode(DsdOutputMode::Pcm));
+                            self.status_line = tr.t("dsd_asio_stub");
+                            self.mark_persist();
+                        } else {
+                            if !selected {
+                                self.active_profile.clear();
+                            }
+                            self.dsd_mode = m;
+                            self.engine.send(EngineCommand::SetDsdMode(m));
+                            self.mark_persist();
                         }
-                        self.dsd_mode = m;
-                        self.engine
-                            .send(EngineCommand::SetDsdMode(m));
-                        self.mark_persist();
                     }
                 }
             });
+            #[cfg(windows)]
+            if !crate::engine::asio_dsd::native_dsd_available() {
+                ui.label(bright(&tr.t("dsd_asio_stub")).small());
+            }
             #[cfg(windows)]
             {
                 egui::CollapsingHeader::new(bright(&tr.t("asio_drivers")))

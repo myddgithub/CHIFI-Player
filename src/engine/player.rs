@@ -675,6 +675,14 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
                 }
                 EngineCommand::SetDsdMode(m) => {
+                    let m = if m == DsdOutputMode::AsioNative
+                        && !super::asio_dsd::native_dsd_available()
+                    {
+                        elog("ASIO native not in this build; using PCM");
+                        DsdOutputMode::Pcm
+                    } else {
+                        m
+                    };
                     if dsd_direct || dop_running.load(Ordering::SeqCst) {
                         shared_needs_reopen = true;
                     }
@@ -1135,6 +1143,14 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
                     let is_dsd = super::dsd::is_dsd_file(&path)
                         || super::dsd::parse_sacd_path(&path).is_some();
+                    // The everyday zip has no Steinberg shim. Leaving AsioNative set
+                    // opens WASAPI shared for a DoP attempt and never reaches playback.
+                    if dsd_mode == DsdOutputMode::AsioNative
+                        && !super::asio_dsd::native_dsd_available()
+                    {
+                        elog("ASIO native not in this build; using PCM");
+                        dsd_mode = DsdOutputMode::Pcm;
+                    }
                     if let Some(target) = cast_target.clone() {
                         if let Some(reason) = crate::cast::local_only_reason(&path) {
                             snap.lock().status = reason.into();

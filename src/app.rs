@@ -309,13 +309,10 @@ impl HiFiApp {
                 HashMap::new(),
             ),
         };
-        // Stub builds cannot open an ASIO driver. Drop a saved AsioNative mode
-        // so the next play uses PCM (and exclusive, if that box is checked).
-        let asio_stub = dsd_mode == crate::engine::dsd_out::DsdOutputMode::AsioNative
+        // Everyday builds have no ASIO host. A saved AsioNative mode stays selected
+        // and plays stereo ISO as DoP 1-bit. An SDK build opens the Sony driver.
+        let asio_stub_note = dsd_mode == crate::engine::dsd_out::DsdOutputMode::AsioNative
             && !crate::engine::asio_dsd::native_dsd_available();
-        if asio_stub {
-            dsd_mode = crate::engine::dsd_out::DsdOutputMode::Pcm;
-        }
         // DoP / WASAPI Exclusive are Windows-only; macOS/Linux always use PCM → CoreAudio/ALSA.
         #[cfg(not(windows))]
         {
@@ -326,7 +323,7 @@ impl HiFiApp {
         // Re-sort with natural numeric order (older saves used lexicographic title order).
         library.sort_tracks();
         let tr = Tr::new(lang);
-        let status_line = if asio_stub {
+        let status_line = if asio_stub_note {
             tr.t("dsd_asio_stub")
         } else if library.tracks.is_empty() {
             tr.t("ready")
@@ -497,7 +494,7 @@ impl HiFiApp {
             right_tab: RightTab::Playlist,
             theme_id,
             eq_preset,
-            persist_dirty: asio_stub,
+            persist_dirty: false,
             library_save_rx: None,
             library_save_after: None,
             library_dirty_since: None,
@@ -3136,22 +3133,17 @@ impl HiFiApp {
                         resp = resp.on_hover_text(tr.t(tip_key));
                     }
                     if resp.clicked() {
+                        if !selected {
+                            self.active_profile.clear();
+                        }
+                        self.dsd_mode = m;
+                        self.engine.send(EngineCommand::SetDsdMode(m));
                         if m == DsdOutputMode::AsioNative
                             && !crate::engine::asio_dsd::native_dsd_available()
                         {
-                            self.dsd_mode = DsdOutputMode::Pcm;
-                            self.engine
-                                .send(EngineCommand::SetDsdMode(DsdOutputMode::Pcm));
                             self.status_line = tr.t("dsd_asio_stub");
-                            self.mark_persist();
-                        } else {
-                            if !selected {
-                                self.active_profile.clear();
-                            }
-                            self.dsd_mode = m;
-                            self.engine.send(EngineCommand::SetDsdMode(m));
-                            self.mark_persist();
                         }
+                        self.mark_persist();
                     }
                 }
             });

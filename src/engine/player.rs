@@ -675,14 +675,6 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
                 }
                 EngineCommand::SetDsdMode(m) => {
-                    let m = if m == DsdOutputMode::AsioNative
-                        && !super::asio_dsd::native_dsd_available()
-                    {
-                        elog("ASIO native not in this build; using PCM");
-                        DsdOutputMode::Pcm
-                    } else {
-                        m
-                    };
                     if dsd_direct || dop_running.load(Ordering::SeqCst) {
                         shared_needs_reopen = true;
                     }
@@ -1143,14 +1135,6 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
                     let is_dsd = super::dsd::is_dsd_file(&path)
                         || super::dsd::parse_sacd_path(&path).is_some();
-                    // The everyday zip has no Steinberg shim. Leaving AsioNative set
-                    // opens WASAPI shared for a DoP attempt and never reaches playback.
-                    if dsd_mode == DsdOutputMode::AsioNative
-                        && !super::asio_dsd::native_dsd_available()
-                    {
-                        elog("ASIO native not in this build; using PCM");
-                        dsd_mode = DsdOutputMode::Pcm;
-                    }
                     if let Some(target) = cast_target.clone() {
                         if let Some(reason) = crate::cast::local_only_reason(&path) {
                             snap.lock().status = reason.into();
@@ -1274,25 +1258,17 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
                     // Open output before decode. The worker thread owns the device so a
                     // sticky DAC cannot freeze this loop. PCM, and DSD that will be
-                    // converted to PCM, try exclusive first. A DoP DSF stays shared so
-                    // exclusive DoP can take the endpoint afterwards.
+                    // converted to PCM, try exclusive first. ASIO 1-bit and DoP need the
+                    // endpoint free — opening WASAPI shared here held the DAC at 48 kHz
+                    // and playback never started.
                     if dop_later {
-                        if !output_open || was_exclusive || shared_needs_reopen || stream_dead {
-                            shared_needs_reopen = false;
-                            snap.lock().status = format!("正在打开音频设备… ({name})");
-                            if !reopen_shared(
-                                &output_worker,
-                                &buffer,
-                                &snap,
-                                &mut pcm_sr,
-                                &mut output_open,
-                                preferred_output.as_deref(),
-                            ) {
-                                elog("open output failed");
-                                continue;
-                            }
+                        if output_open || pcm_exclusive {
+                            output_worker.close_timeout(Duration::from_secs(2));
+                            output_open = false;
                             pcm_exclusive = false;
+                            buffer.lock().stream_ok.store(false, Ordering::SeqCst);
                         }
+                        shared_needs_reopen = false;
                         target_sr = pcm_sr;
                     } else {
                         let need = !output_open
@@ -1333,16 +1309,19 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         format!("decoding {name}…")
                     };
 
-                    // ASIO native / DoP only for real DSD — never run `reg query` on MP3/FLAC.
-                    if dsd_mode == DsdOutputMode::AsioNative && is_dsd {
-                        if super::asio_dsd::native_dsd_available() {
-                            // ASIOInit needs the endpoint. The stub build never reaches this.
-                            output_worker.close_timeout(Duration::from_secs(2));
-                            output_open = false;
-                            pcm_exclusive = false;
-                            shared_needs_reopen = true;
-                            snap.lock().status = format!("正在准备 ASIO 1-bit… ({name})");
-                        }
+                    // ASIO native only when this binary linked the Steinberg shim.
+                    // The everyday zip has no host; it must not call the stub or
+                    // enumerate drivers before DoP.
+                    if dsd_mode == DsdOutputMode::AsioNative
+                        && is_dsd
+                        && super::asio_dsd::native_dsd_available()
+                    {
+                        output_worker.close_timeout(Duration::from_secs(2));
+                        output_open = false;
+                        pcm_exclusive = false;
+                        shared_needs_reopen = true;
+                        snap.lock().status = format!("正在准备 ASIO 1-bit… ({name})");
+                        elog(&format!("ASIO native load begin {name}"));
                         let hint = {
                             if asio_driver_cache.is_none() {
                                 asio_driver_cache = Some(dsd_out::list_asio_drivers());
@@ -1375,6 +1354,10 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     "ASIO native DSD{} · 1-bit",
                                     session.dsd_rate / 44100
                                 );
+                                elog(&format!(
+                                    "playing ok ASIO native sr={} dur={duration:.2}s",
+                                    session.dsd_rate
+                                ));
                                 s.waveform.clear();
                                 s.spectrogram = SpecGram::empty();
                             s.pitch = PitchContour::empty();
@@ -1391,7 +1374,15 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
 
                     // DoP for stereo DSF and for stereo/mono SACD ISO. DFF stays PCM.
+                    // Everyday builds have no ASIO host, so a saved ASIO mode plays
+                    // stereo ISO as DoP 1-bit over WASAPI exclusive.
                     let dop_try = if is_dsd && dsd_mode.wants_bitperfect() {
+                        if !super::asio_dsd::native_dsd_available()
+                            && dsd_mode == DsdOutputMode::AsioNative
+                        {
+                            elog("ASIO native not in this build; DoP 1-bit");
+                        }
+                        elog(&format!("DoP pack begin {name}"));
                         dsd_out::try_load_dop(&path, dsd_mode)
                     } else {
                         Ok(None)
@@ -1437,6 +1428,10 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                             "{msg} · DSD{} DoP",
                                             dop.dsd_rate / 44100
                                         );
+                                        elog(&format!(
+                                            "playing ok DoP sr={} dur={:.2}s",
+                                            dop.sample_rate, dop.duration_secs
+                                        ));
                                         s.mode = mode;
                                         s.waveform.clear();
                                         s.spectrogram = SpecGram::empty();
@@ -1473,7 +1468,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         continue;
                     }
 
-                    // DoP failed after the shared open. PCM fallback may take exclusive.
+                    // 1-bit released the device. PCM fallback has to open it again,
+                    // and a bit-perfect request uses exclusive so the DAC is not left silent.
+                    if dop_later && !output_open {
+                        shared_needs_reopen = true;
+                    }
                     if shared_needs_reopen {
                         shared_needs_reopen = false;
                         snap.lock().status = "DoP 失败，正在打开 PCM 输出…".into();
@@ -1485,7 +1484,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             &mut output_open,
                             &mut pcm_exclusive,
                             preferred_output.as_deref(),
-                            prefer_exclusive,
+                            prefer_exclusive || dsd_mode.wants_bitperfect(),
                             0,
                         ) {
                             Ok(reason) => exclusive_fallback = reason,

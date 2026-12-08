@@ -1,6 +1,15 @@
 CHIFI Player — 变更摘要
 =======================
 
+0.2.15
+------
+- 立体声 SACD ISO 按 1-bit 播放
+  · 用 SDK 编出来的程序：打开索尼 ASIO，日志有 playing ok ASIO native
+  · 日常包没有 ASIO 主机，打不开索尼驱动。选 ASIO 时，立体声 ISO 改走 DoP（WASAPI 独占里的 1-bit），日志有 playing ok DoP
+  · 不再先打开 48 kHz 共享就停住
+  · DoP 打不开时才改 PCM，并走独占
+- 0.2.14 把 ASIO 直接改成 PCM，ISO 不会按 1-bit 送出。请用这一版
+
 0.2.14
 ------
 - 日常安装包没有编进 ASIO。设置里若是 ASIO 原生，启动后改回 PCM，不再先打开 WASAPI 共享却播不出来

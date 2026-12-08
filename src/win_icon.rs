@@ -28,7 +28,7 @@ pub fn set_app_user_model_id() {
         return;
     }
     // Stable id (no spaces) so Explorer groups under our logo, not a stale path cache.
-    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(w!("CHIFI.App")) };
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(w!("CHIFI.Player")) };
 }
 
 /// After the egui window exists, load icons from this .exe and push them onto the HWND.

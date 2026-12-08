@@ -15,6 +15,8 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
+        res.set("ProductName", "CHIFI Player");
+        res.set("FileDescription", "CHIFI Player");
         if let Err(e) = res.compile() {
             println!("cargo:warning=winresource icon embed failed: {e}");
         }

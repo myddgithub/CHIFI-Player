@@ -79,13 +79,13 @@ gh release view hifi-player-v0.2.7 --repo myddgithub/mypy   # 历史 Windows 包
 source "$HOME/.cargo/env"   # 若本终端还没有 rustup
 git pull
 ./packaging/pack-macos.sh --all
-ls -lh dist/CHIFI-macos-*.zip
+ls -lh dist/CHIFI-Player-macos-*.zip
 ```
 
 成功应看到：
 
-- `dist/CHIFI-macos-arm64.zip`（内含 `CHIFI.app`）
-- `dist/CHIFI-macos-x86_64.zip`
+- `dist/CHIFI-Player-macos-arm64.zip`（内含 `CHIFI Player.app`）
+- `dist/CHIFI-Player-macos-x86_64.zip`
 
 只要本机架构一个包时，可去掉 `--all`：
 
@@ -125,8 +125,8 @@ gh release upload hifi-player-v0.2.8 --repo myddgithub/chifi-player --clobber di
 
 ## 4. 验收
 
-1. 解压 `CHIFI-macos-arm64.zip`（Apple Silicon）或 x86_64（Intel）
-2. 打开 `CHIFI.app`；若「已损坏」：`xattr -cr /解压路径/CHIFI.app`
+1. 解压 `CHIFI-Player-macos-arm64.zip`（Apple Silicon）或 x86_64（Intel）
+2. 打开 `CHIFI Player.app`；若「已损坏」：`xattr -cr "/解压路径/CHIFI Player.app"`
 3. 能播本地 PCM；资料库目录：`~/Library/Application Support/HiFiPlayer/`
 4. macOS **没有** WASAPI 独占 / ASIO；输出是 CoreAudio 共享（设计如此）
 

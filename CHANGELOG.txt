@@ -1,5 +1,13 @@
-CHIFI — 变更摘要
-================
+CHIFI Player — 变更摘要
+=======================
+
+0.2.9
+-----
+- 播放器名称改为 CHIFI Player
+  · 窗口、托盘、顶栏、关于页，以及解压后的程序名都是 CHIFI Player
+  · Windows：CHIFI Player.exe，目录 CHIFI-Player-windows-x64
+  · macOS：CHIFI Player.app（zip 名 CHIFI-Player-macos-arm64 / CHIFI-Player-macos-x86_64）
+  · 资料库仍在 %APPDATA%\HiFiPlayer 与 ~/Library/Application Support/HiFiPlayer/
 
 0.2.8
 -----

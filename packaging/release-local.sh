@@ -38,7 +38,7 @@ if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
   gh release upload "$TAG" --repo "$REPO" --clobber "${zips[@]}"
 else
   echo "==> creating release"
-  gh release create "$TAG" --repo "$REPO" --title "CHIFI ${ver}" --verify-tag "${notes_args[@]}" "${zips[@]}"
+  gh release create "$TAG" --repo "$REPO" --title "CHIFI Player ${ver}" --verify-tag "${notes_args[@]}" "${zips[@]}"
 fi
 
 echo "==> OK  https://github.com/${REPO}/releases/tag/${TAG}"

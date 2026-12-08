@@ -1,6 +1,6 @@
-# CHIFI
+# CHIFI Player
 
-CHIFI is a desktop HiFi music player (Rust + egui), version **0.2.8**.
+CHIFI Player is a desktop HiFi music player (Rust + egui), version **0.2.9**.
 
 - Windows: WASAPI shared output, optional exclusive PCM / DoP, and optional ASIO 1-bit when you build with the Steinberg ASIO SDK.
 - macOS: CoreAudio shared output. DSD is converted to PCM.
@@ -24,15 +24,15 @@ Zip packages (same layout as a local release):
 ```powershell
 # Windows PowerShell
 .\packaging\pack-windows.ps1
-# dist\CHIFI-windows-x64.zip
+# dist\CHIFI-Player-windows-x64.zip
 ```
 
 ```bash
 # macOS: this machine's chip, or both Apple Silicon and Intel
 ./packaging/pack-macos.sh
 ./packaging/pack-macos.sh --all
-# dist/CHIFI-macos-arm64.zip
-# dist/CHIFI-macos-x86_64.zip
+# dist/CHIFI-Player-macos-arm64.zip
+# dist/CHIFI-Player-macos-x86_64.zip
 ```
 
 Details: `构建说明.txt`. macOS pack and upload steps: `HANDOFF-MACOS.md`.

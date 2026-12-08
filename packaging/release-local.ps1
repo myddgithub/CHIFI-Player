@@ -38,7 +38,7 @@ if (-not $existing) {
 }
 
 $files = @($zips | ForEach-Object { $_.FullName })
-$msi = Join-Path $Root "dist\msi\CHIFI-$ver-win64.msi"
+$msi = Join-Path $Root "dist\msi\CHIFI-Player-$ver-win64.msi"
 if (Test-Path $msi) {
     $files += $msi
 }
@@ -58,7 +58,7 @@ if ($LASTEXITCODE -eq 0) {
     & gh release upload $Tag --repo $Repo --clobber @files
 } else {
     Write-Host "==> creating release"
-    & gh release create $Tag --repo $Repo --title $Tag --verify-tag @notesArgs @files
+    & gh release create $Tag --repo $Repo --title "CHIFI Player $ver" --verify-tag @notesArgs @files
 }
 
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

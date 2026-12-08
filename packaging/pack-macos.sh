@@ -32,11 +32,11 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 native=$(uname -m)
 if [[ "$native" == "arm64" ]]; then
   NATIVE_TARGET=aarch64-apple-darwin
-  NATIVE_ZIP=CHIFI-macos-arm64
+  NATIVE_ZIP=CHIFI-Player-macos-arm64
   NATIVE_LABEL="Apple Silicon / arm64"
 else
   NATIVE_TARGET=x86_64-apple-darwin
-  NATIVE_ZIP=CHIFI-macos-x86_64
+  NATIVE_ZIP=CHIFI-Player-macos-x86_64
   NATIVE_LABEL="Intel / x86_64"
 fi
 
@@ -52,8 +52,8 @@ fi
 PAIRS=()
 if [[ "$ALL" == "1" ]]; then
   PAIRS=(
-    "aarch64-apple-darwin|CHIFI-macos-arm64|Apple Silicon / arm64"
-    "x86_64-apple-darwin|CHIFI-macos-x86_64|Intel / x86_64"
+    "aarch64-apple-darwin|CHIFI-Player-macos-arm64|Apple Silicon / arm64"
+    "x86_64-apple-darwin|CHIFI-Player-macos-x86_64|Intel / x86_64"
   )
   if command -v rustup >/dev/null 2>&1; then
     rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null || true
@@ -93,11 +93,11 @@ package_one() {
     echo "missing $bin" >&2
     return 1
   fi
-  local app="dist/${zip_name}/CHIFI.app"
+  local app="dist/${zip_name}/CHIFI Player.app"
   rm -rf "dist/${zip_name}"
   mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-  cp "$bin" "$app/Contents/MacOS/CHIFI"
-  chmod +x "$app/Contents/MacOS/CHIFI"
+  cp "$bin" "$app/Contents/MacOS/CHIFI Player"
+  chmod +x "$app/Contents/MacOS/CHIFI Player"
   make_icns "$app/Contents/Resources"
   cp 构建说明.txt "dist/${zip_name}/使用说明.txt"
   if [[ -f CHANGELOG.txt ]]; then cp CHANGELOG.txt "dist/${zip_name}/CHANGELOG.txt"; fi
@@ -107,11 +107,11 @@ package_one() {
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
-  <key>CFBundleExecutable</key><string>CHIFI</string>
+  <key>CFBundleExecutable</key><string>CHIFI Player</string>
   <key>CFBundleIdentifier</key><string>com.chifi.app</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>CHIFI</string>
-  <key>CFBundleDisplayName</key><string>CHIFI</string>
+  <key>CFBundleName</key><string>CHIFI Player</string>
+  <key>CFBundleDisplayName</key><string>CHIFI Player</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${ver}</string>
@@ -119,7 +119,7 @@ package_one() {
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSHumanReadableCopyright</key><string>Copyright © CHIFI</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © CHIFI Player</string>
 </dict>
 </plist>
 PLIST
@@ -128,11 +128,11 @@ PLIST
   codesign --verify --verbose=2 "$app" || true
   xattr -cr "$app" || true
   cat > "dist/${zip_name}/README.txt" <<EOF
-CHIFI v${ver} (macOS ${arch_label})
-===================================
+CHIFI Player v${ver} (macOS ${arch_label})
+==========================================
 请下载与本机芯片匹配的包：Apple Silicon 用 arm64，Intel 用 x86_64。
-1. 解压后打开 CHIFI.app
-2. 若提示「已损坏」：xattr -cr /解压路径/CHIFI.app
+1. 解压后打开 CHIFI Player.app
+2. 若提示「已损坏」：xattr -cr "/解压路径/CHIFI Player.app"
 3. 若提示身份不明：系统设置 → 隐私与安全性 → 仍要打开
 
 资料库仍在：~/Library/Application Support/HiFiPlayer/

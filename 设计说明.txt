@@ -1,7 +1,7 @@
-CHIFI · C 档立项
-================
+CHIFI Player · C 档立项
+=======================
 
-版本 0.2.8。窗口、托盘和安装目录叫 CHIFI。资料库仍在 %APPDATA%\HiFiPlayer。
+版本 0.2.9。窗口、托盘和安装目录叫 CHIFI Player。资料库仍在 %APPDATA%\HiFiPlayer。
 0.2.8：蓝牙音箱（枚举器 BTHENUM / BTHHFENUM）不打开 WASAPI 独占，以免端点掉线后刷新不到、切歌回到电脑扬声器。新出现的蓝牙音箱会记成当前输出。
 已做：WASAPI 独占 PCM、立体声 DoP、ASIO 原生 1-bit（日常包不链接）、UPnP 渲染器 / Chromecast、CUE 分轨和收听配置。
 日常安装包不编 ASIO。原生 1-bit 要用本机 SDK 另编；驱动不接受时改走 DoP。
@@ -63,6 +63,6 @@ CUE 只在本次查看里有效。点「全部音乐」、文件夹或打开 M3U
 
 5. 品牌改名（本版）
 --------------------
-窗口标题、托盘提示、顶栏、关于页，以及解压目录都叫 CHIFI。
-安装包是 dist\CHIFI-windows-x64\CHIFI.exe。
+窗口标题、托盘提示、顶栏、关于页，以及解压目录都叫 CHIFI Player。
+安装包是 dist\CHIFI-Player-windows-x64\CHIFI Player.exe。macOS 是 CHIFI Player.app。
 资料库、播放进度和 UPnP 缓存仍在 %APPDATA%\HiFiPlayer，不另开一份。

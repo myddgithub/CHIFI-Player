@@ -33,19 +33,19 @@ if (-not (Test-Path $exe)) {
     Write-Error "Missing $exe — build first or drop -SkipBuild"
 }
 
-$out = "dist/CHIFI-windows-x64"
+$out = "dist/CHIFI-Player-windows-x64"
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-Copy-Item $exe "$out/CHIFI.exe"
+Copy-Item $exe "$out/CHIFI Player.exe"
 Copy-Item "构建说明.txt" "$out/使用说明.txt"
 if (Test-Path "CHANGELOG.txt") { Copy-Item "CHANGELOG.txt" "$out/CHANGELOG.txt" }
-if (Test-Path "assets/icon.ico") { Copy-Item "assets/icon.ico" "$out/CHIFI.ico" }
-if (Test-Path "assets/icon.png") { Copy-Item "assets/icon.png" "$out/CHIFI.png" }
+if (Test-Path "assets/icon.ico") { Copy-Item "assets/icon.ico" "$out/CHIFI Player.ico" }
+if (Test-Path "assets/icon.png") { Copy-Item "assets/icon.png" "$out/CHIFI Player.png" }
 
 @"
-CHIFI v$ver (Windows x64)
-=========================
-双击 CHIFI.exe 即可运行，无需安装 Rust。
+CHIFI Player v$ver (Windows x64)
+================================
+双击 CHIFI Player.exe 即可运行，无需安装 Rust。
 首次运行若被 Windows SmartScreen 拦截：更多信息 → 仍要运行。
 
 资料库保存在 %APPDATA%\HiFiPlayer\
@@ -62,8 +62,8 @@ DSD 方式为 DoP 时，立体声 DSF 和立体声 SACD ISO 走 DoP。日常包�
 "@ | Set-Content -Encoding UTF8 "$out/README.txt"
 
 New-Item -ItemType Directory -Force -Path dist | Out-Null
-$zip = "dist/CHIFI-windows-x64.zip"
+$zip = "dist/CHIFI-Player-windows-x64.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path $out -DestinationPath $zip -Force
 Write-Host "==> OK  $zip  (v$ver)"
-Write-Host "    解压后运行: $out\CHIFI.exe"
+Write-Host "    解压后运行: $out\CHIFI Player.exe"

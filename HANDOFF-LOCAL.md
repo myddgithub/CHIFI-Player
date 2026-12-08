@@ -42,7 +42,7 @@ git pull
 ./packaging/release-local.sh hifi-player-v0.2.8
 ```
 
-产物：`CHIFI-macos-arm64.zip` / `CHIFI-macos-x86_64.zip`。资料库：`~/Library/Application Support/HiFiPlayer/`。
+产物：`CHIFI-Player-macos-arm64.zip` / `CHIFI-Player-macos-x86_64.zip`（内含 `CHIFI Player.app`）。资料库：`~/Library/Application Support/HiFiPlayer/`。
 
 ## B 档
 
@@ -52,7 +52,7 @@ git pull
 
 ## C 档
 
-当前是 0.2.8：Exclusive PCM、立体声 DoP、ASIO 1-bit 主机（日常包不链接）、UPnP 渲染器推送 / Chromecast、CUE 分轨、收听配置、品牌名 CHIFI，以及蓝牙音箱保持共享。立项说明在 `设计说明.txt`。
+当前是 0.2.9：播放器名 CHIFI Player。此前为 Exclusive PCM、立体声 DoP、ASIO 1-bit 主机（日常包不链接）、UPnP 渲染器推送 / Chromecast、CUE 分轨、收听配置，以及蓝牙音箱保持共享。立项说明在 `设计说明.txt`。
 C 档五项都已落地。资料库目录没有改。
 
 分支：`cursor/hifi-player-macos-cfd3` · PR #3

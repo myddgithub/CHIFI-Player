@@ -4,7 +4,7 @@
 #   - Release exe already built. Default search order:
 #       $env:CARGO_TARGET_DIR\release\hifi_player.exe
 #       target\release\hifi_player.exe
-#       dist\CHIFI-windows-x64\CHIFI.exe
+#       dist\CHIFI-Player-windows-x64\CHIFI Player.exe
 #
 # Usage:
 #   .\packaging\build-msi.ps1
@@ -24,7 +24,7 @@ function Resolve-ReleaseExe([string]$Root) {
         $candidates += (Join-Path $env:CARGO_TARGET_DIR "release\hifi_player.exe")
     }
     $candidates += (Join-Path $Root "target\release\hifi_player.exe")
-    $candidates += (Join-Path $Root "dist\CHIFI-windows-x64\CHIFI.exe")
+    $candidates += (Join-Path $Root "dist\CHIFI-Player-windows-x64\CHIFI Player.exe")
     foreach ($candidate in $candidates) {
         if (Test-Path $candidate) { return $candidate }
     }
@@ -71,12 +71,12 @@ if ($Ver -notmatch '^\d+\.\d+\.\d+') { $Ver = "$Ver.0" }
 $stage = Join-Path $OutDir "stage"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-Copy-Item $ExePath (Join-Path $stage "CHIFI.exe")
+Copy-Item $ExePath (Join-Path $stage "CHIFI Player.exe")
 Write-Host "exe: $ExePath"
 $readme = Join-Path $stage "README.txt"
 @"
-CHIFI v$Ver
-Double-click CHIFI.exe or use the Start Menu shortcut.
+CHIFI Player v$Ver
+Double-click "CHIFI Player.exe" or use the Start Menu shortcut.
 Closing the window keeps playback in the notification area. Choose 退出 to quit.
 Data: %APPDATA%\HiFiPlayer\
 "@ | Set-Content -Encoding UTF8 $readme
@@ -91,7 +91,7 @@ if (-not $candle -or -not $light) {
 
 $wxs = Join-Path $PSScriptRoot "hifi-player.wxs"
 $wixobj = Join-Path $OutDir "hifi-player.wixobj"
-$msi = Join-Path $OutDir "CHIFI-$Ver-win64.msi"
+$msi = Join-Path $OutDir "CHIFI-Player-$Ver-win64.msi"
 
 $icon = Join-Path $Root "assets\icon.ico"
 if (-not (Test-Path $icon)) {
@@ -101,7 +101,7 @@ if (-not (Test-Path $icon)) {
 
 & $candle -nologo `
     "-dProductVersion=$Ver" `
-    "-dExeSource=$stage\CHIFI.exe" `
+    "-dExeSource=$stage\CHIFI Player.exe" `
     "-dReadmeSource=$readme" `
     "-dIconSource=$icon" `
     -o $wixobj `

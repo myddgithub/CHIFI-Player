@@ -81,7 +81,8 @@ pub struct HiFiApp {
     last_track_path: Option<PathBuf>,
     /// Last playback position in seconds.
     last_position_secs: f64,
-    /// After LoadAndPlay of a resumed track: seek here then pause once ready.
+    /// If set, seek here and pause once that file is loaded.
+    /// Startup leaves this empty so the player stays stopped.
     resume_pending: Option<(PathBuf, f64)>,
     /// Position last written via throttled persist (avoid rewriting every frame).
     last_pos_persist_secs: f64,
@@ -127,6 +128,8 @@ pub struct HiFiApp {
     folder_reveal: Option<PathBuf>,
     /// Scroll the library pane so the selected folder row is visible (once).
     scroll_lib_to_folder: bool,
+    /// Scroll the track list to the selected row. Counts down across frames.
+    scroll_track_frames: u8,
     /// Keep trying expand/scroll for a few frames (layout may need a pass).
     folder_reveal_frames: u8,
     cover_textures: HashMap<PathBuf, egui::TextureHandle>,
@@ -391,14 +394,15 @@ impl HiFiApp {
             engine.send(EngineCommand::SetCast(Some(target.clone())));
         }
 
-        // Resume last track (paused at last position) when still in the library.
+        // Land on the last track and open its folder. Do not decode or play;
+        // the engine stays stopped until the user presses play.
         let mut selected = None;
         let mut lib_filter = LibFilter::All;
         let mut folder_reveal = None;
         let mut scroll_lib_to_folder = false;
         let mut folder_reveal_frames = 0_u8;
-        let mut resume_pending = None;
-        let mut status_line = status_line;
+        let mut scroll_track_frames = 0_u8;
+        let resume_pending = None;
         if let Some(ref path) = last_track_path {
             if let Some((idx, track)) = library
                 .tracks
@@ -408,6 +412,7 @@ impl HiFiApp {
                 .map(|(i, t)| (i, t.clone()))
             {
                 selected = Some(idx);
+                scroll_track_frames = 12;
                 let folder = PathBuf::from(&track.folder);
                 if !folder.as_os_str().is_empty() {
                     folder_reveal = Some(folder.clone());
@@ -415,10 +420,6 @@ impl HiFiApp {
                     folder_reveal_frames = 12;
                     lib_filter = LibFilter::Folder(folder);
                 }
-                let pos = last_position_secs;
-                resume_pending = Some((path.clone(), pos));
-                engine.send(EngineCommand::LoadAndPlay(path.clone()));
-                status_line = Tr::new(lang).t("resume_position");
             }
         }
 
@@ -478,6 +479,7 @@ impl HiFiApp {
             sleep: SleepPlan::Off,
             folder_reveal,
             scroll_lib_to_folder,
+            scroll_track_frames,
             folder_reveal_frames,
             cover_textures: HashMap::new(),
             app_logo: None,
@@ -3694,7 +3696,16 @@ impl eframe::App for HiFiApp {
                     if n != self.library.tracks.len() {
                         self.status_line = self.tr().tf("library_restored", n);
                     }
+                    let keep_path = self
+                        .selected
+                        .and_then(|i| self.library.tracks.get(i).map(|t| t.path.clone()));
                     self.library = pruned;
+                    if let Some(path) = keep_path {
+                        self.selected = self.library.tracks.iter().position(|t| t.path == path);
+                        if self.selected.is_some() && self.engine.snapshot().path.is_none() {
+                            self.scroll_track_frames = 12;
+                        }
+                    }
                     self.invalidate_list_view();
                     // Allow cover resolve again after sidecar rescan (Cover.jpg on Z: etc.).
                     self.cover_miss.clear();
@@ -3728,7 +3739,7 @@ impl eframe::App for HiFiApp {
             }
         }
 
-        // Startup resume: seek to last position then pause once the track is ready.
+        // Armed only when a load was asked to resume mid-track. Startup does not arm this.
         if let Some((path, pos)) = self.resume_pending.clone() {
             if snap.path.as_ref() == Some(&path) && snap.duration_secs > 0.25 {
                 let max_pos = (snap.duration_secs - 0.35).max(0.0);
@@ -4711,9 +4722,24 @@ impl eframe::App for HiFiApp {
                         let album_fav_clear = tr.t("album_fav_clear");
                         let queue_add = tr.t("queue_add");
                         let queue_next_label = tr.t("queue_next");
-                        egui::ScrollArea::vertical()
-                            .auto_shrink([false, false])
-                            .show_rows(ui, row_h, indices.len(), |ui, row_range| {
+                        let mut list_scroll =
+                            egui::ScrollArea::vertical().auto_shrink([false, false]);
+                        if self.scroll_track_frames > 0 {
+                            if let Some(sel) = self.selected {
+                                if let Some(row) = indices.iter().position(|&i| i == sel) {
+                                    let spacing = ui.spacing().item_spacing.y;
+                                    list_scroll = list_scroll.vertical_scroll_offset(
+                                        row as f32 * (row_h + spacing),
+                                    );
+                                    self.scroll_track_frames = 0;
+                                }
+                            }
+                            if self.scroll_track_frames > 0 {
+                                self.scroll_track_frames -= 1;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        list_scroll.show_rows(ui, row_h, indices.len(), |ui, row_range| {
                                 for row in row_range {
                                     let idx = indices[row];
                                     let track = &self.library.tracks[idx];

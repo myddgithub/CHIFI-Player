@@ -37,7 +37,7 @@ if [[ "$TAG" == hifi-player-v* ]]; then
 else
   title_ver="$ver"
 fi
-TITLE="CHIFI ${title_ver}"
+TITLE="CHIFI Player ${title_ver}"
 
 echo "==> assets: ${zips[*]}"
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then

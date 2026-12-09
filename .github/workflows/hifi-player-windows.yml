@@ -113,7 +113,7 @@ jobs:
             ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
             echo "name=hifi-player-v${ver}" >> "$GITHUB_OUTPUT"
           fi
-          echo "title=CHIFI ${ver}" >> "$GITHUB_OUTPUT"
+          echo "title=CHIFI Player ${ver}" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.name }}

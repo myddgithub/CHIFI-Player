@@ -56,7 +56,7 @@ $titleVer = $ver
 if ($Tag -like "hifi-player-v*") {
     $titleVer = $Tag.Substring("hifi-player-v".Length)
 }
-$title = "CHIFI $titleVer"
+$title = "CHIFI Player $titleVer"
 
 gh release view $Tag --repo $Repo 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) {

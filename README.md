@@ -1,6 +1,6 @@
 # CHIFI Player
 
-CHIFI Player is a desktop HiFi music player (Rust + egui), version **0.2.16**.
+CHIFI Player is a desktop HiFi music player (Rust + egui), version **0.2.19**.
 
 - Windows: WASAPI shared output, optional exclusive PCM / DoP, and optional ASIO 1-bit when you build with the Steinberg ASIO SDK.
 - macOS: CoreAudio shared output. DSD is converted to PCM.

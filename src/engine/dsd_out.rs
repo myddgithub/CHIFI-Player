@@ -461,10 +461,46 @@ pub fn try_load_dop(path: &Path, mode: DsdOutputMode) -> Result<Option<DopTrack>
     Ok(Some(load_dsf_as_dop(path)?))
 }
 
+/// Rate line for the no-lyrics panel. Follows the open output, not a stored PCM probe.
+/// DoP's `sample_rate` is the PCM carrier (176400 for DSD64). Native ASIO passes the DSD rate.
+pub fn playback_rate_text(sample_rate: u32, dsd_direct: bool) -> String {
+    if sample_rate == 0 {
+        return String::new();
+    }
+    if !dsd_direct {
+        return format!("{sample_rate} Hz");
+    }
+    let multiple = if sample_rate >= 2_822_400 {
+        sample_rate / 44_100
+    } else {
+        sample_rate.saturating_mul(16) / 44_100
+    };
+    if sample_rate >= 2_822_400 && multiple > 0 {
+        format!("{sample_rate} Hz · DSD{multiple} · 1-bit")
+    } else if multiple >= 64 && multiple % 64 == 0 {
+        format!("{sample_rate} Hz · DSD{multiple} DoP")
+    } else {
+        format!("{sample_rate} Hz · DoP")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn dop_carrier_label_matches_the_playing_rate() {
+        assert_eq!(
+            playback_rate_text(176_400, true),
+            "176400 Hz · DSD64 DoP"
+        );
+        assert_eq!(
+            playback_rate_text(2_822_400, true),
+            "2822400 Hz · DSD64 · 1-bit"
+        );
+        assert_eq!(playback_rate_text(48_000, false), "48000 Hz");
+    }
 
     #[test]
     fn sacd_iso_takes_dop_when_bitperfect() {

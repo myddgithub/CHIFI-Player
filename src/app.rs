@@ -3520,14 +3520,23 @@ impl HiFiApp {
                                 t.format_label(),
                                 format_time(dur),
                             ];
-                            if t.sample_rate_hz > 0 {
+                            // The library copy is often the 48 kHz probe taken before DoP
+                            // opened. While this track is loaded, show the same rate as
+                            // the status line and the transport.
+                            let playing_this = snap.path.as_ref().is_some_and(|p| p == &t.path);
+                            if playing_this && snap.sample_rate > 0 {
+                                parts.push(crate::engine::dsd_out::playback_rate_text(
+                                    snap.sample_rate,
+                                    snap.dsd_direct,
+                                ));
+                            } else if t.sample_rate_hz > 0 {
                                 parts.push(format!("{} Hz", t.sample_rate_hz));
-                            } else if snap.sample_rate > 0 {
-                                parts.push(format!("{} Hz", snap.sample_rate));
                             }
-                            let depth = t.bit_depth_label();
-                            if !depth.is_empty() {
-                                parts.push(depth);
+                            if !(playing_this && snap.dsd_direct) {
+                                let depth = t.bit_depth_label();
+                                if !depth.is_empty() {
+                                    parts.push(depth);
+                                }
                             }
                             parts.push(t.channel_label());
                             let meta = parts.join("  ·  ");
@@ -3916,7 +3925,14 @@ impl eframe::App for HiFiApp {
                         t.duration_secs = snap.duration_secs;
                         changed = true;
                     }
-                    if t.sample_rate_hz == 0 && snap.sample_rate > 0 {
+                    // Do not freeze the idle 48 kHz mix rate onto a DSD track.
+                    // The lyrics panel reads the live output rate while it is playing.
+                    let dsd_file = t.bit_depth == 1
+                        || t.path.to_string_lossy().contains("|SACD|")
+                        || t.path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                            e.eq_ignore_ascii_case("dsf") || e.eq_ignore_ascii_case("dff")
+                        });
+                    if !dsd_file && t.sample_rate_hz == 0 && snap.sample_rate > 0 {
                         t.sample_rate_hz = snap.sample_rate;
                         changed = true;
                     }

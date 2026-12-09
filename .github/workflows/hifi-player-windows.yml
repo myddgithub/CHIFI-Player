@@ -47,7 +47,9 @@ jobs:
 
   build-macos:
     name: Build macOS arm64 + Intel apps
-    runs-on: macos-latest
+    # macos-latest is an arm64 image. Those runners are being cancelled after
+    # about 15 minutes with no machine. An Intel host still cross-compiles both zips.
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
@@ -57,7 +59,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-          key: macos-split-arch
+          key: macos-15-intel
       - name: Build + pack zips
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"

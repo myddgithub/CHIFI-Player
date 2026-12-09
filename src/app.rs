@@ -5057,10 +5057,10 @@ impl eframe::App for HiFiApp {
             .show(ctx, |ui| {
                 let avail = ui.available_size();
                 let full_w = avail.x.max(1.0);
-                // DoP / ASIO have no PCM frames, so the wave, spectrogram, pitch
-                // and spectrum stay empty. Hide them and give that space to lyrics.
+                // DoP / ASIO have no PCM frames. Drop the graph rows only.
+                // The cover keeps the same rectangle; lyrics take the graph slot.
                 let hide_viz = self.dsd_mode.wants_bitperfect();
-                let lyrics_on = self.show_lyrics || hide_viz;
+                let lyrics_on = self.show_lyrics;
                 let gap = 4.0_f32;
 
                 // Lyrics off: top 1/2 cover; bottom 1/2 = wave:语图:频谱:能量 = 2:2:2:1.
@@ -5070,34 +5070,40 @@ impl eframe::App for HiFiApp {
                 const ROW_GAP: f32 = 1.0;
                 let (cover_side, meter_h, wave_h, gram_h, spectrum_h, vu_h, lyrics_h, time_in_wave) =
                     if lyrics_on {
-                        let meter_h = if hide_viz { 0.0 } else { 82.0_f32 };
-                        let cover_cap = if hide_viz { 260.0 } else { 380.0 };
+                        let meter_slot = 82.0_f32;
                         let cover_side = full_w
-                            .min((avail.y - meter_h - if hide_viz { 220.0 } else { 140.0 }).max(120.0))
-                            .clamp(120.0, cover_cap);
-                        let lyrics_h = (avail.y - cover_side - meter_h - 12.0).max(120.0);
-                        // time row ≈16 + gap + wave + gap + vu
+                            .min((avail.y - meter_slot - 140.0).max(140.0))
+                            .clamp(140.0, 380.0);
+                        let mut lyrics_h = (avail.y - cover_side - meter_slot - 12.0).max(120.0);
+                        if hide_viz {
+                            lyrics_h += meter_slot + gap;
+                        }
                         let time_h = 16.0_f32;
-                        let inner = (meter_h - time_h - ROW_GAP * 2.0).max(20.0);
+                        let inner = (meter_slot - time_h - ROW_GAP * 2.0).max(20.0);
                         let wave = (inner * 0.72).floor().max(28.0);
                         let vu = (inner - wave).max(12.0);
-                        (cover_side, meter_h, wave, 0.0, 0.0, vu, lyrics_h, false)
+                        let shown_meter = if hide_viz { 0.0 } else { meter_slot };
+                        (cover_side, shown_meter, wave, 0.0, 0.0, vu, lyrics_h, false)
                     } else {
                         let top_h = avail.y * 0.5;
                         let lower_h = (avail.y - top_h - gap).max(1.0);
-                        // three ROW_GAPs between wave|gram|spectrum|vu
-                        let inner = (lower_h - ROW_GAP * 3.0).max(7.0);
-                        let unit = inner / 7.0;
-                        (
-                            0.0,
-                            lower_h,
-                            (unit * 2.0).floor(),
-                            (unit * 2.0).floor(),
-                            (unit * 2.0).floor(),
-                            (unit * 1.0).floor().max(12.0),
-                            0.0,
-                            true,
-                        )
+                        if hide_viz {
+                            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, lower_h, true)
+                        } else {
+                            // three ROW_GAPs between wave|gram|spectrum|vu
+                            let inner = (lower_h - ROW_GAP * 3.0).max(7.0);
+                            let unit = inner / 7.0;
+                            (
+                                0.0,
+                                lower_h,
+                                (unit * 2.0).floor(),
+                                (unit * 2.0).floor(),
+                                (unit * 2.0).floor(),
+                                (unit * 1.0).floor().max(12.0),
+                                0.0,
+                                true,
+                            )
+                        }
                     };
 
                 if lyrics_on {
@@ -5292,7 +5298,7 @@ impl eframe::App for HiFiApp {
                 );
                 }
 
-                if lyrics_on && lyrics_h > 0.0 {
+                if (lyrics_on || hide_viz) && lyrics_h > 0.0 {
                     ui.add_space(4.0);
                     self.draw_lyrics_panel(ui, full_w, lyrics_h, snap.position_secs, &snap);
                 }

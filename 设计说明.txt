@@ -1,7 +1,8 @@
 CHIFI Player · C 档立项
 =======================
 
-版本 0.2.19。窗口、托盘和安装目录叫 CHIFI Player。资料库仍在 %APPDATA%\HiFiPlayer。
+版本 0.2.20。窗口、托盘和安装目录叫 CHIFI Player。资料库仍在 %APPDATA%\HiFiPlayer。
+0.2.20：直推收起图之后，封面高度不变，歌词只接原来图的那一块。
 0.2.19：找不到歌词时，歌词区跟着当前输出。直推 DSD64 显示 176400 Hz · DSD64 DoP，不再停在 48000 Hz。
 0.2.16：DoP 独占要等设备真正开始播放才显示。0.2.15 会停在 0:00，设备仍显示 not open。
 0.2.15：立体声 SACD ISO 按 1-bit 送出。SDK 程序打开 ASIO。日常包没有 ASIO 主机，改为 DoP 独占，不再先占住 48 kHz 共享。

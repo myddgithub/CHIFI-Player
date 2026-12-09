@@ -40,7 +40,7 @@ macOS 没有这条独占。勾选框只在 Windows 上出现，共享 CoreAudio 
 日常 zip 仍链接 stub：设置里若选了原生 1-bit，会改走 DoP，再不行就转 PCM。
 本机另编（CPAL_ASIO_DIR 指向含 common\asio.h 的 SDK）之后，立体声 DSF 和立体声 SACD ISO
 会按驱动名打开 ASIO，设成 DSD 格式，建输出缓冲，在 bufferSwitch 里送 1-bit。
-MSB / LSB 由声道类型决定。多声道 SACD 和 DFF 仍转 PCM。这条路不加音量和均衡。
+MSB / LSB 由声道类型决定。多声道 SACD、DST 压缩和多声道 DFF 仍转 PCM。未压缩立体声 DFF 走 DoP。这条路不加音量和均衡。
 没有 LLVM 时用环境变量 HIFI_ASIO_NATIVE=1 编这份主机，不要把它打进日常 zip。
 --features asio 还会编 cpal 的 ASIO 后端，需要本机 libclang。
 

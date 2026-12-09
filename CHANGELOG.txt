@@ -1,6 +1,18 @@
 CHIFI Player — 变更摘要
 =======================
 
+0.2.18
+------
+- PHA-3 在系统 USB Audio 2.0 驱动下不接受 24-bit 独占，只接受 16-bit 和 32-bit
+  · DoP 改在 32-bit、176400 Hz 独占里送出，DSD 灯才能亮
+  · 已经按 PCM 打开的 DSD，再按播放会重新按 DoP 加载，不再停在 16-bit
+
+0.2.17
+------
+- 立体声 / 单声道未压缩 DFF 在 DoP 方式下按 1-bit 送出（DSD64 → 176400 Hz 独占）
+  · 0.2.16 会写 DoP pack begin，但仍把 DFF 转成 48 kHz PCM，耳放上的 DSD 灯不亮
+  · DST 压缩和多声道 DFF 仍转 PCM
+
 0.2.16
 ------
 - 修 DoP 独占卡在 0:00。0.2.15 只确认了 176400 Hz 格式就显示 DoP Exclusive，渲染线程随即退出，进度不动，设备仍是 (not open)

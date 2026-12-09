@@ -234,6 +234,158 @@ pub fn load_dsf_as_dop(path: &Path) -> Result<DopTrack> {
     pack_dop_stereo(&ch_bytes[0], &ch_bytes[1], lsb_first, dsd_rate)
 }
 
+/// Load an uncompressed stereo/mono DSDIFF (`.dff`) file and pack it as DoP.
+/// DST-compressed DFF cannot be sent as DoP and returns an error so playback
+/// falls back to PCM.
+pub fn load_dff_as_dop(path: &Path) -> Result<DopTrack> {
+    let data = std::fs::read(path).with_context(|| format!("open {}", path.display()))?;
+    let (left, right, dsd_rate) = parse_dff_stereo(&data)?;
+    // DSDIFF stores DSD MSB-first, same marker layout as SACD and MSB DSF.
+    pack_dop_stereo(&left, &right, false, dsd_rate)
+}
+
+fn parse_dff_stereo(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, u32)> {
+    if data.len() < 16 || &data[0..4] != b"FRM8" || &data[12..16] != b"DSD " {
+        return Err(anyhow!("not a DSDIFF file"));
+    }
+    let form_size = be_u64(&data[4..12]) as usize;
+    let form_end = 12usize.saturating_add(form_size).min(data.len());
+    let mut pos = 16usize;
+    let mut rate = None;
+    let mut ch_ids: Vec<[u8; 4]> = Vec::new();
+    let mut compression = None;
+    let mut audio: Option<&[u8]> = None;
+    loop {
+        let Some((id, chunk)) = next_chunk(&data[..form_end], &mut pos)? else {
+            break;
+        };
+        match id {
+            b"PROP" => {
+                if chunk.len() < 4 || &chunk[0..4] != b"SND " {
+                    return Err(anyhow!("DFF PROP is not SND"));
+                }
+                let mut inner_pos = 4usize;
+                loop {
+                    let Some((iid, inner)) = next_chunk(chunk, &mut inner_pos)? else {
+                        break;
+                    };
+                    match iid {
+                        b"FS  " => {
+                            if inner.len() < 4 {
+                                return Err(anyhow!("DFF sample rate is missing"));
+                            }
+                            rate = Some(be_u32(&inner[..4]));
+                        }
+                        b"CHNL" => {
+                            if inner.len() < 2 {
+                                return Err(anyhow!("DFF channel list is missing"));
+                            }
+                            let n = be_u16(&inner[..2]) as usize;
+                            if inner.len() < 2 + n * 4 {
+                                return Err(anyhow!("DFF channel list is short"));
+                            }
+                            ch_ids.clear();
+                            for i in 0..n {
+                                let at = 2 + i * 4;
+                                ch_ids.push(inner[at..at + 4].try_into().unwrap());
+                            }
+                        }
+                        b"CMPR" => {
+                            if inner.len() < 4 {
+                                return Err(anyhow!("DFF compression type is missing"));
+                            }
+                            compression = Some(<[u8; 4]>::try_from(&inner[..4]).unwrap());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            b"DSD " => audio = Some(chunk),
+            _ => {}
+        }
+    }
+    let dsd_rate = rate.ok_or_else(|| anyhow!("DFF missing sample rate"))?;
+    if compression.unwrap_or(*b"DSD ") != *b"DSD " {
+        return Err(anyhow!(
+            "DFF is DST-compressed; DoP needs uncompressed DSD"
+        ));
+    }
+    let audio = audio.ok_or_else(|| anyhow!("DFF has no DSD audio"))?;
+    let nch = ch_ids.len();
+    if !(1..=2).contains(&nch) {
+        return Err(anyhow!(
+            "DoP path supports mono/stereo DFF only (got {nch} ch)"
+        ));
+    }
+    let (left_i, right_i) = dff_channel_pair(&ch_ids);
+    let frames = audio.len() / nch;
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let base = i * nch;
+        left.push(audio[base + left_i]);
+        right.push(audio[base + right_i]);
+    }
+    Ok((left, right, dsd_rate))
+}
+
+fn dff_channel_pair(ids: &[[u8; 4]]) -> (usize, usize) {
+    if ids.len() == 1 {
+        return (0, 0);
+    }
+    let left = ids
+        .iter()
+        .position(|id| matches!(id, b"SLFT" | b"MLFT"))
+        .unwrap_or(0);
+    let right = ids
+        .iter()
+        .position(|id| matches!(id, b"SRGT" | b"MRGT"))
+        .unwrap_or(1.min(ids.len() - 1));
+    (left, right)
+}
+
+fn next_chunk<'a>(buf: &'a [u8], pos: &mut usize) -> Result<Option<(&'a [u8], &'a [u8])>> {
+    if *pos + 12 > buf.len() {
+        return Ok(None);
+    }
+    let id = &buf[*pos..*pos + 4];
+    let size = be_u64(&buf[*pos + 4..*pos + 12]) as usize;
+    let start = *pos + 12;
+    let end = start
+        .checked_add(size)
+        .ok_or_else(|| anyhow!("DFF chunk size overflow"))?;
+    if end > buf.len() {
+        return Err(anyhow!(
+            "DFF chunk {} overruns the file",
+            String::from_utf8_lossy(id)
+        ));
+    }
+    let padded = end + (size & 1);
+    *pos = padded.min(buf.len());
+    Ok(Some((id, &buf[start..end])))
+}
+
+fn be_u16(b: &[u8]) -> u16 {
+    u16::from_be_bytes([b[0], b[1]])
+}
+
+fn be_u32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn be_u64(b: &[u8]) -> u64 {
+    u64::from_be_bytes(b[..8].try_into().unwrap())
+}
+
+fn is_dff_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            let e = e.to_ascii_lowercase();
+            e == "dff" || e == "dsdiff"
+        })
+}
+
 /// Pack two MSB-or-LSB DSD byte streams as interleaved stereo DoP words.
 /// Low 24 bits: marker | second-byte << 8 | first-byte, matching the DSF path.
 pub fn pack_dop_stereo(left: &[u8], right: &[u8], lsb_first: bool, dsd_rate: u32) -> Result<DopTrack> {
@@ -276,9 +428,8 @@ fn reverse_bits(b: u8) -> u8 {
     b.reverse_bits()
 }
 
-/// True when this path may take the DoP device: stereo DSF, or any SACD ISO track.
-/// A multichannel SACD area fails at load time and falls back to PCM.
-/// DFF stays on the PCM conversion path.
+/// True when this path may take the DoP device: stereo DSF/DFF, or any SACD ISO track.
+/// A multichannel SACD area or a multichannel DFF fails at load time and falls back to PCM.
 pub fn dop_possible(path: &Path, mode: DsdOutputMode) -> bool {
     if !mode.wants_bitperfect() {
         return false;
@@ -286,12 +437,15 @@ pub fn dop_possible(path: &Path, mode: DsdOutputMode) -> bool {
     if super::dsd::parse_sacd_path(path).is_some() {
         return true;
     }
+    if is_dff_path(path) {
+        return true;
+    }
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("dsf"))
 }
 
-/// Load DoP for a stereo DSF, or for a stereo/mono SACD ISO track.
+/// Load DoP for a stereo DSF or uncompressed DFF, or for a stereo/mono SACD ISO track.
 pub fn try_load_dop(path: &Path, mode: DsdOutputMode) -> Result<Option<DopTrack>> {
     if !dop_possible(path, mode) {
         return Ok(None);
@@ -300,6 +454,9 @@ pub fn try_load_dop(path: &Path, mode: DsdOutputMode) -> Result<Option<DopTrack>
         let (left, right) = super::dsd::read_sacd_stereo_dsd(&iso, area, track)?;
         // SACD DSD bytes are MSB first. DSD64 → 176400 Hz carrier.
         return Ok(Some(pack_dop_stereo(&left, &right, false, 2_822_400)?));
+    }
+    if is_dff_path(path) {
+        return Ok(Some(load_dff_as_dop(path)?));
     }
     Ok(Some(load_dsf_as_dop(path)?))
 }
@@ -331,12 +488,53 @@ mod tests {
     }
 
     #[test]
-    fn only_dsf_in_bitperfect_mode_reserves_dop() {
+    fn dsf_and_dff_in_bitperfect_mode_reserve_dop() {
         let dsf = Path::new(r"Z:\music\track.dsf");
         let dff = Path::new(r"Z:\music\track.dff");
+        let dsdiff = Path::new(r"Z:\music\track.dsdiff");
         assert!(!dop_possible(dsf, DsdOutputMode::Pcm));
         assert!(dop_possible(dsf, DsdOutputMode::Dop));
         assert!(dop_possible(dsf, DsdOutputMode::AsioNative));
-        assert!(!dop_possible(dff, DsdOutputMode::Dop));
+        assert!(dop_possible(dff, DsdOutputMode::Dop));
+        assert!(dop_possible(dsdiff, DsdOutputMode::Dop));
+        assert!(!dop_possible(dff, DsdOutputMode::Pcm));
+    }
+
+    #[test]
+    fn uncompressed_stereo_dff_packs_dop64() {
+        fn push_chunk(buf: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) {
+            buf.extend_from_slice(id);
+            buf.extend_from_slice(&(data.len() as u64).to_be_bytes());
+            buf.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                buf.push(0);
+            }
+        }
+        let mut prop = b"SND ".to_vec();
+        push_chunk(&mut prop, b"FS  ", &2_822_400u32.to_be_bytes());
+        let mut chnl = Vec::new();
+        chnl.extend_from_slice(&2u16.to_be_bytes());
+        chnl.extend_from_slice(b"SLFT");
+        chnl.extend_from_slice(b"SRGT");
+        push_chunk(&mut prop, b"CHNL", &chnl);
+        let mut cmpr = b"DSD ".to_vec();
+        cmpr.push(14);
+        cmpr.extend_from_slice(b"not compressed");
+        push_chunk(&mut prop, b"CMPR", &cmpr);
+
+        let mut body = b"DSD ".to_vec();
+        push_chunk(&mut body, b"PROP", &prop);
+        push_chunk(&mut body, b"DSD ", &[0x11, 0x22, 0x33, 0x44]);
+        let mut file = b"FRM8".to_vec();
+        file.extend_from_slice(&(body.len() as u64).to_be_bytes());
+        file.extend_from_slice(&body);
+
+        let (left, right, rate) = parse_dff_stereo(&file).unwrap();
+        assert_eq!(rate, 2_822_400);
+        assert_eq!(left, vec![0x11, 0x33]);
+        assert_eq!(right, vec![0x22, 0x44]);
+        let dop = pack_dop_stereo(&left, &right, false, rate).unwrap();
+        assert_eq!(dop.sample_rate, 176_400);
+        assert_eq!(dop.samples, vec![0x053311, 0x054422]);
     }
 }

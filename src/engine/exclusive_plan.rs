@@ -21,6 +21,9 @@ pub enum ExclusiveLayout {
     /// 24 valid bits, left-aligned in a 32-bit stereo container.
     Pcm24In32,
     Float32,
+    /// Full 32-bit PCM. Some USB DACs (PHA-3 on the inbox USB Audio 2 driver)
+    /// accept this and reject both 24-in-32 and float.
+    Pcm32,
     Pcm16,
 }
 
@@ -29,6 +32,7 @@ impl ExclusiveLayout {
         match self {
             Self::Pcm24In32 => "24-bit",
             Self::Float32 => "float32",
+            Self::Pcm32 => "32-bit",
             Self::Pcm16 => "16-bit",
         }
     }
@@ -48,6 +52,10 @@ fn push_rate(out: &mut Vec<ExclusiveCandidate>, sample_rate: u32) {
     out.push(ExclusiveCandidate {
         sample_rate,
         layout: ExclusiveLayout::Float32,
+    });
+    out.push(ExclusiveCandidate {
+        sample_rate,
+        layout: ExclusiveLayout::Pcm32,
     });
     out.push(ExclusiveCandidate {
         sample_rate,
@@ -109,6 +117,10 @@ mod tests {
                 },
                 ExclusiveCandidate {
                     sample_rate: 44_100,
+                    layout: ExclusiveLayout::Pcm32,
+                },
+                ExclusiveCandidate {
+                    sample_rate: 44_100,
                     layout: ExclusiveLayout::Pcm16,
                 },
                 ExclusiveCandidate {
@@ -121,6 +133,10 @@ mod tests {
                 },
                 ExclusiveCandidate {
                     sample_rate: 48_000,
+                    layout: ExclusiveLayout::Pcm32,
+                },
+                ExclusiveCandidate {
+                    sample_rate: 48_000,
                     layout: ExclusiveLayout::Pcm16,
                 },
             ]
@@ -130,14 +146,14 @@ mod tests {
     #[test]
     fn same_rate_does_not_repeat_float() {
         let plan = exclusive_pcm_plan(48_000, 48_000);
-        assert_eq!(plan.len(), 3);
+        assert_eq!(plan.len(), 4);
         assert!(plan.iter().all(|c| c.sample_rate == 48_000));
     }
 
     #[test]
     fn dsd_rate_is_not_a_pcm_candidate() {
         let plan = exclusive_pcm_plan(2_822_400, 48_000);
-        assert_eq!(plan.len(), 3);
+        assert_eq!(plan.len(), 4);
         assert!(plan.iter().all(|c| c.sample_rate == 48_000));
         assert_eq!(plan.last().map(|c| c.layout), Some(ExclusiveLayout::Pcm16));
     }
@@ -155,6 +171,10 @@ mod tests {
                 ExclusiveCandidate {
                     sample_rate: 48_000,
                     layout: ExclusiveLayout::Float32,
+                },
+                ExclusiveCandidate {
+                    sample_rate: 48_000,
+                    layout: ExclusiveLayout::Pcm32,
                 },
                 ExclusiveCandidate {
                     sample_rate: 48_000,

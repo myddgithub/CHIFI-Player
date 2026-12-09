@@ -174,8 +174,10 @@ pub fn start_exclusive_dop_render(
             match prepare_dop(sample_rate, preferred_owned.as_deref()) {
                 Ok(ready) => {
                     let msg = format!(
-                        "DoP Exclusive @ {} Hz · {}",
-                        ready.sample_rate, ready.device_name
+                        "DoP Exclusive @ {} Hz · {} · {}",
+                        ready.sample_rate,
+                        ready.layout.label(),
+                        ready.device_name
                     );
                     let dev = ready.device_name.clone();
                     if tx.send(Ok((msg, dev))).is_err() {
@@ -210,6 +212,7 @@ pub fn start_exclusive_dop_render(
 
 struct ReadyDop {
     sample_rate: u32,
+    layout: ExclusiveLayout,
     device_name: String,
     client: IAudioClient,
     render: IAudioRenderClient,
@@ -225,22 +228,26 @@ fn prepare_dop(sample_rate: u32, preferred: Option<&str>) -> Result<ReadyDop> {
     if pick.bluetooth {
         return Err(anyhow!("蓝牙音箱保持共享模式"));
     }
-    let candidate = ExclusiveCandidate {
-        sample_rate,
-        layout: ExclusiveLayout::Pcm24In32,
-    };
-    if !format_supported(&pick.device, candidate)? {
+    let candidate = [ExclusiveLayout::Pcm24In32, ExclusiveLayout::Pcm32]
+        .into_iter()
+        .map(|layout| ExclusiveCandidate {
+            sample_rate,
+            layout,
+        })
+        .find(|candidate| format_supported(&pick.device, *candidate).unwrap_or(false));
+    let Some(candidate) = candidate else {
         return Err(anyhow!(
-            "WASAPI Exclusive rejected 24-bit PCM @ {sample_rate} Hz on {} (needed for DoP)",
+            "WASAPI Exclusive rejected 24-bit and 32-bit PCM @ {sample_rate} Hz on {} (needed for DoP)",
             pick.name
         ));
-    }
+    };
     let (client, event, frames) = activate_exclusive(&pick.device, candidate)?;
     let render: IAudioRenderClient = unsafe { client.GetService()? };
     preroll_dop(&render, frames)?;
     unsafe { client.Start()? };
     Ok(ReadyDop {
         sample_rate,
+        layout: candidate.layout,
         device_name: pick.name,
         client,
         render,
@@ -656,7 +663,7 @@ fn preroll_silence(render: &IAudioRenderClient, frames: u32, layout: ExclusiveLa
 
 fn frame_bytes(layout: ExclusiveLayout) -> usize {
     match layout {
-        ExclusiveLayout::Float32 | ExclusiveLayout::Pcm24In32 => 8,
+        ExclusiveLayout::Float32 | ExclusiveLayout::Pcm24In32 | ExclusiveLayout::Pcm32 => 8,
         ExclusiveLayout::Pcm16 => 4,
     }
 }
@@ -681,6 +688,13 @@ fn write_exclusive(layout: ExclusiveLayout, tmp: &[f32], ptr: *mut u8) {
                 let dst = ptr as *mut i32;
                 for (i, sample) in tmp.iter().enumerate() {
                     dst.add(i).write(exclusive_plan::pack_pcm24_left(*sample));
+                }
+            }
+            ExclusiveLayout::Pcm32 => {
+                let dst = ptr as *mut i32;
+                for (i, sample) in tmp.iter().enumerate() {
+                    let v = (sample.clamp(-1.0, 1.0) * 2_147_483_647.0).round() as i32;
+                    dst.add(i).write(v);
                 }
             }
         }
@@ -921,8 +935,30 @@ fn wave_for(candidate: ExclusiveCandidate) -> WAVEFORMATEXTENSIBLE {
     match candidate.layout {
         ExclusiveLayout::Float32 => make_float_stereo(candidate.sample_rate, 32),
         ExclusiveLayout::Pcm24In32 => make_pcm24_stereo(candidate.sample_rate),
+        ExclusiveLayout::Pcm32 => make_pcm32_stereo(candidate.sample_rate),
         ExclusiveLayout::Pcm16 => make_pcm16_stereo(candidate.sample_rate),
     }
+}
+
+fn make_pcm32_stereo(sample_rate: u32) -> WAVEFORMATEXTENSIBLE {
+    let bits = 32u16;
+    let block = 8u16;
+    let mut fmt = WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_EXTENSIBLE,
+            nChannels: 2,
+            nSamplesPerSec: sample_rate,
+            nAvgBytesPerSec: sample_rate * block as u32,
+            nBlockAlign: block,
+            wBitsPerSample: bits,
+            cbSize: 22,
+        },
+        Samples: Default::default(),
+        dwChannelMask: 0x3,
+        SubFormat: KSDATAFORMAT_SUBTYPE_PCM,
+    };
+    fmt.Samples.wValidBitsPerSample = bits;
+    fmt
 }
 
 fn make_pcm16_stereo(sample_rate: u32) -> WAVEFORMATEXTENSIBLE {

@@ -609,6 +609,18 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
         }
 
         for cmd in cmds {
+            let cmd = match cmd {
+                EngineCommand::Resume
+                    if !dsd_direct
+                        && current_path.as_ref().is_some_and(|path| {
+                            dsd_mode.wants_bitperfect() && dsd_out::dop_possible(path, dsd_mode)
+                        }) =>
+                {
+                    elog("resume reloads DoP");
+                    EngineCommand::LoadAndPlay(current_path.clone().unwrap())
+                }
+                other => other,
+            };
             let cmd_label = match &cmd {
                 EngineCommand::LoadAndPlay(p) => format!(
                     "LoadAndPlay {}",
@@ -1182,7 +1194,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         }
                     }
                     let native_rate = if is_dsd { 0 } else { file_pcm_rate(&path) };
-                    // DoP needs the endpoint free. SACD ISO / DFF / PCM-mode DSD do not.
+                    // DoP needs the endpoint free. PCM-mode DSD does not.
                     let dop_later = is_dsd && super::dsd_out::dop_possible(&path, dsd_mode);
                     // Keep a healthy exclusive PCM stream for same-rate PCM and for
                     // DSD that will be converted to PCM. A DoP file must release it.
@@ -1375,7 +1387,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         }
                     }
 
-                    // DoP for stereo DSF and for stereo/mono SACD ISO. DFF stays PCM.
+                    // DoP for stereo DSF/DFF and for stereo/mono SACD ISO.
                     // Everyday builds have no ASIO host, so a saved ASIO mode plays
                     // stereo ISO as DoP 1-bit over WASAPI exclusive.
                     let dop_try = if is_dsd && dsd_mode.wants_bitperfect() {
@@ -1447,6 +1459,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     Err(e) => {
                                         dop_running.store(false, Ordering::SeqCst);
                                         shared_needs_reopen = true;
+                                        elog(&format!("DoP unavailable {e:#}"));
                                         snap.lock().status = format!(
                                             "DoP unavailable ({e:#}); falling back to PCM…"
                                         );
@@ -1462,6 +1475,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         }
                         Ok(None) => false,
                         Err(e) => {
+                            elog(&format!("DoP load failed {e:#}"));
                             snap.lock().status =
                                 format!("DoP load failed ({e:#}); falling back to PCM…");
                             false

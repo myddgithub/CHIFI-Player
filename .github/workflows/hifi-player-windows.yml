@@ -107,14 +107,17 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF}" == refs/tags/hifi-player-* ]]; then
+            ver="${GITHUB_REF_NAME#hifi-player-v}"
             echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
             ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
             echo "name=hifi-player-v${ver}" >> "$GITHUB_OUTPUT"
           fi
+          echo "title=CHIFI ${ver}" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.name }}
+          name: ${{ steps.tag.outputs.title }}
           files: release-assets/*.zip
           body_path: CHANGELOG.txt
           generate_release_notes: true

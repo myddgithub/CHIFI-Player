@@ -32,13 +32,21 @@ if [[ -f CHANGELOG.txt ]]; then
   notes_args=(--notes-file CHANGELOG.txt)
 fi
 
+if [[ "$TAG" == hifi-player-v* ]]; then
+  title_ver="${TAG#hifi-player-v}"
+else
+  title_ver="$ver"
+fi
+TITLE="CHIFI ${title_ver}"
+
 echo "==> assets: ${zips[*]}"
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
   echo "==> release exists — uploading / replacing assets"
   gh release upload "$TAG" --repo "$REPO" --clobber "${zips[@]}"
+  gh release edit "$TAG" --repo "$REPO" --title "$TITLE"
 else
   echo "==> creating release"
-  gh release create "$TAG" --repo "$REPO" --title "CHIFI Player ${ver}" --verify-tag "${notes_args[@]}" "${zips[@]}"
+  gh release create "$TAG" --repo "$REPO" --title "$TITLE" --verify-tag "${notes_args[@]}" "${zips[@]}"
 fi
 
 echo "==> OK  https://github.com/${REPO}/releases/tag/${TAG}"

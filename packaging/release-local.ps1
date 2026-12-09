@@ -52,13 +52,20 @@ if (Test-Path CHANGELOG.txt) {
     $notesArgs = @("--generate-notes")
 }
 
+$titleVer = $ver
+if ($Tag -like "hifi-player-v*") {
+    $titleVer = $Tag.Substring("hifi-player-v".Length)
+}
+$title = "CHIFI $titleVer"
+
 gh release view $Tag --repo $Repo 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) {
     Write-Host "==> release exists — uploading / replacing assets"
     & gh release upload $Tag --repo $Repo --clobber @files
+    & gh release edit $Tag --repo $Repo --title $title
 } else {
     Write-Host "==> creating release"
-    & gh release create $Tag --repo $Repo --title "CHIFI Player $ver" --verify-tag @notesArgs @files
+    & gh release create $Tag --repo $Repo --title $title --verify-tag @notesArgs @files
 }
 
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

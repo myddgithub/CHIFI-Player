@@ -82,6 +82,7 @@ jobs:
       always()
       && inputs.publish_release
       && needs.build-windows.result == 'success'
+      && needs.build-macos.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -90,12 +91,10 @@ jobs:
           name: CHIFI-Player-windows-x64
           path: release-assets
       - uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           name: CHIFI-Player-macos-arm64
           path: release-assets
       - uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           name: CHIFI-Player-macos-x86_64
           path: release-assets

@@ -1,6 +1,11 @@
 CHIFI Player — 变更摘要
 =======================
 
+0.2.21
+------
+- 安装包包含 Windows x64、macOS arm64 和 macOS Intel
+- GitHub Release 标题为 CHIFI Player 0.2.21
+
 0.2.20
 ------
 - 直推收起波形、语图、音高和频谱后，封面区域保持原样。歌词只占用原来那些图的位置

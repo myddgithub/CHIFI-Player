@@ -2978,6 +2978,9 @@ impl HiFiApp {
 
             ui.separator();
             ui.label(bright(&tr.t("viz_section")));
+            if self.dsd_mode.wants_bitperfect() {
+                ui.label(bright(&tr.t("viz_hidden_direct")).small());
+            }
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(
@@ -5054,7 +5057,10 @@ impl eframe::App for HiFiApp {
             .show(ctx, |ui| {
                 let avail = ui.available_size();
                 let full_w = avail.x.max(1.0);
-                let lyrics_on = self.show_lyrics;
+                // DoP / ASIO have no PCM frames, so the wave, spectrogram, pitch
+                // and spectrum stay empty. Hide them and give that space to lyrics.
+                let hide_viz = self.dsd_mode.wants_bitperfect();
+                let lyrics_on = self.show_lyrics || hide_viz;
                 let gap = 4.0_f32;
 
                 // Lyrics off: top 1/2 cover; bottom 1/2 = wave:语图:频谱:能量 = 2:2:2:1.
@@ -5064,10 +5070,11 @@ impl eframe::App for HiFiApp {
                 const ROW_GAP: f32 = 1.0;
                 let (cover_side, meter_h, wave_h, gram_h, spectrum_h, vu_h, lyrics_h, time_in_wave) =
                     if lyrics_on {
-                        let meter_h = 82.0_f32;
+                        let meter_h = if hide_viz { 0.0 } else { 82.0_f32 };
+                        let cover_cap = if hide_viz { 260.0 } else { 380.0 };
                         let cover_side = full_w
-                            .min((avail.y - meter_h - 140.0).max(140.0))
-                            .clamp(140.0, 380.0);
+                            .min((avail.y - meter_h - if hide_viz { 220.0 } else { 140.0 }).max(120.0))
+                            .clamp(120.0, cover_cap);
                         let lyrics_h = (avail.y - cover_side - meter_h - 12.0).max(120.0);
                         // time row ≈16 + gap + wave + gap + vu
                         let time_h = 16.0_f32;
@@ -5104,6 +5111,7 @@ impl eframe::App for HiFiApp {
                     draw_cover_fill(ui, cover_rect, cover_tex.as_ref(), &tr.t("no_cover"));
                 }
 
+                if meter_h > 0.0 {
                 ui.add_space(gap);
                 ui.allocate_ui_with_layout(
                     egui::vec2(full_w, meter_h),
@@ -5282,6 +5290,7 @@ impl eframe::App for HiFiApp {
                         draw_vu_stacked(ui, vu_rect, snap.peak_l, snap.peak_r);
                     },
                 );
+                }
 
                 if lyrics_on && lyrics_h > 0.0 {
                     ui.add_space(4.0);

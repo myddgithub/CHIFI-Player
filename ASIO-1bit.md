@@ -29,4 +29,37 @@ DoP 和 ASIO 直出都不使用播放器里的音量和均衡，音量用耳放�
 
 SACD ISO 先读约 2 秒再开声，其余边读边播。DSF 仍是整首读完再开声。
 
-编译方法见 `构建说明.txt` 第四节。`CPAL_ASIO_DIR` 要指到含 `common\asio.h` 的目录。
+## 本地编译
+
+ASIO 版只能在本机 Windows 上编译。GitHub Actions 和 Cursor 云端没有 Steinberg ASIO SDK，编出来的日常包会在日志里写 `ASIO native not in this build`，然后走 DoP。源码在公开仓库分支 `chifi-player-split`。
+
+编译机需要：
+
+- 64 位 Windows
+- Rust 的 MSVC 工具链，`cargo` 可以直接运行
+- Visual Studio Build Tools，带「使用 C++ 的桌面开发」。编译前先执行本机的 `vcvars64.bat`，让 `cl.exe` 进入当前终端。已经编过的一台机器用的是 `C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat`。别的机器用自己的 `vcvars64.bat`
+- Steinberg ASIO SDK 2.3.4。它不在 Git 仓库里。已有的一份在 `D:\SDKs\ASIO-SDK_2.3.4`，压缩包是 `D:\SDKs\ASIO-SDK_2.3.4_2025-10-15.zip`。另一台电脑没有的话，把这个目录或 zip 拷过去
+
+`CPAL_ASIO_DIR` 必须指到里面有 `common\asio.h` 的那一层。已编过的机器上是：
+
+`D:\SDKs\ASIO-SDK_2.3.4\ASIOSDK`
+
+指到外面的 `D:\SDKs\ASIO-SDK_2.3.4` 会找不到 `asio.h`。`构建说明.txt` 第四节写的就是外面这一层，按它设置会编出空壳。`cargo build` 仍然成功，但日志会出现 `ASIO native requested but CPAL_ASIO_DIR/asio.h missing — stub linked`。那样的 exe 不是 ASIO。
+
+有 LLVM，并且 `LIBCLANG_PATH` 指向含 `libclang.dll` 的目录时，在仓库根目录执行：
+
+```powershell
+cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" && set CPAL_ASIO_DIR=D:\SDKs\ASIO-SDK_2.3.4\ASIOSDK && set LIBCLANG_PATH=D:\SDKs\LLVM\bin && cargo build --release --features asio"
+```
+
+已编过的机器上，`C:\Program Files\LLVM\bin` 里没有 `libclang.dll`，实际用的是 `D:\SDKs\LLVM\bin`（LLVM 18.1.8）。别的机器改成自己的路径。
+
+没有 LLVM 时不要加 `--features asio`，改用：
+
+```powershell
+cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" && set CPAL_ASIO_DIR=D:\SDKs\ASIO-SDK_2.3.4\ASIOSDK && set HIFI_ASIO_NATIVE=1 && cargo build --release"
+```
+
+成功时，编译日志里要有 `ASIO native DSD shim against ...\common`，或者 `compiling SDK host objects (HIFI_ASIO_NATIVE)`。产物是 `target\release\hifi_player.exe`。不要用它覆盖日常 zip 里的 `CHIFI Player.exe`。
+
+播放端另外要有能输出 DSD 的 ASIO 驱动（索尼耳放是 Sony ASIO driver）。那是运行条件，不是编译条件。

@@ -1726,9 +1726,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
             } else if let Some(ref sess) = native_dsd {
                 let done = sess.finished();
+                let pos = sess.position_secs().min(duration.max(0.0));
                 let mut s = snap.lock();
                 s.playing = !done;
                 s.finished = done;
+                s.position_secs = pos;
                 s.duration_secs = duration;
                 s.path = current_path.clone();
                 s.peak_l = 0.0;

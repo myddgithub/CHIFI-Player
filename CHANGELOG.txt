@@ -5,6 +5,8 @@ CHIFI Player — 变更摘要
 ------
 - 安装包包含 Windows x64、macOS arm64 和 macOS Intel
 - GitHub Release 标题为 CHIFI Player 0.2.21
+- 本地 ASIO 构建带上 0.2.17–0.2.20：未压缩立体声 DFF 可 DoP、32-bit DoP、歌词区显示正在播放的采样率、直推时收起波形并把空位留给歌词且封面不动
+- SACD 的 ASIO 1-bit 仍先送约 2 秒再开声，其余边读边播
 
 0.2.20
 ------

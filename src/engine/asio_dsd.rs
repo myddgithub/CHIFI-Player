@@ -4,14 +4,20 @@
 //! - Local: `CPAL_ASIO_DIR` + `cargo build --features asio` compiles the real shim
 //!   (`cfg(asio_native_sdk)`). See `build-asio.ps1` and `构建说明.txt`.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use scarletbook::audio::FRAME_BYTES_PER_CHANNEL;
+use scarletbook::{Disc, Slot};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Seconds of DSD queued before ASIOStart. The rest of a network ISO is read while playing.
+const SACD_PREROLL_SECS: f64 = 2.0;
 
 #[link(name = "hifi_asio_dsd", kind = "static")]
 extern "C" {
@@ -185,10 +191,259 @@ pub fn load_native_track(path: &Path) -> Result<NativeDsdTrack> {
     }
 }
 
+enum ReadMsg {
+    Data(Vec<u8>),
+    Failed(String),
+}
+
+fn engine_log(msg: &str) {
+    eprintln!("[hifi-engine] {msg}");
+    let dir = crate::persist::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("engine.log"))
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+fn slot_from_u8(v: u8) -> Slot {
+    if v == 1 {
+        Slot::Multichannel
+    } else {
+        Slot::TwoChannel
+    }
+}
+
+fn sacd_native_info(path: &Path) -> Result<(PathBuf, u8, u8, f64, u8)> {
+    let (iso, area_slot, track_no) = super::dsd::parse_sacd_path(path).context("SACD path")?;
+    let file = File::open(&iso).with_context(|| format!("open {}", iso.display()))?;
+    let disc = Disc::open(BufReader::with_capacity(1 << 20, file))
+        .map_err(|e| anyhow!("SACD open: {e}"))?;
+    let area = disc
+        .toc()
+        .area(slot_from_u8(area_slot))
+        .ok_or_else(|| anyhow!("SACD area {area_slot} missing"))?;
+    let channels = area.channel_count;
+    if !(1..=2).contains(&channels) {
+        bail!("只支持 SACD 立体声或单声道（这一区是 {channels} 声道）");
+    }
+    let track = area
+        .tracks
+        .iter()
+        .find(|t| t.number == track_no)
+        .ok_or_else(|| anyhow!("SACD track {track_no} missing"))?;
+    let duration = track.duration_frames as f64 / 75.0;
+    Ok((iso, area_slot, track_no, duration, channels))
+}
+
+fn read_sacd_interleaved(
+    iso: &Path,
+    area_slot: u8,
+    track_no: u8,
+    channels: u8,
+    tx: &std::sync::mpsc::SyncSender<ReadMsg>,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let file = File::open(iso).with_context(|| format!("open {}", iso.display()))?;
+    let mut disc = Disc::open(BufReader::with_capacity(1 << 20, file))
+        .map_err(|e| anyhow!("SACD open: {e}"))?;
+    let expect = usize::from(channels) * FRAME_BYTES_PER_CHANNEL;
+    let mut batch = Vec::new();
+    batch.reserve(256 * 1024);
+    for fr in disc
+        .track_audio(slot_from_u8(area_slot), u32::from(track_no))
+        .map_err(|e| anyhow!("SACD track_audio: {e}"))?
+    {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let audio = fr.map_err(|e| anyhow!("SACD frame: {e}"))?;
+        if audio.data.len() != expect {
+            bail!(
+                "SACD frame 长度 {} 与 {channels} 声道不符",
+                audio.data.len()
+            );
+        }
+        if channels == 1 {
+            for b in &audio.data {
+                batch.push(*b);
+                batch.push(*b);
+            }
+        } else {
+            batch.extend_from_slice(&audio.data);
+        }
+        if batch.len() >= 256 * 1024 {
+            if tx.send(ReadMsg::Data(std::mem::take(&mut batch))).is_err() {
+                return Ok(());
+            }
+            batch.reserve(256 * 1024);
+        }
+    }
+    if !batch.is_empty() && tx.send(ReadMsg::Data(batch)).is_err() {
+        return Ok(());
+    }
+    Ok(())
+}
+
+fn take_preroll(rx: &Receiver<ReadMsg>, preroll_bytes: usize) -> Result<Vec<u8>> {
+    let mut pre = Vec::new();
+    loop {
+        if pre.len() >= preroll_bytes {
+            break;
+        }
+        match rx.recv() {
+            Ok(ReadMsg::Data(chunk)) => pre.extend_from_slice(&chunk),
+            Ok(ReadMsg::Failed(e)) => bail!("ASIO native SACD read failed: {e}"),
+            Err(_) => {
+                if pre.is_empty() {
+                    bail!("SACD track produced no frames");
+                }
+                break;
+            }
+        }
+    }
+    Ok(pre)
+}
+
+fn open_asio(driver_hint: Option<&str>, dsd_rate: u32, channels: i32) -> Result<*mut std::ffi::c_void> {
+    let c_clsid = driver_hint
+        .map(|s| std::ffi::CString::new(s).context("CLSID"))
+        .transpose()?;
+    let clsid_ptr = c_clsid
+        .as_ref()
+        .map(|s| s.as_ptr())
+        .unwrap_or(std::ptr::null());
+    let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
+    let rc = unsafe { hifi_asio_dsd_open(clsid_ptr, dsd_rate, channels, &mut handle) };
+    if rc != 0 || handle.is_null() {
+        bail!("ASIO native open failed: {}", last_error());
+    }
+    Ok(handle)
+}
+
+fn submit_asio(handle: *mut std::ffi::c_void, bytes: &[u8]) -> Result<()> {
+    if bytes.len() < 2 {
+        bail!("ASIO native submit failed: empty preroll");
+    }
+    let rc = unsafe { hifi_asio_dsd_submit(handle, bytes.as_ptr(), bytes.len()) };
+    if rc != 0 {
+        bail!("ASIO native submit failed: {}", last_error());
+    }
+    Ok(())
+}
+
+fn start_asio(handle: *mut std::ffi::c_void) -> Result<()> {
+    let rc = unsafe { hifi_asio_dsd_start(handle) };
+    if rc != 0 {
+        bail!("ASIO native start failed: {}", last_error());
+    }
+    Ok(())
+}
+
+fn hold_then_close(handle: *mut std::ffi::c_void, started: Instant, duration: f64, stop: &AtomicBool) {
+    if !stop.load(Ordering::SeqCst) {
+        let deadline = started + Duration::from_secs_f64(duration.max(0.1));
+        while Instant::now() < deadline {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    unsafe { hifi_asio_dsd_close(handle) };
+}
+
+/// SACD ISO: open Sony ASIO after ~2s of audio, and keep reading the rest.
+fn try_start_sacd_stream(path: &Path, driver_hint: Option<&str>) -> Result<NativeDsdSession> {
+    let (iso, area_slot, track_no, duration, channels) = sacd_native_info(path)?;
+    let dsd_rate = 2_822_400u32;
+    let preroll_bytes = (f64::from(dsd_rate) / 8.0 * SACD_PREROLL_SECS * 2.0) as usize;
+    let (tx, rx) = sync_channel::<ReadMsg>(8);
+    let reader_stop = Arc::new(AtomicBool::new(false));
+    let reader_stop_t = reader_stop.clone();
+    thread::Builder::new()
+        .name("asio-sacd-read".into())
+        .spawn(move || {
+            if let Err(e) =
+                read_sacd_interleaved(&iso, area_slot, track_no, channels, &tx, &reader_stop_t)
+            {
+                let _ = tx.send(ReadMsg::Failed(format!("{e:#}")));
+            }
+        })
+        .context("spawn asio-sacd-read")?;
+
+    let pre = match take_preroll(&rx, preroll_bytes) {
+        Ok(pre) => pre,
+        Err(e) => {
+            reader_stop.store(true, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
+    engine_log(&format!("ASIO native preroll {} bytes", pre.len()));
+
+    let handle = match open_asio(driver_hint, dsd_rate, 2) {
+        Ok(handle) => handle,
+        Err(e) => {
+            reader_stop.store(true, Ordering::SeqCst);
+            return Err(e);
+        }
+    };
+    if let Err(e) = submit_asio(handle, &pre).and_then(|()| start_asio(handle)) {
+        unsafe { hifi_asio_dsd_close(handle) };
+        reader_stop.store(true, Ordering::SeqCst);
+        return Err(e);
+    }
+
+    let started = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_t = stop.clone();
+    let handle_addr = handle as usize;
+    let join = thread::Builder::new()
+        .name("asio-native-dsd".into())
+        .spawn(move || {
+            let handle = handle_addr as *mut std::ffi::c_void;
+            loop {
+                if stop_t.load(Ordering::SeqCst) {
+                    break;
+                }
+                match rx.recv_timeout(Duration::from_millis(200)) {
+                    Ok(ReadMsg::Data(chunk)) => {
+                        if unsafe { hifi_asio_dsd_submit(handle, chunk.as_ptr(), chunk.len()) } != 0
+                        {
+                            break;
+                        }
+                    }
+                    Ok(ReadMsg::Failed(e)) => {
+                        engine_log(&format!("ASIO native SACD read failed: {e}"));
+                        break;
+                    }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            hold_then_close(handle, started, duration, &stop_t);
+            reader_stop.store(true, Ordering::SeqCst);
+            stop_t.store(true, Ordering::SeqCst);
+        })
+        .context("spawn asio-native-dsd")?;
+
+    Ok(NativeDsdSession {
+        stop,
+        join: Some(join),
+        started,
+        duration_secs: duration,
+        dsd_rate,
+    })
+}
+
 /// Live native playback session (stops on drop).
 pub struct NativeDsdSession {
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
+    started: Instant,
     pub duration_secs: f64,
     pub dsd_rate: u32,
 }
@@ -196,6 +451,11 @@ pub struct NativeDsdSession {
 impl NativeDsdSession {
     pub fn finished(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Elapsed time since ASIOStart.
+    pub fn position_secs(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
     }
 }
 
@@ -215,6 +475,9 @@ pub fn try_start_native_dsd(path: &Path, driver_hint: Option<&str>) -> Result<Na
             "ASIO native 1-bit DSD not in this build \
              (set CPAL_ASIO_DIR and rebuild with --features asio; use DoP for now)"
         );
+    }
+    if native_path_kind(path) == NativePathKind::Sacd {
+        return try_start_sacd_stream(path, driver_hint);
     }
     let track = load_native_track(path)?;
     let c_clsid = driver_hint
@@ -249,6 +512,7 @@ pub fn try_start_native_dsd(path: &Path, driver_hint: Option<&str>) -> Result<Na
         bail!("ASIO native start failed: {}", last_error());
     }
 
+    let started = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_t = stop.clone();
     let duration = track.duration_secs;
@@ -275,6 +539,7 @@ pub fn try_start_native_dsd(path: &Path, driver_hint: Option<&str>) -> Result<Na
     Ok(NativeDsdSession {
         stop,
         join: Some(join),
+        started,
         duration_secs: duration,
         dsd_rate,
     })

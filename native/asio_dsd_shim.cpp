@@ -484,10 +484,8 @@ extern "C" int hifi_asio_dsd_submit(void* handle, const uint8_t* bytes, size_t n
   auto* s = static_cast<Session*>(handle);
   try {
     std::lock_guard<std::mutex> lock(s->mu);
-    if (s->started) {
-      set_err("submit after ASIOStart");
-      return -1;
-    }
+    /* Append after ASIOStart so a network SACD can start from a short preroll.
+     * bufferSwitch copies under this same mutex. */
     const size_t pairs = nbytes / 2;
     s->ch[0].reserve(s->ch[0].size() + pairs);
     s->ch[1].reserve(s->ch[1].size() + pairs);

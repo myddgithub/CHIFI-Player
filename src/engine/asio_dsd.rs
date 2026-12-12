@@ -1259,7 +1259,7 @@ impl NativeDsdSession {
     /// Elapsed time since ASIOStart, or since the last same-rate splice.
     pub fn position_secs(&self) -> f64 {
         let now = self.paused_since.unwrap_or_else(Instant::now);
-        self.position_base + now.duration_since(self.started).as_secs_f64()
+        (self.position_base + now.duration_since(self.started).as_secs_f64()).max(0.0)
     }
 
     /// Reset the playback clock after a seek/handoff, keeping a pause anchor.
@@ -1413,7 +1413,7 @@ impl NativeDsdSession {
         self.reader_done = done;
         self.restart_clock();
         self.position_base = secs;
-        self.duration_secs = (f64::from(end - want) / 75.0) + SEEK_LEAD_SECS;
+        self.duration_secs = secs + f64::from(end - want) / 75.0;
         engine_log(&format!("ASIO native seek {secs:.1}s frame={want}"));
         Ok(self.duration_secs)
     }
@@ -1442,7 +1442,7 @@ impl NativeDsdSession {
         self.splice(queued)?;
         self.restart_clock();
         self.position_base = secs;
-        self.duration_secs = remaining + SEEK_LEAD_SECS;
+        self.duration_secs = secs + remaining;
         engine_log(&format!("ASIO native seek {secs:.1}s bytes={off}"));
         Ok(self.duration_secs)
     }
@@ -1489,7 +1489,7 @@ impl NativeDsdSession {
         self.reader_done = done;
         self.restart_clock();
         self.position_base = secs;
-        self.duration_secs = remaining + SEEK_LEAD_SECS;
+        self.duration_secs = secs + remaining;
         engine_log(&format!("ASIO native seek {secs:.1}s dff-stream"));
         Ok(self.duration_secs)
     }
@@ -1543,7 +1543,7 @@ impl NativeDsdSession {
         self.reader_done = done;
         self.restart_clock();
         self.position_base = secs;
-        self.duration_secs = remaining + SEEK_LEAD_SECS;
+        self.duration_secs = secs + remaining;
         engine_log(&format!("ASIO native seek {secs:.1}s dsf-stream"));
         Ok(self.duration_secs)
     }
@@ -1604,8 +1604,8 @@ impl NativeDsdSession {
         self.forward_join = Some(forward);
         self.reader_done = done;
         self.restart_clock();
-        self.position_base = 0.0;
-        self.duration_secs = total_secs + HANDOFF_MUTE_SECS;
+        self.position_base = -HANDOFF_MUTE_SECS;
+        self.duration_secs = total_secs;
         // A handoff replaces the playing file: seeks must now target the new
         // one, otherwise dragging keeps reopening the previous track.
         self.source = Some(SeekSource::File(path.to_path_buf()));
@@ -1810,8 +1810,8 @@ impl NativeDsdSession {
         self.reader_join = Some(reader_join);
         self.forward_join = Some(forward_join);
         self.restart_clock();
-        self.position_base = 0.0;
-        self.duration_secs = duration + HANDOFF_MUTE_SECS;
+        self.position_base = -HANDOFF_MUTE_SECS;
+        self.duration_secs = duration;
         // Point later seeks at the track that is now playing.
         self.source = Some(SeekSource::Sacd {
             iso,
@@ -1986,7 +1986,7 @@ fn try_start_sacd_stream(
         area: area_slot,
         track: track_no,
     });
-    session.duration_secs += START_LEAD_SECS;
+    session.position_base = -START_LEAD_SECS;
     Ok(session)
 }
 
@@ -2034,8 +2034,9 @@ pub fn try_start_native_dsd(
     let mut session = session_from_running(
         handle,
         track.dsd_rate,
-        track.duration_secs + START_LEAD_SECS,
+        track.duration_secs,
     )?;
+    session.position_base = -START_LEAD_SECS;
     session.reader_done.store(true, Ordering::SeqCst);
     session.source = Some(SeekSource::File(path.to_path_buf()));
     Ok(session)
@@ -2495,6 +2496,7 @@ mod dff_stream_tests {
         assert!(peak > 0.5, "signal did not move the demodulator: {peak}");
     }
 }
+
 
 
 

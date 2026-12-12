@@ -667,16 +667,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
         }
 
         for cmd in cmds {
+            // No Resume→LoadAndPlay rewrite: after a PCM fallback (Bluetooth, or
+            // DoP unavailable) a resume must continue at the cursor, not reload
+            // the track from the beginning. Real DoP/ASIO sessions are flagged
+            // by `dsd_direct` and resume through their own branch below.
             let cmd = match cmd {
-                EngineCommand::Resume
-                    if !dsd_direct
-                        && current_path.as_ref().is_some_and(|path| {
-                            dsd_mode.wants_bitperfect() && dsd_out::dop_possible(path, dsd_mode)
-                        }) =>
-                {
-                    elog("resume reloads DoP");
-                    EngineCommand::LoadAndPlay(current_path.clone().unwrap())
-                }
                 other => other,
             };
             let cmd_label = match &cmd {

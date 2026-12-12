@@ -48,6 +48,8 @@ pub enum EngineCommand {
     SetDsdMode(DsdOutputMode),
     /// PCM prefers WASAPI exclusive on the selected device. Ignored while DoP / ASIO is playing.
     SetPreferExclusive(bool),
+    /// Bit-perfect direct output: exclusive at the file rate and no DSP.
+    SetDirect(bool),
     /// `None` plays on this PC. A target is used on the next `LoadAndPlay`.
     SetCast(Option<crate::cast::CastTarget>),
     Shutdown,
@@ -247,6 +249,8 @@ fn reopen_shared(
     {
         Ok(info) => {
             publish_open(&info, buffer, snap, pcm_sr, output_open, preferred);
+            // Shared output is never bit-perfect.
+            buffer.lock().direct = false;
             true
         }
         Err(e) => {
@@ -440,7 +444,7 @@ fn retarget_output(
         let pos = if old_sr == 0 {
             0.0
         } else {
-            (b.cursor as f64 / 2.0) / old_sr as f64
+            ((b.base_frames + b.cursor / 2) as f64) / old_sr as f64
         };
         (pos, (b.playing && !b.finished) || force_playing)
     };
@@ -483,6 +487,7 @@ fn retarget_output(
                     {
                         let mut b = buffer.lock();
                         b.samples = decoded.samples;
+                        b.base_frames = 0;
                         b.input_done = true;
                         let max_c = b.samples.len().saturating_sub(2);
                         b.cursor = (frame * 2).min(max_c);
@@ -569,6 +574,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     // Saved render-endpoint name. `None` follows the OS default on each open.
     let mut preferred_output: Option<String> = None;
     let mut prefer_exclusive = false;
+    let mut direct_out = false;
     let mut pcm_exclusive = false;
     let mut last_default_name: Option<String> = None;
     let mut seen_endpoints: Vec<String> = Vec::new();
@@ -590,7 +596,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let dop_running = Arc::new(AtomicBool::new(false));
     let mut dop_join: Option<thread::JoinHandle<()>> = None;
     let mut native_dsd: Option<super::asio_dsd::NativeDsdSession> = None;
-    /// Last track whose DSD waveform was requested, so it is built once.
+    // Last track whose DSD waveform was requested, so it is built once.
     let mut wave_path: Option<PathBuf> = None;
     let mut cast_target: Option<crate::cast::CastTarget> = None;
     let mut casting: Option<crate::cast::CastSession> = None;
@@ -692,6 +698,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::SetMode(_) => "SetMode".into(),
                 EngineCommand::SetDsdMode(_) => "SetDsdMode".into(),
                 EngineCommand::SetPreferExclusive(on) => format!("SetPreferExclusive {on}"),
+    EngineCommand::SetDirect(on) => format!("SetDirect {on}"),
                 EngineCommand::SetCast(target) => format!(
                     "SetCast {}",
                     target.as_ref().map(|t| t.label()).unwrap_or("local")
@@ -825,6 +832,20 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         &mut pcm_exclusive,
                     );
                 }
+                EngineCommand::SetDirect(on) => {
+                    direct_out = on;
+                    let applied = on && pcm_exclusive && !dsd_direct && current_path.is_some();
+                    buffer.lock().direct = applied;
+                    elog(&format!("direct {on} applied={applied}"));
+                    let mut s = snap.lock();
+                    s.status = if on && !applied {
+                        "直出需要独占输出（且非 DSD），当前按普通处理".into()
+                    } else if on {
+                        "直出（bit-perfect）已启用：EQ/音量/限幅已旁路".into()
+                    } else {
+                        "已退出直出".into()
+                    };
+                }
                 EngineCommand::OutputEndpoints {
                     names,
                     default_name,
@@ -938,6 +959,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             prefer_exclusive,
                             &mut pcm_exclusive,
                         );
+                        buffer.lock().direct = direct_out && pcm_exclusive && !dsd_direct;
                         lost_while_playing = false;
                     }
                 }
@@ -1039,7 +1061,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     if old_sr == 0 {
                                         0.0
                                     } else {
-                                        (b.cursor as f64 / 2.0) / old_sr as f64
+                                        ((b.base_frames + b.cursor / 2) as f64) / old_sr as f64
                                     }
                                 };
                                 let native = current_path
@@ -1074,6 +1096,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                             {
                                                 let mut b = buffer.lock();
                                                 b.samples = decoded.samples;
+                                                b.base_frames = 0;
                                                 b.input_done = true;
                                                 current_decode = None;
                                                 let max_c = b.samples.len().saturating_sub(2);
@@ -1094,9 +1117,31 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 elog("resume: output reopened");
                             }
                         }
+                        let need_restart = {
+                            let b = buffer.lock();
+                            !b.samples.is_empty()
+                                && b.base_frames > 0
+                                && (b.finished
+                                    || (b.input_done && b.cursor + 1 >= b.samples.len()))
+                        };
+                        if need_restart {
+                            // Trimmed window at EOF: restart the stream from 0.
+                            if let Some(p) = current_path.clone() {
+                                if let Ok(st) = decoder::PcmStream::open(&p, target_sr) {
+                                    let mut nb = buffer.lock();
+                                    nb.samples.clear();
+                                    nb.base_frames = 0;
+                                    nb.cursor = 0;
+                                    nb.input_done = false;
+                                    current_decode = Some(st);
+                                }
+                            }
+                        }
                         let mut b = buffer.lock();
                         if !b.samples.is_empty() {
-                            if b.finished || (b.input_done && b.cursor + 1 >= b.samples.len()) {
+                            let at_end =
+                                b.finished || (b.input_done && b.cursor + 1 >= b.samples.len());
+                            if at_end {
                                 b.cursor = 0;
                             }
                             b.playing = true;
@@ -1190,18 +1235,55 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         d.cursor = (frame * 2).min(d.samples.len().saturating_sub(2));
                         d.finished = false;
                     } else {
-                        let idx = (secs.max(0.0) * target_sr as f64) as usize * 2;
+                        let target_frames = (secs.max(0.0) * target_sr as f64) as usize;
                         let mut b = buffer.lock();
                         b.finished = false;
                         b.rate_frac = 0.0;
                         b.stretch.reset();
-                        if b.input_done || idx + 1 < b.samples.len() {
+                        if target_frames < b.base_frames {
+                            // The target is older than the retained window: reopen
+                            // the stream and skip ahead without keeping the audio.
+                            drop(b);
+                            let mut reopened = false;
+                            if let Some(p) = current_path.clone() {
+                                match decoder::PcmStream::open(&p, target_sr) {
+                                    Ok(mut st) => {
+                                        let mut skipped = 0usize;
+                                        while skipped < target_frames {
+                                            match st.pull(8192) {
+                                                Ok(c) if !c.is_empty() => skipped += c.len() / 2,
+                                                _ => break,
+                                            }
+                                        }
+                                        let mut b = buffer.lock();
+                                        b.samples.clear();
+                                        b.base_frames = target_frames.min(skipped);
+                                        b.cursor = 0;
+                                        b.input_done = false;
+                                        b.finished = false;
+                                        b.playing = false;
+                                        b.stretch.reset();
+                                        current_decode = Some(st);
+                                        page_shown = None;
+                                        seek_need = None;
+                                        reopened = true;
+                                    }
+                                    Err(e) => elog(&format!("seek reopen: {e:#}")),
+                                }
+                            }
+                            if reopened {
+                                continue;
+                            }
+                            b = buffer.lock();
+                        }
+                        let idx_rel = target_frames.saturating_sub(b.base_frames) * 2;
+                        if b.input_done || idx_rel + 1 < b.samples.len() {
                             let max_c = b.samples.len().saturating_sub(2);
-                            b.cursor = idx.min(max_c);
+                            b.cursor = idx_rel.min(max_c);
                             seek_need = None;
                         } else {
                             b.cursor = b.samples.len() & !1;
-                            seek_need = Some(idx);
+                            seek_need = Some(target_frames * 2);
                         }
                         page_shown = None;
                     }
@@ -1393,6 +1475,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         {
                             let mut b = buffer.lock();
                             b.samples = ready.samples;
+                            b.base_frames = 0;
                             b.input_done = current_decode.is_none();
                             b.cursor = 0;
                             b.playing = true;
@@ -1473,6 +1556,13 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             }
                         }
                         target_sr = pcm_sr;
+                        // Direct output only when this stream is exclusive at
+                        // the file's own rate; DSD conversion goes through DSP.
+                        let direct_applied = direct_out && pcm_exclusive && !is_dsd;
+                        buffer.lock().direct = direct_applied;
+                        if direct_out && !direct_applied {
+                            elog("direct requested but not applied (needs exclusive PCM)");
+                        }
                     }
                     snap.lock().status = if is_dsd
                         && dsd_mode.wants_bitperfect()
@@ -1733,6 +1823,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 {
                                     let mut b = buffer.lock();
                                     b.samples = decoded.samples;
+                                    b.base_frames = 0;
                                     b.input_done = true;
                                     b.cursor = 0;
                                     b.playing = true;
@@ -1769,6 +1860,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 {
                                     let mut b = buffer.lock();
                                     b.samples.clear();
+                                    b.base_frames = 0;
                                     b.input_done = false;
                                     b.cursor = 0;
                                     b.playing = false;
@@ -2063,6 +2155,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             {
                                 let mut b = buffer.lock();
                                 b.samples = ready.samples;
+                                b.base_frames = 0;
                                 b.input_done = current_decode.is_none();
                                 b.cursor = 0;
                                 b.playing = true;
@@ -2077,6 +2170,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     current_decode = Some(stream);
                                     let mut b = buffer.lock();
                                     b.samples.clear();
+                                    b.base_frames = 0;
                                     b.input_done = false;
                                     b.cursor = 0;
                                     b.playing = false;
@@ -2140,7 +2234,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     mono_short,
                 ) = {
                     let b = buffer.lock();
-                    let pos = (b.cursor as f64 / 2.0) / target_sr.max(1) as f64;
+                    let pos = ((b.base_frames + b.cursor / 2) as f64) / target_sr.max(1) as f64;
                     live_spec_tick = live_spec_tick.wrapping_add(1);
                     let mono_short = if b.playing
                         && !b.samples.is_empty()
@@ -2213,6 +2307,12 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     // Soft status while pre-converting the next DSF during playback.
                     if s.status == "playing" || s.status.starts_with("playing ·") {
                         s.status = "playing · 预转换下一曲…".into();
+                    }
+                }
+                if let Some(err) = buffer.lock().stream_error.clone() {
+                    if finished_ui {
+                        s.error = Some(format!("播放中断：{err} — 点播放可重试"));
+                        s.status = "播放中断（读取错误）".into();
                     }
                 }
             }
@@ -2319,6 +2419,12 @@ fn pump_pcm(
     let Some(stream) = decode.as_mut() else {
         return;
     };
+    {
+        let mut b = buffer.lock();
+        if b.samples.is_empty() {
+            b.stream_error = None;
+        }
+    }
     let sr_f = sr.max(1) as f64;
     let (decoded_frames, cursor_frames) = {
         let b = buffer.lock();
@@ -2351,16 +2457,25 @@ fn pump_pcm(
     }
     let eof = failed || stream.is_eof();
     if eof {
+        if let Some(err) = stream.error.clone() {
+            elog(&format!("stream ended early: {err}"));
+            buffer.lock().stream_error = Some(err);
+        }
+    }
+    if eof {
         *decode = None;
     }
     let mut b = buffer.lock();
     if eof {
         b.input_done = true;
     }
+    // Bound memory on long high-rate tracks.
+    super::output::trim_consumed(&mut b, sr_f);
     if let Some(idx) = *seek_need {
-        if b.samples.len() > idx || b.input_done {
+        let idx_rel = idx.saturating_sub(b.base_frames * 2);
+        if b.samples.len() > idx_rel || b.input_done {
             let max_c = b.samples.len().saturating_sub(2);
-            b.cursor = idx.min(max_c);
+            b.cursor = idx_rel.min(max_c);
             b.finished = false;
             b.rate_frac = 0.0;
             b.stretch.reset();
@@ -2478,7 +2593,7 @@ fn publish_page(
         if frames == 0 {
             return;
         }
-        let pos = (b.cursor as f64 / 2.0) / sr as f64;
+        let pos = ((b.base_frames + b.cursor / 2) as f64) / sr as f64;
         let page = if pos <= 0.0 {
             0
         } else {
@@ -2486,8 +2601,15 @@ fn publish_page(
         };
         let page_start = page as f64 * PAGE_SECS;
         let page_end = (page_start + PAGE_SECS).min(duration.max(page_start + 0.05));
-        let start_f = (page_start * sr as f64) as usize;
-        let end_f = ((page_end * sr as f64) as usize).max(start_f + 1);
+        let start_f_abs = (page_start * sr as f64) as usize;
+        if start_f_abs < b.base_frames {
+            // The page slipped out of the retained window; wait for the next one.
+            return;
+        }
+        let start_f = start_f_abs - b.base_frames;
+        let end_f = ((page_end * sr as f64) as usize)
+            .saturating_sub(b.base_frames)
+            .max(start_f + 1);
         if frames <= start_f {
             return;
         }
@@ -2502,9 +2624,9 @@ fn publish_page(
                 if have_end && *complete {
                     return;
                 }
-                // Streaming decode fills a page gradually; refresh once ~50 ms
-                // more audio is available so the playhead stays aligned.
-                if !have_end && take_frames < shown_frames + (sr as usize / 20) {
+                // Rebuilding the 4 s page is expensive; at 192 kHz a 50 ms
+                // cadence starved the exclusive callback. Refresh ~3x per second.
+                if !have_end && take_frames < shown_frames + (sr as usize / 3) {
                     return;
                 }
             }
@@ -2519,14 +2641,18 @@ fn publish_page(
         (slice, page_start, page_secs)
     };
     let wave = build_waveform(&slice, 384);
-    let mut mono = Vec::with_capacity(slice.len() / 2);
+    // Analyse at ~32 kHz regardless of the file rate: the spectrogram/pitch
+    // FFTs dominated CPU on 192 kHz material. The waveform above stays full-rate.
+    let step = ((sr as usize + 31_999) / 32_000).max(1);
+    let analysis_sr = (sr as usize / step).max(8_000) as u32;
+    let mut mono = Vec::with_capacity(slice.len() / 2 / step + 1);
     let mut i = 0;
     while i + 1 < slice.len() {
         mono.push((slice[i] + slice[i + 1]) * 0.5);
-        i += 2;
+        i += 2 * step;
     }
-    let spec = spectrogram::build_from_mono(&mono, 160, 96, sr);
-    let contour = pitch::contour_from_mono(&mono, sr, 96);
+    let spec = spectrogram::build_from_mono(&mono, 160, 96, analysis_sr);
+    let contour = pitch::contour_from_mono(&mono, analysis_sr, 96);
     let mut s = snap.lock();
     s.live_wave = wave;
     s.live_spectrogram = spec;
@@ -2715,4 +2841,10 @@ mod tests {
         }
     }
 }
+
+
+
+
+
+
 

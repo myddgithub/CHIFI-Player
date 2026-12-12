@@ -1,4 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Helper APIs are kept for tests and experiments; keep the build log clean.
+#![allow(dead_code)]
 
 mod app;
 mod brand;
@@ -56,6 +58,21 @@ fn load_app_icon() -> Option<eframe::egui::IconData> {
 
 fn main() -> eframe::Result<()> {
     let t0 = Instant::now();
+    // `panic = "abort"` in release: a panic otherwise exits without a trace.
+    std::panic::set_hook(Box::new(|info| {
+        let dir = std::env::var_os("APPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("HiFiPlayer");
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("panic.log"))
+        {
+            let _ = writeln!(f, "{info}");
+        }
+    }));
     startup_log(&format!("=== start pid={} ===", std::process::id()));
 
     // Before the first HWND: pin a stable AppUserModelID so the taskbar does not
@@ -103,3 +120,4 @@ fn main() -> eframe::Result<()> {
         }),
     )
 }
+

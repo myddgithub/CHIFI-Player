@@ -50,9 +50,17 @@ pub struct AppState {
     /// Positive = lyrics earlier (向前); negative = lyrics later (向后).
     #[serde(default)]
     pub lyrics_offsets: HashMap<String, f64>,
-    /// PCM tries WASAPI exclusive on the selected device. Missing in old libraries.
+    /// PCM tries WASAPI exclusive on the selected device, at the file's own rate.
+    /// Missing in old libraries.
     #[serde(default)]
     pub prefer_exclusive: bool,
+    /// One-time migration marker: 0.2.62 enables exclusive output for configs
+    /// saved before the flag existed.
+    #[serde(default)]
+    pub exclusive_migrated: bool,
+    /// Bit-perfect direct output: exclusive at the file rate with DSP bypassed.
+    #[serde(default)]
+    pub direct: bool,
     /// Empty plays on this PC. `upnp\tlocation\tname` or `cc\thost\tport\tname`.
     #[serde(default)]
     pub cast_target: String,
@@ -284,6 +292,12 @@ pub fn load() -> Option<AppState> {
     // Do NOT call Path::is_file / exists here — on slow / offline / network
     // volumes a large library can stall startup for a minute+. Missing files
     // are pruned later via `prune_missing_tracks` on a background thread.
+    // 0.2.62: exclusive at the source rate becomes the default for everyone,
+    // once, so existing configs that predate the flag get it too.
+    if !state.exclusive_migrated {
+        state.prefer_exclusive = true;
+        state.exclusive_migrated = true;
+    }
     if let Some(session) = load_session() {
         apply_session(&mut state, session);
     }
@@ -371,7 +385,6 @@ pub fn save(state: &AppState) -> Result<()> {
     let dir = data_dir();
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = state_path();
-    let bak = path.with_extension("json.bak");
     let tmp = dir.join("library.json.tmp");
     // Stream into the temp file: building a 56 MB Vec for every save doubled the
     // peak memory and took longer than the disk needed.
@@ -445,6 +458,8 @@ mod tests {
             output_device: String::new(),
             lyrics_offsets: HashMap::new(),
             prefer_exclusive: false,
+            exclusive_migrated: true,
+            direct: false,
             cast_target: String::new(),
             profiles: Vec::new(),
             active_profile: String::new(),
@@ -479,6 +494,8 @@ mod tests {
             output_device: String::new(),
             lyrics_offsets: HashMap::new(),
             prefer_exclusive: true,
+            exclusive_migrated: true,
+            direct: false,
             cast_target: String::new(),
             profiles: vec![ListenProfile {
                 name: "night".into(),
@@ -568,3 +585,5 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+

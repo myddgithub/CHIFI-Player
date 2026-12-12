@@ -469,6 +469,9 @@ pub fn db_to_gain(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
+#[allow(dead_code)]
 pub fn gain_to_db(g: f32) -> f32 {
     20.0 * g.max(1e-8).log10()
 }
+
+

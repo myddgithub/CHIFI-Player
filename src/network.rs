@@ -260,7 +260,7 @@ pub fn cache_media_url(url: &str, title_hint: &str) -> Result<PathBuf> {
         .timeout(Duration::from_secs(60))
         .call()
         .with_context(|| format!("GET {url}"))?;
-    let mut reader = resp.into_reader();
+    let reader = resp.into_reader();
     let mut out = Vec::new();
     reader
         .take(80 * 1024 * 1024)
@@ -492,3 +492,4 @@ USN: uuid:abc-123::urn:schemas-upnp-org:device:MediaServer:1\r\n\r\n";
         );
     }
 }
+

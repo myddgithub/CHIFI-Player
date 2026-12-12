@@ -15,6 +15,7 @@ use symphonia::core::probe::Hint;
 
 pub struct DecodedTrack {
     pub sample_rate: u32,
+    #[allow(dead_code)]
     pub channels: usize,
     /// Interleaved stereo f32 (always 2 channels after decode).
     pub samples: Vec<f32>,
@@ -281,6 +282,11 @@ pub struct PcmStream {
     resampler: Option<FftFixedIn<f32>>,
     pend_l: Vec<f32>,
     pend_r: Vec<f32>,
+    /// Resampled samples produced beyond the last `pull()` request.
+    res_pend: Vec<f32>,
+    /// Last read/decode error; distinguishes a truncated stream from a real EOF.
+    pub error: Option<String>,
+    io_retries: u32,
     eof_src: bool,
     eof_out: bool,
     duration_secs: f64,
@@ -335,6 +341,9 @@ impl PcmStream {
             resampler,
             pend_l: Vec::new(),
             pend_r: Vec::new(),
+            res_pend: Vec::new(),
+            error: None,
+            io_retries: 0,
             eof_src: false,
             eof_out: false,
             duration_secs,
@@ -390,12 +399,21 @@ impl PcmStream {
     fn pull_resampled(&mut self, max_frames: usize) -> Result<Vec<f32>> {
         const CHUNK: usize = 1024;
         let mut out = Vec::with_capacity(max_frames * 2);
+        // A resampler call always yields a fixed number of frames; serve the
+        // leftover from the previous call before producing more. Dropping that
+        // surplus (the old behaviour) punched a hole into the stream every few
+        // milliseconds, which is the crackle heard on 96 kHz FLAC.
+        if !self.res_pend.is_empty() {
+            let take = (self.res_pend.len() / 2).min(max_frames);
+            out.extend(self.res_pend.drain(..take * 2));
+        }
         while out.len() / 2 < max_frames {
             while self.pend_l.len() < CHUNK && !self.eof_src {
                 if !self.decode_packet()? {
                     break;
                 }
             }
+            let mut produced: Vec<f32> = Vec::new();
             let resampler = self.resampler.as_mut().expect("resampler");
             if self.pend_l.len() >= CHUNK {
                 let l: Vec<f32> = self.pend_l.drain(..CHUNK).collect();
@@ -407,31 +425,50 @@ impl PcmStream {
                     v
                 };
                 let frames = resampler.process(&[&l, &r], None).context("resample")?;
-                push_interleaved(&mut out, &frames[0], &frames[1]);
+                push_interleaved(&mut produced, &frames[0], &frames[1]);
             } else if self.eof_src {
                 let rem = self.pend_l.len();
                 if rem == 0 {
-                    if let Ok(frames) = resampler.process_partial::<Vec<f32>>(None, None) {
-                        push_interleaved(&mut out, &frames[0], &frames[1]);
+                    // Drain the resampler's internal delay. `process_partial(None)`
+                    // keeps returning padded chunks instead of an empty one, so a
+                    // while-until-empty loop hung the engine thread at every track
+                    // end; cap the flush instead.
+                    for _ in 0..8 {
+                        match resampler.process_partial::<Vec<f32>>(None, None) {
+                            Ok(frames) if !frames[0].is_empty() => {
+                                push_interleaved(&mut produced, &frames[0], &frames[1]);
+                            }
+                            _ => break,
+                        }
                     }
                     self.eof_out = true;
-                    break;
+                } else {
+                    let l = self.pend_l.drain(..).collect::<Vec<_>>();
+                    let mut r = self.pend_r.drain(..).collect::<Vec<_>>();
+                    r.resize(l.len(), 0.0);
+                    let frames = resampler
+                        .process_partial(Some(&[l, r]), None)
+                        .context("resample tail")?;
+                    push_interleaved(&mut produced, &frames[0], &frames[1]);
+                    self.eof_out = true;
                 }
-                let l = self.pend_l.drain(..).collect::<Vec<_>>();
-                let mut r = self.pend_r.drain(..).collect::<Vec<_>>();
-                r.resize(l.len(), 0.0);
-                let frames = resampler
-                    .process_partial(Some(&[l, r]), None)
-                    .context("resample tail")?;
-                push_interleaved(&mut out, &frames[0], &frames[1]);
-                self.eof_out = true;
-                break;
             } else {
                 break;
             }
-        }
-        if out.len() / 2 > max_frames {
-            out.truncate(max_frames * 2);
+            if produced.is_empty() {
+                if self.eof_out {
+                    break;
+                }
+                continue;
+            }
+            let need = max_frames - out.len() / 2;
+            let have = produced.len() / 2;
+            if have <= need {
+                out.extend_from_slice(&produced);
+            } else {
+                out.extend_from_slice(&produced[..need * 2]);
+                self.res_pend.extend_from_slice(&produced[need * 2..]);
+            }
         }
         Ok(out)
     }
@@ -448,11 +485,18 @@ impl PcmStream {
                     self.decoder.reset();
                     continue;
                 }
-                Err(SymError::IoError(_)) => {
+                Err(SymError::IoError(e)) => {
+                    self.io_retries += 1;
+                    self.error = Some(format!("读取错误（第 {} 次）: {e}", self.io_retries));
+                    if self.io_retries <= 5 {
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        continue;
+                    }
                     self.eof_src = true;
                     return Ok(false);
                 }
-                Err(_) => {
+                Err(e) => {
+                    self.error = Some(format!("读取错误: {e}"));
                     self.eof_src = true;
                     return Ok(false);
                 }
@@ -466,11 +510,8 @@ impl PcmStream {
                     return Ok(!self.pend_l.is_empty());
                 }
                 Err(SymError::DecodeError(_)) => continue,
-                Err(SymError::IoError(_)) => {
-                    self.eof_src = true;
-                    return Ok(false);
-                }
-                Err(_) => {
+                Err(e) => {
+                    self.error = Some(format!("解码错误: {e}"));
                     self.eof_src = true;
                     return Ok(false);
                 }
@@ -822,4 +863,116 @@ mod tests {
         assert!((l[1] - (S * 0.5) * g).abs() < 1e-5);
         assert!((r[1] - (1.0 + S * 0.5 + S * 0.5) * g).abs() < 1e-5);
     }
+
+    #[test]
+    #[ignore]
+    fn analyze_decoded_clicks() {
+        let Ok(p) = std::env::var("CHIFI_FLAC") else { return };
+        for target in [48000u32, 96000u32] {
+        let d = decode_file(std::path::Path::new(&p), target).expect("decode");
+        let s = &d.samples;
+        let mut peak = 0.0f32;
+        let mut maxd = 0.0f32;
+        let mut clicks = 0usize;
+        let mut prev_l = 0.0f32;
+        let mut prev_r = 0.0f32;
+        for (i, &v) in s.iter().enumerate() {
+            assert!(v.is_finite(), "non-finite at {i}");
+            peak = peak.max(v.abs());
+            if i % 2 == 0 {
+                let delta = (v - prev_l).abs();
+                if delta > maxd { maxd = delta; }
+                if delta > 0.5 { clicks += 1; if clicks <= 12 { println!("click at frame {} (mod 512 = {})", i/2, (i/2)%512); } }
+                prev_l = v;
+            } else {
+                let delta = (v - prev_r).abs();
+                if delta > maxd { maxd = delta; }
+                if delta > 0.5 { clicks += 1; }
+                prev_r = v;
+            }
+        }
+        println!(
+            "target={target} frames={} sr={} peak={peak:.4} max_delta={maxd:.4} clicks={clicks}",
+            s.len() / 2, d.sample_rate
+        );
+        }
+    }
+
+    #[test]
+    fn streamed_resample_keeps_every_sample() {
+        let sr = 44_100u32;
+        let n = sr as usize;
+        let mut body = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            let v = (i as f32 * 2.0 * std::f32::consts::PI * 440.0 / sr as f32).sin() * 0.5;
+            let s = (v * 32_767.0) as i16;
+            body.extend_from_slice(&s.to_le_bytes());
+            body.extend_from_slice(&s.to_le_bytes());
+        }
+        let data_len = body.len() as u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend_from_slice(&body);
+        let path = std::env::temp_dir().join("chifi-stream-resample-test.wav");
+        std::fs::write(&path, &wav).unwrap();
+
+        let mut stream = PcmStream::open(&path, 48_000).unwrap();
+        let mut frames = 0usize;
+        let mut prev_l = 0.0f32;
+        let mut max_jump = 0.0f32;
+        loop {
+            let out = stream.pull(137).unwrap();
+            if out.is_empty() {
+                break;
+            }
+            for f in out.chunks_exact(2) {
+                if frames > 0 {
+                    max_jump = max_jump.max((f[0] - prev_l).abs());
+                }
+                prev_l = f[0];
+                frames += 1;
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        assert!((frames as i64 - 48_000).abs() < 1_024, "frames={frames}");
+        assert!(max_jump < 0.2, "lost samples at pull boundary: {max_jump}");
+    }
+
+    #[test]
+    #[ignore]
+    fn stream_real_flac() {
+        let Ok(p) = std::env::var("CHIFI_FLAC") else { return };
+        let mut s = PcmStream::open(std::path::Path::new(&p), 48000).expect("open");
+        let mut frames = 0usize;
+        let mut iters = 0usize;
+        loop {
+            let out = s.pull(2048).expect("pull");
+            iters += 1;
+            if out.is_empty() {
+                break;
+            }
+            frames += out.len() / 2;
+            if iters % 200 == 0 { println!("iter={iters} frames={frames} secs={:.1}", frames as f64/48000.0); }
+            assert!(iters < 500_000, "runaway pull loop");
+            if frames > 20_000_000 {
+                break;
+            }
+        }
+        println!("frames={frames} iters={iters} secs={:.2}", frames as f64 / 48000.0);
+    }
 }
+
+
+
+

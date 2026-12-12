@@ -9,7 +9,7 @@ use scarletbook::audio::FRAME_BYTES_PER_CHANNEL;
 use scarletbook::{AreaIndex, Disc, IndexOptions, Slot};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
@@ -33,7 +33,8 @@ const READ_AHEAD_SECS: f64 = 12.0;
 #[link(name = "hifi_asio_dsd", kind = "static")]
 extern "C" {
     fn hifi_asio_dsd_available() -> i32;
-    fn hifi_asio_dsd_probe(clsid_utf8: *const i8) -> i32;
+    #[allow(dead_code)]
+fn hifi_asio_dsd_probe(clsid_utf8: *const i8) -> i32;
     fn hifi_asio_dsd_open(
         clsid_utf8: *const i8,
         dsd_rate: u32,
@@ -101,6 +102,7 @@ pub fn native_dsd_available() -> bool {
 }
 
 /// Probe a driver CLSID (or `None` for default) for DSD capability.
+#[allow(dead_code)]
 pub fn probe_driver_dsd(clsid: Option<&str>) -> Result<bool> {
     let c = clsid
         .map(|s| std::ffi::CString::new(s).context("CLSID"))
@@ -1000,7 +1002,7 @@ fn read_dsf_from(
         let n = info.block_size.min(remaining);
         let mut left = vec![0u8; n];
         file.read_exact(&mut left).context("DSF block")?;
-        let mut right = if channels == 2 {
+        let right = if channels == 2 {
             let mut v = vec![0u8; n];
             file.read_exact(&mut v).context("DSF block")?;
             v
@@ -2149,6 +2151,7 @@ pub struct WavePoint {
 /// This never decodes to PCM: it walks the file (or the SACD frames) and takes
 /// the bit density of each window, which is what a level display needs. Results
 /// are cached next to the PCM cache, keyed by path + size + mtime.
+#[allow(dead_code)]
 pub fn waveform_cached(path: &Path, bins: usize) -> Vec<WavePoint> {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -2496,6 +2499,12 @@ mod dff_stream_tests {
         assert!(peak > 0.5, "signal did not move the demodulator: {peak}");
     }
 }
+
+
+
+
+
+
 
 
 

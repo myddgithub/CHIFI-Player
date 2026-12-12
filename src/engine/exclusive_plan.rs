@@ -1,8 +1,11 @@
 //! Exclusive PCM format order. No COM — safe to unit-test without opening a device.
 
 /// 24-bit PCM packed into the high 24 bits of a 32-bit container (WASAPI exclusive).
+/// Scaling by 2^23 (not 2^23-1) makes a 24-bit source round-trip bit-exactly.
 pub fn pack_pcm24_left(sample: f32) -> i32 {
-    let v = (sample.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+    let v = (sample.clamp(-1.0, 1.0) * 8_388_608.0)
+        .round()
+        .clamp(-8_388_608.0, 8_388_607.0) as i32;
     v << 8
 }
 
@@ -198,7 +201,7 @@ mod tests {
     fn pcm24_is_left_aligned() {
         assert_eq!(pack_pcm24_left(0.0), 0);
         assert_eq!(pack_pcm24_left(1.0), 0x7fff_ff00);
-        assert_eq!(pack_pcm24_left(-1.0), (0x7fff_ffu32 << 8) as i32 * -1);
+        assert_eq!(pack_pcm24_left(-1.0), i32::MIN);
     }
 
     #[test]

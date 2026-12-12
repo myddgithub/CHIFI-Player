@@ -14,6 +14,8 @@ use super::timestretch::WsolaStretch;
 
 pub struct SharedBuffer {
     pub samples: Vec<f32>,
+    /// Absolute frame index of samples[0] (consumed audio is trimmed away).
+    pub base_frames: usize,
     pub cursor: usize,
     pub playing: bool,
     pub finished: bool,
@@ -28,6 +30,12 @@ pub struct SharedBuffer {
     pub stretch: WsolaStretch,
     /// Cleared by the cpal stream error callback (device unplugged / monitor sleep).
     pub stream_ok: Arc<AtomicBool>,
+    /// Bit-perfect direct output: skip EQ/volume/limiter entirely. Only set
+    /// while an exclusive stream is open at the file's own rate.
+    pub direct: bool,
+    /// Set when the decoder stopped because of a read/decode error rather than
+    /// a real end of file (network drives do this).
+    pub stream_error: Option<String>,
 }
 
 impl SharedBuffer {
@@ -35,6 +43,7 @@ impl SharedBuffer {
         let _ = sample_rate;
         Self {
             samples: Vec::new(),
+            base_frames: 0,
             cursor: 0,
             playing: false,
             finished: false,
@@ -44,6 +53,8 @@ impl SharedBuffer {
             rate_frac: 0.0,
             stretch: WsolaStretch::new(1.0),
             stream_ok: Arc::new(AtomicBool::new(false)),
+            direct: false,
+            stream_error: None,
         }
     }
 }
@@ -52,6 +63,7 @@ pub struct OutputDevice {
     pub sample_rate: u32,
     pub channels: u16,
     _stream: Stream,
+    #[allow(dead_code)]
     pub buffer: Arc<Mutex<SharedBuffer>>,
     pub device_name: String,
     pub exclusive: bool,
@@ -245,8 +257,43 @@ pub fn fill_stereo_frames(guard: &mut SharedBuffer, frames: usize) -> Vec<f32> {
             guard.rate_frac = 0.0;
         }
     }
-    guard.dsp.process_interleaved(&mut tmp);
+    if guard.direct {
+        // Bit-perfect: samples go to the DAC untouched; only the meters are
+        // derived (they read the buffer, they do not modify it).
+        let mut pl = 0.0f32;
+        let mut pr = 0.0f32;
+        let mut sl = 0.0f64;
+        let mut sr = 0.0f64;
+        for f in tmp.chunks_exact(2) {
+            pl = pl.max(f[0].abs());
+            pr = pr.max(f[1].abs());
+            sl += f64::from(f[0]) * f64::from(f[0]);
+            sr += f64::from(f[1]) * f64::from(f[1]);
+        }
+        let n = (tmp.len() / 2).max(1) as f64;
+        guard.dsp.peak_l = pl;
+        guard.dsp.peak_r = pr;
+        guard.dsp.rms_l = (sl / n).sqrt() as f32;
+        guard.dsp.rms_r = (sr / n).sqrt() as f32;
+    } else {
+        guard.dsp.process_interleaved(&mut tmp);
+    }
     tmp
+}
+
+/// Drop audio far behind the playhead so a long high-rate track does not pin
+/// gigabytes of decoded f32 in RAM. `base_frames` records the absolute frame of
+/// `samples[0]`, so positions and seeks stay valid.
+pub fn trim_consumed(b: &mut SharedBuffer, sample_rate: f64) {
+    let keep = (8.0 * sample_rate) as usize;
+    let cur = b.cursor / 2;
+    if cur > keep + (30.0 * sample_rate) as usize {
+        let drop_frames = (cur - keep).min(b.samples.len() / 2);
+        let drop = drop_frames * 2;
+        b.samples.drain(..drop);
+        b.cursor = b.cursor.saturating_sub(drop);
+        b.base_frames += drop_frames;
+    }
 }
 
 fn build_stream<T>(
@@ -526,6 +573,17 @@ mod tests {
         );
         assert!(arriving_bluetooth(&next, &next, &bt).is_none());
         assert!(arriving_bluetooth(&prev, &next, &[]).is_none());
+    }
+    #[test]
+    fn trim_consumed_keeps_a_window_behind_the_playhead() {
+        let sr = 48_000.0f64;
+        let mut b = SharedBuffer::new(sr as f32);
+        b.samples = vec![0.25f32; sr as usize * 2 * 60]; // 60 s
+        b.cursor = b.samples.len();
+        super::trim_consumed(&mut b, sr);
+        assert_eq!(b.base_frames, 52 * 48_000);
+        assert!((b.cursor / 2) as f64 / sr <= 8.01);
+        assert_eq!(b.samples.len() / 2, 8 * 48_000);
     }
 }
 

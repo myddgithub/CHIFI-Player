@@ -1,7 +1,6 @@
 //! OS media keys / Now Playing (SMTC on Windows, Control Center on macOS).
 //! On other platforms this is a no-op stub so Linux CI can compile without libdbus.
 
-use std::path::Path;
 
 #[derive(Clone, Debug)]
 pub enum MediaCmd {
@@ -222,3 +221,4 @@ impl OsMedia {
     ) {
     }
 }
+

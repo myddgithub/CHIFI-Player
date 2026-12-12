@@ -57,6 +57,7 @@ pub fn contour_from_mono(mono: &[f32], sample_rate: u32, cols: usize) -> PitchCo
 
 /// Full-track overview: sample short windows at original rate so F0 stays valid
 /// (unlike magnitude spectrogram overview which may heavily decimate).
+#[allow(dead_code)]
 pub fn contour_from_stereo_overview(
     samples: &[f32],
     sample_rate: u32,
@@ -276,3 +277,5 @@ mod tests {
         assert!(super::hz_scale_marks(80.0, 800.0) == vec![100.0, 200.0, 400.0, 800.0]);
     }
 }
+
+

@@ -79,9 +79,9 @@ fn main() {
             real.file(common.join("asio.cpp"));
             real.file(host.join("asiodrivers.cpp"));
             real.file(host_pc.join("asiolist.cpp"));
-            println!("cargo:warning=ASIO native DSD: compiling SDK host objects (HIFI_ASIO_NATIVE)");
+            eprintln!("ASIO native DSD: compiling SDK host objects (HIFI_ASIO_NATIVE)");
         } else {
-            println!("cargo:warning=ASIO native DSD shim against {}; SDK objects come from asio-sys", common.display());
+            eprintln!("ASIO native DSD shim against {}; SDK objects come from asio-sys", common.display());
         }
 
         if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows") {
@@ -191,3 +191,4 @@ fn embed_resource_gnu() {
         Err(e) => println!("cargo:warning=windres could not run: {e}"),
     }
 }
+

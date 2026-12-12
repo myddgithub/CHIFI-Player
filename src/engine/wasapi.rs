@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED, AUDCLNT_E_DEVICE_IN_USE,
+    eConsole, eRender, AUDCLNT_E_DEVICE_IN_USE,
     AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE,
     IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
@@ -36,6 +36,11 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: windows::core::GUID =
     windows::core::GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
 const KSDATAFORMAT_SUBTYPE_PCM: windows::core::GUID =
     windows::core::GUID::from_u128(0x0000_0001_0000_0010_8000_00aa_0038_9b71);
+
+/// 40 ms exclusive buffer keeps scheduler/UI jitter from causing underruns at
+/// 192 kHz; 10 ms periodicity keeps pause and seek responsive.
+const BUFFER_HNS: u32 = 400_000;
+const PERIOD_HNS: u32 = 100_000;
 
 #[derive(Clone, Debug)]
 pub struct ExclusiveInfo {
@@ -241,7 +246,7 @@ pub fn release_shared_for_asio(preferred: Option<&str>) -> Result<String> {
         if !format_supported(&pick.device, candidate).unwrap_or(false) {
             continue;
         }
-        match activate_exclusive(&pick.device, candidate) {
+        match activate_exclusive(&pick.device, candidate, BUFFER_HNS, PERIOD_HNS) {
             Ok((client, event, _)) => {
                 drop(client);
                 unsafe {
@@ -290,7 +295,7 @@ fn prepare_dop(sample_rate: u32, preferred: Option<&str>) -> Result<ReadyDop> {
             pick.name
         ));
     };
-    let (client, event, frames) = activate_exclusive(&pick.device, candidate)?;
+    let (client, event, frames) = activate_exclusive(&pick.device, candidate, BUFFER_HNS, PERIOD_HNS)?;
     let render: IAudioRenderClient = unsafe { client.GetService()? };
     preroll_dop(&render, frames)?;
     unsafe { client.Start()? };
@@ -613,7 +618,7 @@ fn prepare_exclusive(
         if !format_supported(&pick.device, candidate)? {
             continue;
         }
-        match activate_exclusive(&pick.device, candidate) {
+        match activate_exclusive(&pick.device, candidate, BUFFER_HNS, PERIOD_HNS) {
             Ok(ready_bits) => {
                 let (client, event, frames) = ready_bits;
                 let render: IAudioRenderClient = unsafe { client.GetService()? };
@@ -923,44 +928,12 @@ fn format_supported(device: &IMMDevice, candidate: ExclusiveCandidate) -> Result
 fn activate_exclusive(
     device: &IMMDevice,
     candidate: ExclusiveCandidate,
+    buffer_hns: u32,
+    period_hns: u32,
 ) -> Result<(IAudioClient, HANDLE, u32)> {
     let fmt = wave_for(candidate);
     let flags = stream_flag_event();
-    let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
-    let first = unsafe {
-        client.Initialize(
-            AUDCLNT_SHAREMODE_EXCLUSIVE,
-            flags,
-            100_000,
-            100_000,
-            &fmt.Format,
-            None,
-        )
-    };
-    let client = match first {
-        Ok(()) => client,
-        Err(e) if e.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED => {
-            let frames = unsafe { client.GetBufferSize()? };
-            drop(client);
-            let aligned = exclusive_plan::aligned_period_hns(frames, candidate.sample_rate);
-            let client2: IAudioClient = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None)? };
-            unsafe {
-                client2.Initialize(
-                    AUDCLNT_SHAREMODE_EXCLUSIVE,
-                    flags,
-                    aligned,
-                    aligned,
-                    &fmt.Format,
-                    None,
-                )?;
-            }
-            client2
-        }
-        Err(e) if e.code() == AUDCLNT_E_DEVICE_IN_USE => {
-            return Err(anyhow!(e));
-        }
-        Err(e) => return Err(anyhow!(e)),
-    };
+    let client = open_exclusive_client(device, &fmt, flags, buffer_hns, period_hns)?;
     let event = unsafe { CreateEventW(None, false, false, None)? };
     if let Err(e) = unsafe { client.SetEventHandle(event) } {
         unsafe {
@@ -970,6 +943,58 @@ fn activate_exclusive(
     }
     let frames = unsafe { client.GetBufferSize()? };
     Ok((client, event, frames))
+}
+
+/// Some USB DACs (the PHA-3 included) reject a 40 ms buffer outright
+/// (`AUDCLNT_E_INVALIDARG`), so retry the same format with the aligned size and
+/// finally with the conservative 10 ms buffer that always worked.
+fn open_exclusive_client(
+    device: &IMMDevice,
+    fmt: &windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE,
+    flags: u32,
+    buffer_hns: u32,
+    period_hns: u32,
+) -> Result<IAudioClient> {
+    let init = |buf: i64, per: i64| -> Result<IAudioClient> {
+        let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
+        unsafe {
+            client.Initialize(
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                flags,
+                buf,
+                per,
+                &fmt.Format,
+                None,
+            )?;
+        }
+        Ok(client)
+    };
+    match init(i64::from(buffer_hns), i64::from(period_hns)) {
+        Ok(client) => Ok(client),
+        Err(e) => {
+            let code = e
+                .downcast_ref::<windows::core::Error>()
+                .map(|w| w.code());
+            if code == Some(AUDCLNT_E_DEVICE_IN_USE) {
+                return Err(e);
+            }
+            // Aligned retry: ask the device for its size first.
+            let probe: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None)? };
+            if let Ok(frames) = unsafe { probe.GetBufferSize() } {
+                if frames > 0 {
+                    let aligned =
+                        exclusive_plan::aligned_period_hns(frames, fmt.Format.nSamplesPerSec);
+                    if aligned > 0 {
+                        if let Ok(client) = init(aligned, aligned) {
+                            return Ok(client);
+                        }
+                    }
+                }
+            }
+            drop(probe);
+            init(100_000, 100_000).map_err(|_| e)
+        }
+    }
 }
 
 fn stream_flag_event() -> u32 {
@@ -1058,3 +1083,6 @@ fn endpoint_prop_string(device: &IMMDevice, pid: u32) -> Option<String> {
         name.filter(|s| !s.trim().is_empty())
     }
 }
+
+
+

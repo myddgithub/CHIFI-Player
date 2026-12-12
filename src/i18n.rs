@@ -194,8 +194,10 @@ fn zh(key: &str) -> &str {
         "output_saved_missing" => "已保存「{0}」，当前列表里没有。播放时会改用系统默认。",
         "output_asio_busy" => "ASIO 模式由 Sony 驱动独占：播放期间 Windows 设备列表里会暂时看不到 PHA-3，停止播放后刷新即可。",
         "output_hint" => "选择后记住。保存的设备接上后会切过去；选系统默认时跟随系统默认的变化。",
-        "prefer_exclusive" => "优先 WASAPI 独占",
-        "exclusive_pcm_tip" => "勾选后，要转成 PCM 的曲目会在所选设备上按文件采样率尝试独占；不被接受时再按混音采样率试 24-bit、float、16-bit。DSD 方式选 DoP 时，立体声 DSF 和立体声 SACD ISO 改走 DoP，音量和均衡不经过这条路。",
+        "prefer_exclusive" => "优先 WASAPI 独占（按文件采样率）",
+        "exclusive_pcm_tip" => "默认开启。PCM/FLAC 会按文件的原始采样率（44.1k–192k）在所选设备上尝试独占输出，不经过 Windows 混音、也不做重采样；设备不接受时依次回退到同采样率的 float / 32bit / 16bit，再回退共享模式。蓝牙音箱只能共享。",
+        "direct_output" => "直出（bit-perfect，旁路 EQ/音量/限幅）",
+        "direct_tip" => "需要独占输出且非 DSD：EQ、音量、限幅全部跳过，样本按源采样率直接送 DAC；音量请用解码器/功放的模拟旋钮。独占失败时自动按普通处理。",
         "lyrics_show" => "显示歌词",
         "lyrics_hide" => "隐藏歌词",
         "lyrics_font_smaller" => "歌词字号减小",
@@ -430,8 +432,10 @@ fn en(key: &str) -> &str {
         "output_saved_missing" => "Saved \"{0}\" is not in the list. Playback will use the system default.",
         "output_asio_busy" => "In ASIO mode the Sony driver owns the device: PHA-3 disappears from the Windows list while playing. Stop playback and refresh.",
         "output_hint" => "The choice is remembered. A saved device is used when it is plugged in. System default follows the OS default.",
-        "prefer_exclusive" => "Prefer WASAPI Exclusive",
-        "exclusive_pcm_tip" => "When checked, tracks that become PCM try WASAPI exclusive on the selected device at the file rate, then 24-bit, float, and 16-bit at the mix rate. With DSD output set to DoP, stereo DSF and stereo SACD ISO use DoP instead. Volume and EQ are not applied on that path.",
+        "prefer_exclusive" => "Prefer WASAPI Exclusive (file sample rate)",
+        "exclusive_pcm_tip" => "On by default. PCM/FLAC opens the selected device in WASAPI exclusive at the source sample rate (44.1k-192k), bypassing the Windows mixer and any resampling; if the device refuses, it falls back to float / 32-bit / 16-bit at the same rate, then to shared mode. Bluetooth stays shared.",
+        "direct_output" => "Direct (bit-perfect, bypass EQ/volume/limiter)",
+        "direct_tip" => "Requires exclusive output and non-DSD audio: EQ, volume and limiter are skipped and samples go to the DAC at the file rate. Use the DAC/amp volume knob. Falls back to normal processing when exclusive is unavailable.",
         "lyrics_show" => "Show lyrics",
         "lyrics_hide" => "Hide lyrics",
         "lyrics_font_smaller" => "Smaller lyrics",
@@ -518,6 +522,7 @@ fn en(key: &str) -> &str {
         _ => key,
     }
 }
+
 
 
 

@@ -33,6 +33,7 @@ impl SpecGram {
 }
 
 /// Build a spectrogram from interleaved stereo f32 samples (mono mix).
+#[allow(dead_code)]
 pub fn build_from_stereo(samples: &[f32], cols: usize, rows: usize, sample_rate: u32) -> SpecGram {
     if samples.len() < 4 || cols == 0 || rows == 0 {
         return SpecGram::empty();
@@ -253,3 +254,5 @@ pub fn mag_to_rgb(t: f32) -> (f32, f32, f32) {
         (0.95 + u * 0.05, 0.75 - u * 0.55, 0.0)
     }
 }
+
+

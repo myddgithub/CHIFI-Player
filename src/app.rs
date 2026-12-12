@@ -59,6 +59,8 @@ pub struct HiFiApp {
     ab_b: Option<f64>,
     status_line: String,
     prefer_exclusive: bool,
+    /// Bit-perfect direct output (exclusive + bypass DSP).
+    direct: bool,
     cast_target: Option<crate::cast::CastTarget>,
     /// Saved listening setups. The track library is not part of a profile.
     profiles: Vec<persist::ListenProfile>,
@@ -297,7 +299,8 @@ impl HiFiApp {
             .as_ref()
             .map(|s| s.output_device.trim().to_string())
             .unwrap_or_default();
-        let prefer_exclusive = saved.as_ref().map(|s| s.prefer_exclusive).unwrap_or(false);
+        let prefer_exclusive = saved.as_ref().map(|s| s.prefer_exclusive).unwrap_or(true);
+        let direct = saved.as_ref().map(|s| s.direct).unwrap_or(false);
         let f0_min_hz = saved
             .as_ref()
             .map(|s| s.f0_min_hz)
@@ -332,7 +335,7 @@ impl HiFiApp {
             eq_preset,
             last_track_path,
             last_position_secs,
-            mut dsd_mode,
+            dsd_mode,
             lyrics_offsets,
         ) = match saved {
             Some(s) => (
@@ -449,6 +452,7 @@ impl HiFiApp {
             engine.send(EngineCommand::SetOutputDevice(Some(output_device.clone())));
         }
         engine.send(EngineCommand::SetPreferExclusive(prefer_exclusive));
+        engine.send(EngineCommand::SetDirect(direct));
         if let Some(ref target) = cast_target {
             engine.send(EngineCommand::SetCast(Some(target.clone())));
         }
@@ -496,6 +500,7 @@ impl HiFiApp {
             ab_b: None,
             status_line,
             prefer_exclusive,
+            direct,
             cast_target,
             profiles,
             active_profile,
@@ -633,6 +638,8 @@ impl HiFiApp {
             output_device: self.output_device.clone(),
             lyrics_offsets: self.lyrics_offsets.clone(),
             prefer_exclusive: self.prefer_exclusive,
+            direct: self.direct,
+            exclusive_migrated: true,
             cast_target: self
                 .cast_target
                 .as_ref()
@@ -3302,6 +3309,16 @@ impl HiFiApp {
                     self.prefer_exclusive = want_exclusive;
                     self.engine
                         .send(EngineCommand::SetPreferExclusive(want_exclusive));
+                    self.mark_persist();
+                }
+                let mut want_direct = self.direct;
+                let direct_resp = ui
+                    .checkbox(&mut want_direct, bright(&tr.t("direct_output")))
+                    .on_hover_text(tr.t("direct_tip"));
+                if direct_resp.changed() {
+                    self.active_profile.clear();
+                    self.direct = want_direct;
+                    self.engine.send(EngineCommand::SetDirect(want_direct));
                     self.mark_persist();
                 }
             }
@@ -6194,6 +6211,7 @@ fn vu_color(p: f32) -> egui::Color32 {
     }
 }
 
+#[allow(dead_code)]
 fn shorten(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -6262,6 +6280,10 @@ fn resize_color_image(img: &egui::ColorImage, max_side: usize) -> egui::ColorIma
         pixels: out,
     }
 }
+
+
+
+
 
 
 

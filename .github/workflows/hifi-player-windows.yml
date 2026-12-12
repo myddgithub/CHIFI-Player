@@ -1,128 +1,130 @@
 name: HiFi Player Build
 
-# Local-first: pac kaging + Release 默认在本机完成（见  packaging/）。
-# 本仓库是公开库，� ��动 Run workflow 使用公开仓库的 Acti ons 额度。
-# 不在 push/tag 时自动构 建，避免无意中消耗额度。
-# 需� �云端构建时：Actions → 本工作流 � �� Run workflow。
-# This file must live on  the default branch for Actions to list it.
-o n:
+# Local-first: packaging + Release 默认在本机完成（见 packaging/）。
+# 本仓库是公开库，手动 Run workflow 使用公开仓库的 Actions 额度。
+# 不在 push/tag 时自动构建，避免无意中消耗额度。
+# 需要云端构建时：Actions → 本工作流 → Run workflow。
+# This file must live on the default branch for Actions to list it.
+on:
   workflow_dispatch:
     inputs:
-       publish_release:
-        description: "Also  publish GitHub Release (needs a hifi-player-v * tag checked out)"
+      publish_release:
+        description: "Also publish GitHub Release (needs a hifi-player-v* tag checked out)"
         type: boolean
-         default: false
+        default: false
 
 permissions:
-  cont ents: write
+  contents: write
 
 jobs:
   build-windows:
-    n ame: Build Windows exe
-    runs-on: windows- latest
+    name: Build Windows exe
+    runs-on: windows-latest
     steps:
       - name: Checkout
-         uses: actions/checkout@v4
+        uses: actions/checkout@v4
 
-      - n ame: Install Rust stable
-        uses: dtoln ay/rust-toolchain@stable
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Cac he cargo
-        uses: Swatinem/rust-cache@v 2
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-           key: windows
+          key: windows
 
-      - name: Build +  pack zip
+      - name: Build + pack zip
         shell: pwsh
-        run:  ./packaging/pack-windows.ps1
+        run: ./packaging/pack-windows.ps1
 
-      - name:  Upload build artifact
-        uses: actions /upload-artifact@v4
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
         with:
-           name: CHIFI-Player-windows-x64
-          pa th: dist/CHIFI-Player-*-windows-x64.zip
-           if-no-files-found: error
-          ret ention-days: 30
+          name: CHIFI-Player-windows-x64
+          path: dist/CHIFI-Player-*-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 30
 
   build-macos:
-    name:  Build macOS arm64 + Intel apps
-    # macos-l atest is an arm64 image. Those runners are be ing cancelled after
-    # about 15 minutes w ith no machine. An Intel host still cross-com piles both zips.
-    runs-on: macos-15-intel 
+    name: Build macOS arm64 + Intel apps
+    # macos-latest is an arm64 image. Those runners are being cancelled after
+    # about 15 minutes with no machine. An Intel host still cross-compiles both zips.
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
-       - uses: actions/checkout@v4
-      - uses: dt olnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-           targets: aarch64-apple-darwin,x86_64 -apple-darwin
-      - uses: Swatinem/rust-ca che@v2
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
         with:
-          workspaces:  .
+          workspaces: .
           key: macos-15-intel
-      - nam e: Build + pack zips
+      - name: Build + pack zips
         env:
-           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        ru n: ./packaging/pack-macos.sh --all
-      - u ses: actions/upload-artifact@v4
-        with :
-          name: CHIFI-Player-macos-arm64
-           path: dist/CHIFI-Player-*-macos-arm 64.zip
-          if-no-files-found: error
-           retention-days: 30
-      - uses: ac tions/upload-artifact@v4
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          chmod +x packaging/pack-macos.sh
+          ./packaging/pack-macos.sh --all
+      - uses: actions/upload-artifact@v4
         with:
-           name: CHIFI-Player-macos-x86_64
-           path: dist/CHIFI-Player-*-macos-x86_64.zi p
+          name: CHIFI-Player-macos-arm64
+          path: dist/CHIFI-Player-*-macos-arm64.zip
           if-no-files-found: error
-           retention-days: 30
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CHIFI-Player-macos-x86_64
+          path: dist/CHIFI-Player-*-macos-x86_64.zip
+          if-no-files-found: error
+          retention-days: 30
 
   release:
-    nam e: Publish GitHub Release
-    needs: [build- windows, build-macos]
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
     if: >-
-      alwa ys()
+      always()
       && inputs.publish_release
-       && needs.build-windows.result == 'success'
-       && needs.build-macos.result == 'success' 
+      && needs.build-windows.result == 'success'
+      && needs.build-macos.result == 'success'
     runs-on: ubuntu-latest
     steps:
-       - uses: actions/checkout@v4
-      - uses:  actions/download-artifact@v4
-        with: 
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
           name: CHIFI-Player-windows-x64
-           path: release-assets
-      - uses: a ctions/download-artifact@v4
+          path: release-assets
+      - uses: actions/download-artifact@v4
         with:
-           name: CHIFI-Player-macos-arm64
-           path: release-assets
-      - uses: act ions/download-artifact@v4
+          name: CHIFI-Player-macos-arm64
+          path: release-assets
+      - uses: actions/download-artifact@v4
         with:
-           name: CHIFI-Player-macos-x86_64
-           path: release-assets
-      - name: List  release assets
-        working-directory: $ {{ github.workspace }}
-        run: ls -la r elease-assets
+          name: CHIFI-Player-macos-x86_64
+          path: release-assets
+      - name: List release assets
+        working-directory: ${{ github.workspace }}
+        run: ls -la release-assets
       - name: Resolve tag
-         id: tag
+        id: tag
         run: |
-          set - euo pipefail
-          if [[ "${GITHUB_REF}"  == refs/tags/hifi-player-* ]]; then
-             ver="${GITHUB_REF_NAME#hifi-player-v}"
-             echo "name=${GITHUB_REF_NAME}" >>  "$GITHUB_OUTPUT"
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/hifi-player-* ]]; then
+            ver="${GITHUB_REF_NAME#hifi-player-v}"
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
-             ver=$(sed -n 's/^version *= *"\([^"]*\)".*/ \1/p' Cargo.toml | head -1)
-            echo  "name=hifi-player-v${ver}" >> "$GITHUB_OUTPU T"
+            ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+            echo "name=hifi-player-v${ver}" >> "$GITHUB_OUTPUT"
           fi
-          echo "title=CHIFI  Player ${ver}" >> "$GITHUB_OUTPUT"
-      -  uses: softprops/action-gh-release@v2
-         with:
-          tag_name: ${{ steps.tag.out puts.name }}
-          name: ${{ steps.tag.o utputs.title }}
-          files: release-ass ets/*.zip
-          body_path: CHANGELOG.txt 
+          echo "title=CHIFI Player ${ver}" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: ${{ steps.tag.outputs.title }}
+          files: release-assets/*.zip
+          body_path: CHANGELOG.txt
           generate_release_notes: true
-         env:
-          GITHUB_TOKEN: ${{ secret s.GITHUB_TOKEN }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
- 
+

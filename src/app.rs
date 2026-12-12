@@ -326,6 +326,7 @@ impl HiFiApp {
         if !profiles.iter().any(|p| p.name == active_profile) {
             active_profile.clear();
         }
+        #[allow(unused_mut)]
         let (
             mut library,
             show_lyrics,
@@ -335,7 +336,7 @@ impl HiFiApp {
             eq_preset,
             last_track_path,
             last_position_secs,
-            dsd_mode,
+            mut dsd_mode,
             lyrics_offsets,
         ) = match saved {
             Some(s) => (
@@ -6280,6 +6281,7 @@ fn resize_color_image(img: &egui::ColorImage, max_side: usize) -> egui::ColorIma
         pixels: out,
     }
 }
+
 
 
 

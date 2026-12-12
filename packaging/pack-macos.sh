@@ -152,7 +152,7 @@ for pair in "${PAIRS[@]}"; do
   if [[ "$SKIP_BUILD" != "1" ]]; then
     echo "==> cargo build --release --target $target"
     if ! cargo build --release --target "$target"; then
-      echo "==> FAIL build $target（跳过打包；代理/网络问题可先 unset http_proxy https_proxy ALL_PROXY，或只打本机：去掉 --all）" >&2
+      echo "==> FAIL build ${target}（跳过打包；代理/网络问题可先 unset http_proxy https_proxy ALL_PROXY，或只打本机：去掉 --all）" >&2
       fail=$((fail + 1))
       continue
     fi
@@ -172,4 +172,5 @@ echo "==> done v${ver}  (${ok} ok, ${fail} failed)"
 if [[ "$fail" -gt 0 ]]; then
   exit 1
 fi
+
 

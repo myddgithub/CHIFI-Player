@@ -293,6 +293,8 @@ fn open_for_pcm(
     native_rate: u32,
 ) -> Result<Option<String>, ()> {
     *pcm_exclusive = false;
+    #[cfg(not(windows))]
+    let _ = native_rate;
     #[cfg(windows)]
     let bluetooth = super::wasapi::render_target_is_bluetooth(preferred);
     #[cfg(not(windows))]
@@ -2841,6 +2843,7 @@ mod tests {
         }
     }
 }
+
 
 
 

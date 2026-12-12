@@ -37,6 +37,64 @@ pub struct ProbeInfo {
     pub rg_probed: bool,
 }
 
+/// Fold an arbitrary channel layout down to stereo.
+///
+/// 1 ch is duplicated and 2 ch passes through unchanged. 3–6 ch use an
+/// ITU-style downmix: centre and surrounds at −3 dB (`0.707`), LFE dropped,
+/// with per-side normalisation so a loud 5.1 mix cannot clip. Layouts are the
+/// usual WAV/DSD order (FL, FR, C, LFE, SL, SR).
+pub fn downmix_to_stereo(chans: &[Vec<f32>]) -> (Vec<f32>, Vec<f32>) {
+    if chans.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let frames = chans[0].len();
+    if chans.len() == 1 {
+        let mono = chans[0].clone();
+        return (mono.clone(), mono);
+    }
+    let sample = |i: usize, k: usize| {
+        chans
+            .get(i)
+            .and_then(|v| v.get(k))
+            .copied()
+            .unwrap_or(0.0)
+    };
+    if chans.len() == 2 {
+        let left = (0..frames).map(|k| sample(0, k)).collect();
+        let right = (0..frames).map(|k| sample(1, k)).collect();
+        return (left, right);
+    }
+    const S: f32 = 0.707_106_78;
+    let (centre, surround_l, surround_r) = match chans.len() {
+        3 => (Some(2), None, None),       // FL FR C
+        4 => (None, Some(2), Some(3)),    // FL FR SL SR
+        5 => (Some(2), Some(3), Some(4)), // FL FR C SL SR
+        _ => (Some(2), Some(4), Some(5)), // FL FR C LFE SL SR (LFE dropped)
+    };
+    let gl = 1.0 / (1.0 + centre.map_or(0.0, |_| S) + surround_l.map_or(0.0, |_| S));
+    let gr = 1.0 / (1.0 + centre.map_or(0.0, |_| S) + surround_r.map_or(0.0, |_| S));
+    let mut left = Vec::with_capacity(frames);
+    let mut right = Vec::with_capacity(frames);
+    for k in 0..frames {
+        let mut l = sample(0, k);
+        let mut r = sample(1, k);
+        if let Some(i) = centre {
+            let v = sample(i, k);
+            l += S * v;
+            r += S * v;
+        }
+        if let Some(i) = surround_l {
+            l += S * sample(i, k);
+        }
+        if let Some(i) = surround_r {
+            r += S * sample(i, k);
+        }
+        left.push(l * gl);
+        right.push(r * gr);
+    }
+    (left, right)
+}
+
 pub fn decode_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
     if super::dsd::parse_sacd_path(path).is_some()
         || super::dsd::is_dsd_file(path)
@@ -110,20 +168,8 @@ pub fn decode_pcm_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
         return Err(anyhow!("decoded empty audio"));
     }
 
-    // Downmix / upmix to stereo planar
-    let frames = ch_bufs[0].len();
-    let mut left = vec![0.0f32; frames];
-    let mut right = vec![0.0f32; frames];
-    match channels {
-        1 => {
-            left.copy_from_slice(&ch_bufs[0]);
-            right.copy_from_slice(&ch_bufs[0]);
-        }
-        _ => {
-            left.copy_from_slice(&ch_bufs[0][..frames]);
-            right.copy_from_slice(&ch_bufs[1.min(channels - 1)][..frames]);
-        }
-    }
+    // Fold any layout down to stereo (centre/surrounds at −3 dB, LFE dropped).
+    let (left, right) = downmix_to_stereo(&ch_bufs);
 
     let (left, right, out_sr) = if src_sr != target_sr {
         resample_stereo(&left, &right, src_sr, target_sr)?
@@ -745,5 +791,35 @@ mod tests {
         wav.extend_from_slice(&data_len.to_le_bytes());
         wav.extend_from_slice(&body);
         std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn downmix_keeps_stereo_untouched() {
+        let l = vec![0.25, -0.5];
+        let r = vec![0.75, 0.5];
+        let (out_l, out_r) = downmix_to_stereo(&[l.clone(), r.clone()]);
+        assert_eq!(out_l, l);
+        assert_eq!(out_r, r);
+    }
+
+    #[test]
+    fn downmix_folds_centre_and_surrounds() {
+        // FL, FR, C, LFE, SL, SR
+        let chans = vec![
+            vec![1.0f32, 0.0],
+            vec![0.0f32, 1.0],
+            vec![0.5f32, 0.5],
+            vec![1.0f32, 1.0],
+            vec![0.5f32, 0.0],
+            vec![0.0f32, 0.5],
+        ];
+        let (l, r) = downmix_to_stereo(&chans);
+        const S: f32 = 0.707_106_78;
+        let g = 1.0 / (1.0 + S + S);
+        // LFE is dropped on purpose.
+        assert!((l[0] - (1.0 + S * 0.5 + S * 0.5) * g).abs() < 1e-5);
+        assert!((r[0] - (S * 0.5) * g).abs() < 1e-5);
+        assert!((l[1] - (S * 0.5) * g).abs() < 1e-5);
+        assert!((r[1] - (1.0 + S * 0.5 + S * 0.5) * g).abs() < 1e-5);
     }
 }

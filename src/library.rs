@@ -328,7 +328,7 @@ impl Library {
                 rating: 0,
                 duration_secs: t.duration_secs,
                 sample_rate_hz: 0,
-                channels: 2,
+                channels: t.channels,
                 bit_depth: 1,
                 rg_track_gain_db: None,
                 rg_album_gain_db: None,
@@ -640,9 +640,26 @@ pub fn search_text(track: &Track) -> String {
 
 fn track_ord(a: &Track, b: &Track) -> std::cmp::Ordering {
     natural_cmp(&a.folder, &b.folder)
+        // ISO tracks carry real titles, so sorting by title would be
+        // alphabetical. Order them by (area, track number) instead, which also
+        // keeps the stereo area ahead of the multichannel one.
+        .then_with(|| match (sacd_pos(&a.path), sacd_pos(&b.path)) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => std::cmp::Ordering::Equal,
+        })
         .then_with(|| natural_cmp(&a.artist, &b.artist))
         .then_with(|| natural_cmp(&a.title, &b.title))
         .then_with(|| a.path.cmp(&b.path))
+}
+
+/// `(area_slot, track)` for a `…iso|SACD|area|track` encoded path.
+fn sacd_pos(path: &std::path::Path) -> Option<(u8, u8)> {
+    let s = path.to_string_lossy();
+    let (_, tail) = s.split_once("|SACD|")?;
+    let mut it = tail.split('|');
+    let area = it.next()?.parse().ok()?;
+    let track = it.next()?.parse().ok()?;
+    Some((area, track))
 }
 
 /// Natural order: `"track2"` < `"track10"`, not lexicographic `"track10"` < `"track2"`.
@@ -779,5 +796,17 @@ mod tests {
         assert_eq!(lib.generation(), gen);
         assert_eq!(lib.tracks[0].title, "Track 2");
         assert_eq!(lib.tracks[1].title, "Track 10");
+    }
+
+    #[test]
+    fn sacd_pos_keeps_numeric_track_order() {
+        use std::path::Path;
+        assert_eq!(sacd_pos(Path::new("X.iso|SACD|0|2")), Some((0, 2)));
+        assert_eq!(sacd_pos(Path::new("X.iso|SACD|0|10")), Some((0, 10)));
+        assert_eq!(sacd_pos(Path::new("X.iso|SACD|1|3")), Some((1, 3)));
+        assert_eq!(sacd_pos(Path::new("song.flac")), None);
+        // Track 10 must sort after track 2, and stereo before multichannel.
+        assert!(sacd_pos(Path::new("X.iso|SACD|0|2")) < sacd_pos(Path::new("X.iso|SACD|0|10")));
+        assert!(sacd_pos(Path::new("X.iso|SACD|0|10")) < sacd_pos(Path::new("X.iso|SACD|1|1")));
     }
 }

@@ -80,6 +80,35 @@ pub struct DopShared {
     pub failed: Option<String>,
 }
 
+impl DopShared {
+    /// Stereo envelope from the packed DoP words around the cursor (1 ms span).
+    /// Each word carries 16 DSD bits below the 0x05/0xFA marker.
+    pub fn levels(&self, carrier_sr: u32) -> (f32, f32) {
+        let span = (carrier_sr as usize / 1000).max(1);
+        let mut ones = [0u32; 2];
+        let mut n = [0u32; 2];
+        for i in 0..span {
+            let idx = self.cursor + i * 2;
+            if idx + 1 >= self.samples.len() {
+                break;
+            }
+            for ch in 0..2 {
+                ones[ch] += (self.samples[idx + ch] as u32 & 0xffff).count_ones();
+                n[ch] += 16;
+            }
+        }
+        let level = |ch: usize| {
+            if n[ch] == 0 {
+                0.0
+            } else {
+                let density = ones[ch] as f32 / n[ch] as f32;
+                ((density - 0.5).abs() * 2.0).min(1.0)
+            }
+        };
+        (level(0), level(1))
+    }
+}
+
 /// Decoded DoP stream ready for exclusive integer render.
 #[derive(Clone, Debug)]
 pub struct DopTrack {
@@ -238,10 +267,71 @@ pub fn load_dsf_as_dop(path: &Path) -> Result<DopTrack> {
 /// DST-compressed DFF cannot be sent as DoP and returns an error so playback
 /// falls back to PCM.
 pub fn load_dff_as_dop(path: &Path) -> Result<DopTrack> {
-    let data = std::fs::read(path).with_context(|| format!("open {}", path.display()))?;
-    let (left, right, dsd_rate) = parse_dff_stereo(&data)?;
+    let (left, right, dsd_rate) = load_dff_stereo_planar(path)?;
     // DSDIFF stores DSD MSB-first, same marker layout as SACD and MSB DSF.
     pack_dop_stereo(&left, &right, false, dsd_rate)
+}
+
+/// Uncompressed stereo/mono DFF as planar MSB-first DSD bytes.
+pub fn load_dff_stereo_planar(path: &Path) -> Result<(Vec<u8>, Vec<u8>, u32)> {
+    let data = std::fs::read(path).with_context(|| format!("open {}", path.display()))?;
+    parse_dff_stereo(&data)
+}
+
+/// Sample rate of an uncompressed DFF, without reading the audio chunk.
+pub fn peek_dff_rate(path: &Path) -> Result<u32> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hdr = [0u8; 16];
+    file.read_exact(&mut hdr).context("DFF header")?;
+    if &hdr[0..4] != b"FRM8" || &hdr[12..16] != b"DSD " {
+        return Err(anyhow!("not a DSDIFF file"));
+    }
+    let mut rate = None;
+    let mut compression: Option<[u8; 4]> = None;
+    loop {
+        let mut ch = [0u8; 12];
+        if file.read_exact(&mut ch).is_err() {
+            break;
+        }
+        let size = u64::from_be_bytes(ch[4..12].try_into().unwrap());
+        if &ch[0..4] == b"PROP" && size <= 1_048_576 {
+            let mut prop = vec![0u8; size as usize];
+            file.read_exact(&mut prop).context("DFF PROP")?;
+            if size & 1 == 1 {
+                let mut pad = [0u8; 1];
+                file.read_exact(&mut pad).context("DFF pad")?;
+            }
+            if prop.len() >= 4 && &prop[0..4] == b"SND " {
+                let mut inner_pos = 4usize;
+                while let Some((iid, inner)) = next_chunk(&prop, &mut inner_pos)? {
+                    match iid {
+                        b"FS  " if inner.len() >= 4 => rate = Some(be_u32(&inner[..4])),
+                        b"CMPR" if inner.len() >= 4 => {
+                            compression = Some(inner[..4].try_into().unwrap());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else {
+            let skip = size + (size & 1);
+            file.seek(SeekFrom::Current(skip as i64))
+                .context("DFF seek")?;
+        }
+        if rate.is_some() && compression.is_some() {
+            break;
+        }
+    }
+    let dsd_rate = rate.ok_or_else(|| anyhow!("DFF missing sample rate"))?;
+    if compression.unwrap_or(*b"DSD ") != *b"DSD " {
+        return Err(anyhow!(
+            "DFF is DST-compressed; native 1-bit needs uncompressed DSD"
+        ));
+    }
+    if dsd_rate == 0 {
+        return Err(anyhow!("bad DSD rate"));
+    }
+    Ok(dsd_rate)
 }
 
 fn parse_dff_stereo(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>, u32)> {
@@ -387,7 +477,9 @@ fn is_dff_path(path: &Path) -> bool {
 }
 
 /// Pack two MSB-or-LSB DSD byte streams as interleaved stereo DoP words.
-/// Low 24 bits: marker | second-byte << 8 | first-byte, matching the DSF path.
+/// Low 24 bits: marker | first-byte << 8 | second-byte. DoP sends the DSD
+/// stream MSB first, so the byte that comes earlier in time sits in the
+/// higher of the two DSD byte positions.
 pub fn pack_dop_stereo(left: &[u8], right: &[u8], lsb_first: bool, dsd_rate: u32) -> Result<DopTrack> {
     if dsd_rate == 0 || dsd_rate % 16 != 0 {
         return Err(anyhow!("unsupported DSD rate {dsd_rate}"));
@@ -411,7 +503,7 @@ pub fn pack_dop_stereo(left: &[u8], right: &[u8], lsb_first: bool, dsd_rate: u32
             } else {
                 (b0, b1)
             };
-            let word = ((marker as i32) << 16) | ((hi as i32) << 8) | (lo as i32);
+            let word = ((marker as i32) << 16) | ((lo as i32) << 8) | (hi as i32);
             out.push(word);
         }
     }
@@ -519,7 +611,7 @@ mod tests {
         assert_eq!(dop.dsd_rate, 2_822_400);
         assert_eq!(
             dop.samples,
-            vec![0x052211, 0x056655, 0xFA4433, 0xFA8877]
+            vec![0x051122, 0x055566, 0xFA3344, 0xFA7788]
         );
     }
 
@@ -569,8 +661,12 @@ mod tests {
         assert_eq!(rate, 2_822_400);
         assert_eq!(left, vec![0x11, 0x33]);
         assert_eq!(right, vec![0x22, 0x44]);
+        let peek_path = std::env::temp_dir().join("hifi-dff-peek-test.dff");
+        std::fs::write(&peek_path, &file).unwrap();
+        assert_eq!(peek_dff_rate(&peek_path).unwrap(), 2_822_400);
+        let _ = std::fs::remove_file(&peek_path);
         let dop = pack_dop_stereo(&left, &right, false, rate).unwrap();
         assert_eq!(dop.sample_rate, 176_400);
-        assert_eq!(dop.samples, vec![0x053311, 0x054422]);
+        assert_eq!(dop.samples, vec![0x051133, 0x052244]);
     }
 }

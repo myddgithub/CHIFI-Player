@@ -164,7 +164,7 @@ pub fn start_exclusive_dop_render(
     running: Arc<AtomicBool>,
     sample_rate: u32,
     preferred: Option<&str>,
-) -> Result<(String, String)> {
+) -> Result<(String, String, thread::JoinHandle<()>)> {
     let (tx, rx) = mpsc::channel();
     let running_th = running.clone();
     let preferred_owned = preferred.map(str::to_string);
@@ -191,7 +191,7 @@ pub fn start_exclusive_dop_render(
             }
         })?;
     match rx.recv_timeout(Duration::from_secs(7)) {
-        Ok(Ok(info)) => Ok(info),
+        Ok(Ok(info)) => Ok((info.0, info.1, join)),
         Ok(Err(e)) => {
             running.store(false, Ordering::SeqCst);
             let _ = join.join();
@@ -208,6 +208,55 @@ pub fn start_exclusive_dop_render(
             Err(anyhow!("DoP 独占打开超时"))
         }
     }
+}
+
+/// Pull the endpoint out of the Windows shared engine, then release it.
+/// Sony ASIOInit fails or blocks while the USB interface is still open for
+/// shared PCM or a DoP exclusive client that has not Stopped yet.
+pub fn release_shared_for_asio(preferred: Option<&str>) -> Result<String> {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let pick = pick_render_device(preferred)?;
+    if pick.bluetooth {
+        return Err(anyhow!("蓝牙设备不给 ASIO 让路"));
+    }
+    let mix = mix_rate(&pick.device).unwrap_or(48_000);
+    let candidates = [
+        ExclusiveCandidate {
+            sample_rate: mix,
+            layout: ExclusiveLayout::Pcm32,
+        },
+        ExclusiveCandidate {
+            sample_rate: 48_000,
+            layout: ExclusiveLayout::Pcm32,
+        },
+        ExclusiveCandidate {
+            sample_rate: 176_400,
+            layout: ExclusiveLayout::Pcm32,
+        },
+    ];
+    let mut last = String::from("no exclusive format");
+    for candidate in candidates {
+        if !format_supported(&pick.device, candidate).unwrap_or(false) {
+            continue;
+        }
+        match activate_exclusive(&pick.device, candidate) {
+            Ok((client, event, _)) => {
+                drop(client);
+                unsafe {
+                    let _ = CloseHandle(event);
+                }
+                thread::sleep(Duration::from_millis(150));
+                return Ok(pick.name);
+            }
+            Err(e) => last = format!("{e:#}"),
+        }
+    }
+    Err(anyhow!(
+        "未能独占 {} 以交给 ASIO（{last}）",
+        pick.name
+    ))
 }
 
 struct ReadyDop {

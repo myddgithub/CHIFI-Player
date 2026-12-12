@@ -6,19 +6,28 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/icon.png");
     println!("cargo:rerun-if-changed=assets/icon.svg");
     println!("cargo:rerun-if-env-changed=CPAL_ASIO_DIR");
+    println!("cargo:rerun-if-env-changed=WINDRES");
+    println!("cargo:rerun-if-env-changed=AR");
     println!("cargo:rerun-if-changed=native/asio_dsd_shim.cpp");
     println!("cargo:rerun-if-changed=native/asio_dsd_shim_stub.cpp");
     println!("cargo:rerun-if-changed=native/asio_dsd_shim.h");
     println!("cargo:rustc-check-cfg=cfg(asio_native_sdk)");
 
-    // Embed Windows .exe icon (taskbar / Explorer / installer package).
+    // Embed Windows .exe icon and version info.
     if env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows") {
-        let mut res = winresource::WindowsResource::new();
-        res.set_icon("assets/icon.ico");
-        res.set("ProductName", "CHIFI Player");
-        res.set("FileDescription", "CHIFI Player");
-        if let Err(e) = res.compile() {
-            println!("cargo:warning=winresource icon embed failed: {e}");
+        #[cfg(windows)]
+        {
+            if env::var("CARGO_CFG_TARGET_ENV").ok().as_deref() == Some("gnu") {
+                embed_resource_gnu();
+            } else {
+                let mut res = winresource::WindowsResource::new();
+                res.set_icon("assets/icon.ico");
+                res.set("ProductName", "CHIFI Player");
+                res.set("FileDescription", "CHIFI Player");
+                if let Err(e) = res.compile() {
+                    println!("cargo:warning=winresource icon embed failed: {e}");
+                }
+            }
         }
     }
 
@@ -60,6 +69,8 @@ fn main() {
         real.flag("-U_UNICODE");
         real.define("HIFI_ASIO_NATIVE_SDK", None);
         real.define("HIFI_HAS_LOAD_ASIO_DRIVER", None);
+        // Static libstdc++, so a double-click does not need libstdc++-6.dll on PATH.
+        real.cpp_link_stdlib_static(true);
         real.file("native/asio_dsd_shim.cpp");
 
         // With --features asio, asio-sys already links asio.cpp / asiodrivers.cpp /
@@ -88,5 +99,95 @@ fn main() {
                 "cargo:warning=ASIO native requested but CPAL_ASIO_DIR/asio.h missing — stub linked"
             );
         }
+    }
+}
+
+/// Compile the icon + VERSIONINFO ourselves for windows-gnu.
+///
+/// winresource shells out to windres with its working directory set to `\` and a
+/// relative icon path; recent binutils no longer resolves the icon from `-I`
+/// there, so the resource silently vanished (generic icon, empty FileVersion).
+/// Driving windres with absolute paths removes that failure mode.
+#[cfg(windows)]
+fn embed_resource_gnu() {
+    use std::fs;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let (Ok(manifest), Ok(out_dir)) =
+        (env::var("CARGO_MANIFEST_DIR"), env::var("OUT_DIR"))
+    else {
+        return;
+    };
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let mut parts = version.split('.');
+    let major: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch: u16 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let icon = format!("{}/assets/icon.ico", manifest.replace('\\', "/"));
+
+    let rc = format!(
+        "#pragma code_page(65001)\r\n\
+         1 VERSIONINFO\r\n\
+         FILEVERSION {major},{minor},{patch},0\r\n\
+         PRODUCTVERSION {major},{minor},{patch},0\r\n\
+         FILEOS 0x40004\r\n\
+         FILETYPE 0x1\r\n\
+         FILESUBTYPE 0x0\r\n\
+         FILEFLAGSMASK 0x3f\r\n\
+         FILEFLAGS 0x0\r\n\
+         {{\r\n\
+         BLOCK \"StringFileInfo\"\r\n\
+         {{\r\n\
+         BLOCK \"000004b0\"\r\n\
+         {{\r\n\
+         VALUE \"FileDescription\", \"CHIFI Player\"\r\n\
+         VALUE \"FileVersion\", \"{version}\"\r\n\
+         VALUE \"ProductName\", \"CHIFI Player\"\r\n\
+         VALUE \"ProductVersion\", \"{version}\"\r\n\
+         }}\r\n\
+         }}\r\n\
+         BLOCK \"VarFileInfo\"\r\n\
+         {{\r\n\
+         VALUE \"Translation\", 0x0, 0x04b0\r\n\
+         }}\r\n\
+         }}\r\n\
+         1 ICON \"{icon}\"\r\n"
+    );
+
+    let rc_path = PathBuf::from(&out_dir).join("chifi_res.rc");
+    let obj_path = PathBuf::from(&out_dir).join("chifi_res.o");
+    if fs::write(&rc_path, rc).is_err() {
+        println!("cargo:warning=resource rc write failed");
+        return;
+    }
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target = if arch == "x86_64" { "pe-x86-64" } else { "pe-i386" };
+    let windres = env::var("WINDRES").unwrap_or_else(|_| "windres".to_string());
+    // Run through cmd: windres's built-in preprocessor uses popen, which fails
+    // when windres is spawned directly from a cargo build script (it reported
+    // "can't open file `definition.'"). A cmd layer gives it the environment it
+    // expects; null stdio keeps cargo's pipes out of the way.
+    let cmdline = format!(
+        "{windres} -I {manifest} --target {target} {} {}",
+        rc_path.display(),
+        obj_path.display()
+    );
+    let status = Command::new("cmd")
+        .arg("/c")
+        .raw_arg(&cmdline)
+        .env("TMPDIR", &out_dir)
+        .env("TMP", &out_dir)
+        .env("TEMP", &out_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    match status {
+        Ok(s) if s.success() && obj_path.is_file() => {
+            println!("cargo:rustc-link-arg={}", obj_path.display());
+        }
+        Ok(s) => println!("cargo:warning=windres resource embed failed ({s})"),
+        Err(e) => println!("cargo:warning=windres could not run: {e}"),
     }
 }

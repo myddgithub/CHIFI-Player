@@ -64,9 +64,13 @@ pub struct SacdTrackInfo {
     pub album: String,
     #[allow(dead_code)]
     pub duration_secs: f64,
+    /// Source channel count for the area this track belongs to.
+    pub channels: u8,
 }
 
-/// List stereo (preferred) or first-area tracks from a SACD ISO.
+/// List the tracks of **every** audio area in a SACD ISO: the stereo area first,
+/// then the multichannel one. Discs commonly carry both programmes, and the two
+/// sets are distinct tracks (their encoded paths differ by `area_slot`).
 pub fn list_sacd_tracks(iso: &Path) -> Result<Vec<SacdTrackInfo>> {
     let file = File::open(iso).with_context(|| format!("open {}", iso.display()))?;
     let disc = Disc::open(BufReader::with_capacity(1 << 20, file))
@@ -84,38 +88,50 @@ pub fn list_sacd_tracks(iso: &Path) -> Result<Vec<SacdTrackInfo>> {
                 .unwrap_or_else(|| "SACD".into())
         });
 
-    let area = toc
-        .area(Slot::TwoChannel)
-        .or_else(|| toc.areas.first())
-        .ok_or_else(|| anyhow!("SACD ISO has no audio area"))?;
-
-    let area_slot = match area.slot {
+    if toc.areas.is_empty() {
+        return Err(anyhow!("SACD ISO has no audio area"));
+    }
+    let mut areas: Vec<&_> = toc.areas.iter().collect();
+    areas.sort_by_key(|a| match a.slot {
         Slot::TwoChannel => 0u8,
         Slot::Multichannel => 1u8,
-    };
+    });
 
-    let mut out = Vec::with_capacity(area.tracks.len());
-    for t in &area.tracks {
-        let title = t
-            .text
-            .title
-            .clone()
-            .unwrap_or_else(|| format!("Track {}", t.number));
-        let artist = t
-            .text
-            .performer
-            .clone()
-            .unwrap_or_default();
-        // SACD frames are 1/75 s.
-        let duration_secs = t.duration_frames as f64 / 75.0;
-        out.push(SacdTrackInfo {
-            area_slot,
-            track: t.number,
-            title,
-            artist,
-            album: album.clone(),
-            duration_secs,
-        });
+    let mut out = Vec::new();
+    for area in areas {
+        let (area_slot, label) = match area.slot {
+            Slot::TwoChannel => (0u8, None),
+            Slot::Multichannel => (
+                1u8,
+                Some(format!("多声道 {} 声道", area.channel_count)),
+            ),
+        };
+        // Keep the plain album name for the stereo area so existing libraries
+        // group it as before; the multichannel copy is labelled.
+        let area_album = match &label {
+            Some(l) => format!("{album}（{l}）"),
+            None => album.clone(),
+        };
+        out.reserve(area.tracks.len());
+        for t in &area.tracks {
+            let title = t
+                .text
+                .title
+                .clone()
+                .unwrap_or_else(|| format!("Track {}", t.number));
+            let artist = t.text.performer.clone().unwrap_or_default();
+            // SACD frames are 1/75 s.
+            let duration_secs = t.duration_frames as f64 / 75.0;
+            out.push(SacdTrackInfo {
+                area_slot,
+                track: t.number,
+                title,
+                artist,
+                album: area_album.clone(),
+                duration_secs,
+                channels: area.channel_count.max(1),
+            });
+        }
     }
     Ok(out)
 }
@@ -252,6 +268,8 @@ fn decode_sacd_track(
     fs::create_dir_all(&root)?;
     let key = {
         let mut h = DefaultHasher::new();
+        // Bump when the conversion changes: old caches only kept FL/FR.
+        "sacd-downmix-v2".hash(&mut h);
         iso.to_string_lossy().hash(&mut h);
         area_slot.hash(&mut h);
         track.hash(&mut h);
@@ -284,60 +302,65 @@ fn decode_sacd_track(
         .ok_or_else(|| anyhow!("SACD track {track} missing"))?;
 
     // `track_audio` already expands DST → interleaved DSD bytes.
-    let mut frames: Vec<Vec<u8>> = Vec::new();
-    for fr in disc
-        .track_audio(slot, u32::from(track))
-        .map_err(|e| anyhow!("SACD track_audio: {e}"))?
-    {
-        let audio = fr.map_err(|e| anyhow!("SACD frame: {e}"))?;
-        frames.push(audio.data);
-    }
-    if frames.is_empty() {
-        return Err(anyhow!("SACD track produced no frames"));
-    }
-
-    // Convert DSD64 SACD frames → 88.2 kHz 24-bit PCM in memory, then write WAV cache.
+    // Stream the frames through the converter instead of collecting them: a
+    // 9-minute 5.1 track used to cost ~1 GB of DSD frames plus its s24 PCM and
+    // made the first play take about a minute. Only stereo output is kept.
     let mut conv = Converter::new(
         PcmConfig::new(PcmRate::Hz88200, Cutoff::Standard, channels).with_filter(Filter::Fast),
     )
     .map_err(|e| anyhow!("PCM converter: {e}"))?;
     let spf = conv.samples_per_frame();
-    let mut s24 = Vec::with_capacity(frames.len() * spf * usize::from(channels) * 3);
-
-    for i in 0..frames.len() {
-        let before = if i > 0 {
-            Some(frames[i - 1].as_slice())
-        } else {
-            None
-        };
-        let after = if i + 1 < frames.len() {
-            Some(frames[i + 1].as_slice())
-        } else {
-            None
-        };
-        let one = [frames[i].as_slice()];
-        let run = Run::new(&one[..]).with_before(before).with_after(after).at_frame(i as u64);
-        let mut chunk = vec![0u8; spf * usize::from(channels) * 3];
+    let ch_usize = usize::from(channels);
+    let mut left: Vec<f32> = Vec::new();
+    let mut right: Vec<f32> = Vec::new();
+    let mut iter = disc
+        .track_audio(slot, u32::from(track))
+        .map_err(|e| anyhow!("SACD track_audio: {e}"))?;
+    let mut prev: Option<Vec<u8>> = None;
+    let mut cur = match iter.next() {
+        Some(Ok(f)) => Some(f.data),
+        Some(Err(e)) => return Err(anyhow!("SACD frame: {e}")),
+        None => None,
+    };
+    let mut next = match iter.next() {
+        Some(Ok(f)) => Some(f.data),
+        Some(Err(e)) => return Err(anyhow!("SACD frame: {e}")),
+        None => None,
+    };
+    let mut frame_no = 0u64;
+    while let Some(current) = cur.take() {
+        let one = [current.as_slice()];
+        let run = Run::new(&one[..])
+            .with_before(prev.as_deref())
+            .with_after(next.as_deref())
+            .at_frame(frame_no);
+        let mut chunk = vec![0u8; spf * ch_usize * 3];
         conv.convert(run, PcmOut::S24le(&mut chunk), None)
             .map_err(|e| anyhow!("frame PCM: {e}"))?;
-        s24.extend_from_slice(&chunk);
+        let mut chans: Vec<Vec<f32>> =
+            (0..ch_usize).map(|_| Vec::with_capacity(spf)).collect();
+        for i in 0..spf {
+            for (c, out) in chans.iter_mut().enumerate() {
+                let at = (i * ch_usize + c) * 3;
+                out.push(s24_sample(&chunk[at..at + 3]));
+            }
+        }
+        let (l, r) = decoder::downmix_to_stereo(&chans);
+        left.extend_from_slice(&l);
+        right.extend_from_slice(&r);
+        prev = Some(current);
+        cur = next.take();
+        next = match iter.next() {
+            Some(Ok(f)) => Some(f.data),
+            Some(Err(e)) => return Err(anyhow!("SACD frame: {e}")),
+            None => None,
+        };
+        frame_no += 1;
+    }
+    if left.is_empty() {
+        return Err(anyhow!("SACD track produced no frames"));
     }
 
-    // Interleaved s24 → planar f32 (first two channels), write minimal WAV, then resample.
-    let frames_pcm = s24.len() / (usize::from(channels) * 3);
-    let mut left = Vec::with_capacity(frames_pcm);
-    let mut right = Vec::with_capacity(frames_pcm);
-    for i in 0..frames_pcm {
-        let base = i * usize::from(channels) * 3;
-        let l = s24_sample(&s24[base..base + 3]);
-        let r = if channels > 1 {
-            s24_sample(&s24[base + 3..base + 6])
-        } else {
-            l
-        };
-        left.push(l);
-        right.push(r);
-    }
     let pcm_sr = 88_200u32;
     write_wav_f32_stereo(&wav, pcm_sr, &left, &right)?;
     decoder::decode_pcm_file(&wav, target_sr)

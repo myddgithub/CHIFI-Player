@@ -1,12 +1,10 @@
 use anyhow::Result;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use parking_lot::Mutex;
-use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::decoder;
 use super::dsd_out::{self, DopShared, DsdOutputMode};
@@ -176,6 +174,7 @@ impl PlaybackEngine {
                 .unwrap_or_else(|| path.display().to_string());
             let mut s = self.snap.lock();
             s.error = None;
+            s.finished = false;
             s.status = format!("queued play: {name}");
             s.last_cmd = format!("queue LoadAndPlay {name}");
         }
@@ -192,17 +191,7 @@ impl PlaybackEngine {
 }
 
 fn elog(msg: &str) {
-    eprintln!("[hifi-engine] {msg}");
-    // Best-effort file log next to other app data (Windows: %APPDATA%\hifi_player).
-    let dir = crate::persist::data_dir();
-    let _ = fs::create_dir_all(&dir);
-    if let Ok(mut f) = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("engine.log"))
-    {
-        let _ = writeln!(f, "{msg}");
-    }
+    crate::engine::log_line(msg);
 }
 
 fn publish_open(
@@ -537,6 +526,30 @@ fn retarget_output(
     *target_sr = *pcm_sr;
 }
 
+/// DoP stays exclusive until `pump_dop` sees the flag and calls `IAudioClient::Stop`.
+/// Clearing the flag alone leaves Sony ASIOInit blocked on the next play.
+/// Wait for the thread, but not forever: a Stop() wedged in WASAPI must not
+/// freeze the engine command loop.
+fn stop_dop_thread(running: &AtomicBool, join: &mut Option<thread::JoinHandle<()>>) {
+    running.store(false, Ordering::SeqCst);
+    let Some(handle) = join.take() else {
+        return;
+    };
+    // Two seconds, not 500 ms: if this detaches while the IAudioClient is still
+    // exclusive, the next ASIOInit fails because the Sony driver cannot open a
+    // device that WASAPI still holds. Waiting a bit longer is far cheaper than a
+    // failed ASIO start (which drops the track to DoP).
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            elog("dop thread join timeout (detached)");
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
 fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     elog("engine_loop enter");
     let buffer = Arc::new(Mutex::new(SharedBuffer::new(48000.0)));
@@ -575,7 +588,10 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut primed_next: Option<ReadyTrack> = None;
     let dop_buf = Arc::new(Mutex::new(DopShared::default()));
     let dop_running = Arc::new(AtomicBool::new(false));
+    let mut dop_join: Option<thread::JoinHandle<()>> = None;
     let mut native_dsd: Option<super::asio_dsd::NativeDsdSession> = None;
+    /// Last track whose DSD waveform was requested, so it is built once.
+    let mut wave_path: Option<PathBuf> = None;
     let mut cast_target: Option<crate::cast::CastTarget> = None;
     let mut casting: Option<crate::cast::CastSession> = None;
     let mut asio_driver_cache: Option<Vec<dsd_out::AsioDriverInfo>> = None;
@@ -599,13 +615,55 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 elog("cmd channel disconnected");
-                dop_running.store(false, Ordering::SeqCst);
+                stop_dop_thread(&dop_running, &mut dop_join);
                 output_worker.shutdown();
                 return;
             }
         }
         while let Ok(cmd) = rx.try_recv() {
             cmds.push(cmd);
+        }
+
+        // DSD waveform for whatever is loaded now. Doing it here (rather than
+        // inside LoadAndPlay) also covers gapless / primed swaps, which change
+        // `current_path` without another LoadAndPlay.
+        if let Some(p) = current_path.clone() {
+            let dsd =
+                super::dsd::is_dsd_file(&p) || super::dsd::parse_sacd_path(&p).is_some();
+            if dsd && wave_path.as_ref() != Some(&p) {
+                wave_path = Some(p.clone());
+                snap.lock().waveform.clear();
+                let wave_file = p;
+                let wave_snap = snap.clone();
+                std::thread::spawn(move || {
+                    let started = Instant::now();
+                    super::asio_dsd::waveform_progressive(
+                        &wave_file,
+                        512,
+                        &mut |pts: &[super::asio_dsd::WavePoint]| {
+                            let bins: Vec<WaveBin> = pts
+                                .iter()
+                                .map(|p| WaveBin {
+                                    l_min: -p.l,
+                                    l_max: p.l,
+                                    r_min: -p.r,
+                                    r_max: p.r,
+                                })
+                                .collect();
+                            let mut s = wave_snap.lock();
+                            s.waveform = bins;
+                        },
+                    );
+                    elog(&format!(
+                        "waveform scan {} in {:.1}s",
+                        wave_file
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        started.elapsed().as_secs_f64()
+                    ));
+                });
+            }
         }
 
         for cmd in cmds {
@@ -661,7 +719,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
             match cmd {
                 EngineCommand::Shutdown => {
-                    dop_running.store(false, Ordering::SeqCst);
+                    stop_dop_thread(&dop_running, &mut dop_join);
                     drop(casting.take());
                     output_worker.shutdown();
                     elog("shutdown");
@@ -895,6 +953,9 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     primed_next = None;
                     prime_rx = None;
                     prime_wait = None;
+                    if let Some(sess) = native_dsd.as_mut() {
+                        sess.drop_prime();
+                    }
                 }
                 EngineCommand::PrimeNext(path) => {
                     // Held until the current track is far enough ahead, then only the
@@ -902,6 +963,12 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     let already = primed_next.as_ref().is_some_and(|p| p.path == path)
                         || prime_rx.as_ref().is_some_and(|(p, _)| p == &path)
                         || prime_wait.as_ref().is_some_and(|p| p == &path);
+                    if let Some(sess) = native_dsd.as_mut() {
+                        if sess.alive() {
+                            sess.request_prime(&path);
+                            continue;
+                        }
+                    }
                     if already || dsd_direct {
                         if dsd_direct {
                             primed_next = None;
@@ -929,8 +996,14 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
                     buffer.lock().playing = false;
                     dop_buf.lock().playing = false;
+                    if let Some(sess) = native_dsd.as_mut() {
+                        sess.pause();
+                    }
                 }
                 EngineCommand::Resume => {
+                    if let Some(sess) = native_dsd.as_mut() {
+                        sess.resume();
+                    }
                     if let Some(sess) = casting.as_mut() {
                         if let Err(e) = sess.resume() {
                             snap.lock().status = format!("渲染器继续失败：{e:#}");
@@ -1048,7 +1121,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     primed_next = None;
                     native_dsd = None;
                     casting = None;
-                    dop_running.store(false, Ordering::SeqCst);
+                    stop_dop_thread(&dop_running, &mut dop_join);
                     dsd_direct = false;
                     if pcm_exclusive {
                         output_worker.close_timeout(Duration::from_secs(2));
@@ -1094,6 +1167,28 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         }
                         continue;
                     }
+                    if let Some(sess) = native_dsd.as_mut() {
+                        match sess.seek(secs) {
+                            Ok(dur) => {
+                                let rate = sess.dsd_rate;
+                                duration = dur;
+                                target_sr = rate;
+                                let mut s = snap.lock();
+                                s.position_secs = secs.max(0.0);
+                                s.duration_secs = dur;
+                                s.sample_rate = rate;
+                                s.playing = true;
+                                s.finished = false;
+                                s.error = None;
+                                s.dsd_direct = true;
+                                s.status = format!("ASIO native DSD{} · 1-bit", rate / 44100);
+                            }
+                            Err(e) => {
+                                snap.lock().status = format!("ASIO 跳转失败：{e:#}");
+                            }
+                        }
+                        continue;
+                    }
                     if dsd_direct {
                         let mut d = dop_buf.lock();
                         let frame = (secs.max(0.0) * target_sr as f64) as usize;
@@ -1117,9 +1212,76 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
                 }
                 EngineCommand::LoadAndPlay(path) => {
-                    // Stop any prior DoP / native DSD session.
+                    let same_rate_native = dsd_mode == DsdOutputMode::AsioNative
+                        && (super::dsd::is_dsd_file(&path)
+                            || super::dsd::parse_sacd_path(&path).is_some());
+                    if same_rate_native {
+                        if let Some(sess) = native_dsd.as_mut() {
+                            // A second LoadAndPlay of the track that just
+                            // started used to cut the live stream (cursor
+                            // rewind) and the PHA-3 hashed for a few seconds.
+                            if current_path.as_ref() == Some(&path)
+                                && sess.alive()
+                                && sess.position_secs() < 3.0
+                            {
+                                elog("ASIO native duplicate start skipped");
+                                continue;
+                            }
+                            match sess.handoff(&path) {
+                                Ok(()) => {
+                                    let rate = sess.dsd_rate;
+                                    duration = sess.duration_secs;
+                                    current_path = Some(path.clone());
+                                    target_sr = rate;
+                                    dsd_direct = true;
+                                    dop_running.store(false, Ordering::SeqCst);
+                                    casting = None;
+                                    current_decode = None;
+                                    seek_need = None;
+                                    page_shown = None;
+                                    page_complete = false;
+                                    auto_start = false;
+                                    prime_rx = None;
+                                    primed_next = None;
+                                    prime_wait = None;
+                                    buffer.lock().playing = false;
+                                    let name = path
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| path.display().to_string());
+                                    elog(&format!(
+                                        "playing ok ASIO native handoff sr={rate} dur={duration:.2}s {name}"
+                                    ));
+                                    let mut s = snap.lock();
+                                    s.path = Some(path.clone());
+                                    s.duration_secs = duration;
+                                    s.position_secs = 0.0;
+                                    s.sample_rate = rate;
+                                    s.error = None;
+                                    s.dsd_direct = true;
+                                    s.exclusive = true;
+                                    s.finished = false;
+                                    s.playing = true;
+                                    s.status = format!("ASIO native DSD{} · 1-bit", rate / 44100);
+                                    s.mode = mode;
+                                    s.waveform.clear();
+                                    s.spectrogram = SpecGram::empty();
+                                    s.pitch = PitchContour::empty();
+                                    s.live_spectrogram = SpecGram::empty();
+                                    s.live_pitch = PitchContour::empty();
+                                    continue;
+                                }
+                                Err(e) => {
+                                    elog(&format!("ASIO native handoff miss: {e:#}"));
+                                }
+                            }
+                        }
+                    }
+                    // Stop any prior DoP / native DSD session. pump_dop calls
+                    // IAudioClient::Stop only as the thread exits; ASIOInit
+                    // waits forever if that client is still exclusive.
                     let was_exclusive = dsd_direct || dop_running.load(Ordering::SeqCst);
-                    dop_running.store(false, Ordering::SeqCst);
+                    stop_dop_thread(&dop_running, &mut dop_join);
                     native_dsd = None;
                     casting = None;
                     buffer.lock().playing = false;
@@ -1148,8 +1310,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
 
                     let stream_dead = !buffer.lock().stream_ok.load(Ordering::SeqCst);
                     let is_dsd = super::dsd::is_dsd_file(&path)
-                        || super::dsd::parse_sacd_path(&path).is_some();
-                    if let Some(target) = cast_target.clone() {
+                        || super::dsd::parse_sacd_path(&path).is_some();                    if let Some(target) = cast_target.clone() {
                         if let Some(reason) = crate::cast::local_only_reason(&path) {
                             snap.lock().status = reason.into();
                         } else {
@@ -1285,12 +1446,18 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         shared_needs_reopen = false;
                         target_sr = pcm_sr;
                     } else {
+                        // In ASIO native mode this stream is closed again a few
+                        // lines later; opening it first churns the device and can
+                        // leave it busy when ASIOInit runs.
+                        let asio_will_take = dsd_mode == DsdOutputMode::AsioNative
+                            && is_dsd
+                            && super::asio_dsd::native_dsd_available();
                         let need = !output_open
                             || was_exclusive
                             || shared_needs_reopen
                             || stream_dead
                             || (!prefer_exclusive && pcm_exclusive);
-                        if need {
+                        if need && !asio_will_take {
                             shared_needs_reopen = false;
                             match open_for_pcm(
                                 &output_worker,
@@ -1343,11 +1510,31 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             let drivers = asio_driver_cache.as_deref().unwrap_or(&[]);
                             super::asio_dsd::prefer_sony_driver(drivers).map(|s| s.to_string())
                         };
-                        match super::asio_dsd::try_start_native_dsd(
-                            &path,
-                            hint.as_deref(),
-                        ) {
-                            Ok(session) => {
+                        let mut asio_started = None;
+                        let mut asio_err = None;
+                        for attempt in 0..2 {
+                            match super::asio_dsd::try_start_native_dsd(
+                                &path,
+                                hint.as_deref(),
+                                preferred_output.as_deref(),
+                                attempt == 1,
+                            ) {
+                                Ok(session) => {
+                                    asio_started = Some(session);
+                                    break;
+                                }
+                                Err(e) => {
+                                    elog(&format!("ASIO native failed: {e:#}"));
+                                    asio_err = Some(e);
+                                    if attempt == 0 {
+                                        elog("ASIO native retry");
+                                        thread::sleep(Duration::from_millis(300));
+                                    }
+                                }
+                            }
+                        }
+                        match asio_started {
+                            Some(session) => {
                                 output_worker.close_timeout(Duration::from_secs(2));
                                 output_open = false;
                                 duration = session.duration_secs;
@@ -1380,9 +1567,12 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 native_dsd = Some(session);
                                 continue;
                             }
-                            Err(e) => {
+                            None => {
+                                let e = asio_err
+                                    .map(|err| format!("{err:#}"))
+                                    .unwrap_or_else(|| "unknown".into());
                                 snap.lock().status =
-                                    format!("ASIO native unavailable ({e:#}); trying DoP…");
+                                    format!("ASIO native unavailable ({e}); trying DoP…");
                             }
                         }
                     }
@@ -1416,7 +1606,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     dop.sample_rate,
                                     preferred_output.as_deref(),
                                 ) {
-                                    Ok((msg, dev)) => {
+                                    Ok((msg, dev, join)) => {
+                                        dop_join = Some(join);
                                         {
                                             let mut d = dop_buf.lock();
                                             d.samples = dop.samples;
@@ -1512,7 +1703,32 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     }
 
                     if is_dsd {
-                        match decoder::decode_file(&path, pcm_sr) {
+                        // DSD→PCM runs on this thread; tell the user why the
+                        // click seems to hang. First play of a 5.1 SACD track
+                        // decodes the whole track, later plays hit the WAV cache.
+                        snap.lock().status =
+                            "正在把 DSD 解码为 PCM（多声道会下混成立体声；首次较慢，之后走缓存）…"
+                                .into();
+                        elog(&format!("DSD→PCM decode begin {name}"));
+                        let decode_started = Instant::now();
+                        let decoded = decoder::decode_file(&path, pcm_sr);
+                        elog(&format!(
+                            "DSD→PCM decode done {:.1}s",
+                            decode_started.elapsed().as_secs_f64()
+                        ));
+                        if let Ok(d) = &decoded {
+                            // Loudness of the decoded audio, so a silent stream can
+                            // be told apart from a device that got no audio.
+                            let peak = d
+                                .samples
+                                .iter()
+                                .take(pcm_sr as usize * 2)
+                                .fold(0.0f32, |m, v| m.max(v.abs()));
+                            elog(&format!(
+                                "PCM fallback peak(first second)={peak:.4} sr={pcm_sr}"
+                            ));
+                        }
+                        match decoded {
                             Ok(decoded) => {
                                 duration = decoded.duration_secs;
                                 current_path = Some(path.clone());
@@ -1724,19 +1940,30 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 if s.status.is_empty() {
                     s.status = format!("正在推送到 {label}");
                 }
-            } else if let Some(ref sess) = native_dsd {
-                let done = sess.finished();
-                let pos = sess.position_secs().min(duration.max(0.0));
+            } else if let Some(ref mut sess) = native_dsd {
+                sess.poll_prime();
+                sess.poll_reset();
+                let device_closed = !sess.alive();
+                let pos_raw = sess.position_secs();
+                // End when the DAC has read every submitted byte. The wall
+                // clock reaches the TOC while a disc stall still owes audio,
+                // and cutting there chops the song.
+                let track_ended = sess.playback_done() && pos_raw > 0.5;
+                if !track_ended && duration > 0.0 && pos_raw > duration {
+                    duration = pos_raw;
+                }
+                let pos = pos_raw.min(duration.max(0.0));
+                let (ml, mr) = sess.meter_levels();
                 let mut s = snap.lock();
-                s.playing = !done;
-                s.finished = done;
+                s.playing = !device_closed && !track_ended && !sess.is_paused();
+                s.finished = device_closed || track_ended;
                 s.position_secs = pos;
                 s.duration_secs = duration;
                 s.path = current_path.clone();
-                s.peak_l = 0.0;
-                s.peak_r = 0.0;
-                s.rms_l = 0.0;
-                s.rms_r = 0.0;
+                s.peak_l = ml.max(s.peak_l * 0.85);
+                s.peak_r = mr.max(s.peak_r * 0.85);
+                s.rms_l = ml;
+                s.rms_r = mr;
                 s.mode = mode;
                 s.dsd_direct = true;
                 s.gapless_armed = false;
@@ -1744,19 +1971,20 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.live_spectrogram = SpecGram::empty();
                             s.live_pitch = PitchContour::empty();
                 s.live_spectrum.clear();
-                if done {
+                if device_closed {
                     s.status = "finished".into();
-                }
-                if done {
                     drop(s);
                     native_dsd = None;
                     dsd_direct = false;
+                } else if track_ended {
+                    s.status = "finished".into();
                 }
             } else if dsd_direct {
-                let (pos, playing, finished, failed) = {
+                let (pos, playing, finished, failed, levels) = {
                     let d = dop_buf.lock();
                     let pos = (d.cursor as f64 / 2.0) / target_sr.max(1) as f64;
-                    (pos, d.playing, d.finished, d.failed.clone())
+                    let levels = d.levels(target_sr);
+                    (pos, d.playing, d.finished, d.failed.clone(), levels)
                 };
                 if let Some(ref err) = failed {
                     if !dop_fault_logged {
@@ -1770,10 +1998,10 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.position_secs = pos;
                 s.duration_secs = duration;
                 s.path = current_path.clone();
-                s.peak_l = 0.0;
-                s.peak_r = 0.0;
-                s.rms_l = 0.0;
-                s.rms_r = 0.0;
+                s.peak_l = levels.0.max(s.peak_l * 0.85);
+                s.peak_r = levels.1.max(s.peak_r * 0.85);
+                s.rms_l = levels.0;
+                s.rms_r = levels.1;
                 s.mode = mode;
                 s.dsd_direct = true;
                 s.live_wave.clear();
@@ -2431,20 +2659,34 @@ mod tests {
                 || (s.device_name != "(not open)" && !s.device_name.is_empty())
                 || s.duration_secs > 0.5;
             if done {
+                // The tick advances at the end of the engine iteration, so a
+                // snapshot taken the instant a command is accepted can still
+                // show tick0. Wait briefly instead of failing on the race.
+                let wait_until = Instant::now() + Duration::from_millis(500);
+                let mut tick = s.engine_tick;
+                let mut errored = s.error.is_some();
+                let mut playing = s.playing;
+                while tick == tick0 && !errored && !playing && Instant::now() < wait_until {
+                    thread::sleep(Duration::from_millis(10));
+                    let fresh = engine.snapshot();
+                    tick = fresh.engine_tick;
+                    errored = fresh.error.is_some();
+                    playing = fresh.playing;
+                }
                 eprintln!(
                     "done: status={} device={} tick={} last={} err={:?} playing={} dur={}",
                     s.status,
                     s.device_name,
-                    s.engine_tick,
+                    tick,
                     s.last_cmd,
                     s.error,
-                    s.playing,
+                    playing,
                     s.duration_secs
                 );
                 assert!(
-                    s.engine_tick > tick0 || s.error.is_some() || s.playing,
+                    tick > tick0 || errored || playing,
                     "engine tick frozen at {}",
-                    s.engine_tick
+                    tick
                 );
                 engine.send(EngineCommand::Shutdown);
                 return;
@@ -2462,3 +2704,4 @@ mod tests {
         }
     }
 }
+

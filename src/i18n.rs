@@ -129,9 +129,12 @@ fn zh(key: &str) -> &str {
         "theme_rose" => "玫红",
         "theme_mist" => "素白",
         "theme_oled" => "深空",
+        "theme_aurora" => "晨雾",
+        "theme_moss" => "森绿",
+        "theme_neon" => "霓虹",
         "font_section" => "字体",
         "clear_library" => "清空资料库",
-        "settings_hint" => "DSP/均衡与语言/主题/输出/字体均在本页。导入文件夹为快速扫描（封面优先读 cover.jpg；无封面时打开专辑会尝试在线搜索并下载到专辑目录）。",
+        "settings_hint" => "播放、输出、外观与资料库设置都在这里；详细说明见「帮助」。",
         "importing" => "正在导入…",
         "title" => "标题",
         "artist" => "艺人",
@@ -189,6 +192,7 @@ fn zh(key: &str) -> &str {
         "output_none" => "没有找到播放设备",
         "output_switched" => "输出：{0}",
         "output_saved_missing" => "已保存「{0}」，当前列表里没有。播放时会改用系统默认。",
+        "output_asio_busy" => "ASIO 模式由 Sony 驱动独占：播放期间 Windows 设备列表里会暂时看不到 PHA-3，停止播放后刷新即可。",
         "output_hint" => "选择后记住。保存的设备接上后会切过去；选系统默认时跟随系统默认的变化。",
         "prefer_exclusive" => "优先 WASAPI 独占",
         "exclusive_pcm_tip" => "勾选后，要转成 PCM 的曲目会在所选设备上按文件采样率尝试独占；不被接受时再按混音采样率试 24-bit、float、16-bit。DSD 方式选 DoP 时，立体声 DSF 和立体声 SACD ISO 改走 DoP，音量和均衡不经过这条路。",
@@ -361,9 +365,12 @@ fn en(key: &str) -> &str {
         "theme_rose" => "Rose",
         "theme_mist" => "Mist",
         "theme_oled" => "OLED",
+        "theme_aurora" => "Aurora",
+        "theme_moss" => "Forest",
+        "theme_neon" => "Neon",
         "font_section" => "Fonts",
         "clear_library" => "Clear library",
-        "settings_hint" => "DSP/EQ plus language/theme/output/fonts are all here. Folder import is a fast scan (cover.jpg first; missing covers are searched online when you open an album).",
+        "settings_hint" => "Playback, output, appearance and library settings. See Help for details.",
         "importing" => "Importing…",
         "title" => "Title",
         "artist" => "Artist",
@@ -421,6 +428,7 @@ fn en(key: &str) -> &str {
         "output_none" => "No playback devices found",
         "output_switched" => "Output: {0}",
         "output_saved_missing" => "Saved \"{0}\" is not in the list. Playback will use the system default.",
+        "output_asio_busy" => "In ASIO mode the Sony driver owns the device: PHA-3 disappears from the Windows list while playing. Stop playback and refresh.",
         "output_hint" => "The choice is remembered. A saved device is used when it is plugged in. System default follows the OS default.",
         "prefer_exclusive" => "Prefer WASAPI Exclusive",
         "exclusive_pcm_tip" => "When checked, tracks that become PCM try WASAPI exclusive on the selected device at the file rate, then 24-bit, float, and 16-bit at the mix rate. With DSD output set to DoP, stereo DSF and stereo SACD ISO use DoP instead. Volume and EQ are not applied on that path.",
@@ -510,3 +518,7 @@ fn en(key: &str) -> &str {
         _ => key,
     }
 }
+
+
+
+

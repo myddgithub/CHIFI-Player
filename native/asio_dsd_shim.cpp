@@ -10,11 +10,17 @@
  */
 #include "asio_dsd_shim.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -68,29 +74,91 @@ static const uint8_t kSilenceMsb = 0x69;
 
 struct Session {
   std::mutex mu;
-  std::vector<uint8_t> ch[2];
+  std::deque<uint8_t> ch[2];
   size_t cursor = 0;
+  /// Bytes of already-played history kept behind `cursor`. Without this the
+  /// vectors only ever grow and a whole SACD stays resident.
+  size_t keep = 0;
   uint32_t dsd_rate = 0;
   int channels = 2;
   bool started = false;
   bool buffers_ready = false;
+  bool paused = false;
+  /// Envelope state / last level per channel, updated by the callback.
+  float demod_y[2] = {0.0f, 0.0f};
+  float lvl[2] = {0.0f, 0.0f};
   bool post_output = false;
   long buffer_samples = 0;
   long buffer_bytes = 0;
   long sample_type = 0;
   int num_outputs = 0;
+  /// Driver name/CLSID used to open this session, so a reset can reload it.
+  char driver_hint[128] = {};
   ASIOBufferInfo infos[2]{};
 };
 
 static std::atomic<Session*> g_session{nullptr};
 static ASIOCallbacks g_callbacks{};
 static bool g_driver_up = false;
+/// Set from the driver callback when it asks the host to rebuild buffers.
+static std::atomic<bool> g_reset_requested{false};
+/// Worst time the audio callback ever spent waiting for `s->mu`, in microseconds.
+/// A healthy session stays in the tens; hundreds means something held the lock
+/// long enough to risk a missed buffer.
+static std::atomic<long> g_max_lock_wait_us{0};
+/// Longest the producer ever held `s->mu` (one chunk append), in microseconds.
+/// Small values next to a large callback wait mean the callback was descheduled,
+/// not blocked on the lock.
+static std::atomic<long> g_max_hold_us{0};
+
+/// Drop played history so the buffers stay near `keep`, not near the length of
+/// every track played so far. Caller holds `s->mu`. Only trims when both
+/// channels have data past the cursor (an underrun gap would be misaligned).
+static void trim_locked(Session* s) {
+  const size_t keep = s->keep;
+  if (keep == 0 || s->cursor <= keep * 2) {
+    return;
+  }
+  if (s->ch[0].size() < s->cursor || s->ch[1].size() < s->cursor) {
+    return;
+  }
+  const size_t drop = s->cursor - keep;
+  for (int c = 0; c < 2; ++c) {
+    auto& v = s->ch[c];
+    v.erase(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(drop));
+  }
+  s->cursor = keep;
+}
+
+static void note_max(std::atomic<long>& target, long us) {
+  long prev = target.load(std::memory_order_relaxed);
+  while (us > prev && !target.compare_exchange_weak(prev, us)) {
+  }
+}
+
+static inline int popcount8(uint8_t v) { return __builtin_popcount(static_cast<unsigned>(v)); }
 
 static void write_outputs(Session* s, long index, bool consume) {
   if (!s || index < 0 || index > 1 || s->buffer_bytes <= 0 || !is_dsd_type(s->sample_type)) {
     return;
   }
+  const auto wait_start = std::chrono::steady_clock::now();
   std::lock_guard<std::mutex> lock(s->mu);
+  const auto waited = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - wait_start)
+                          .count();
+  note_max(g_max_lock_wait_us, static_cast<long>(waited));
+  if (s->paused) {
+    /* Output DSD silence without moving the cursor, so the position freezes
+     * and resume continues exactly where pause happened. */
+    for (int ch = 0; ch < s->num_outputs && ch < 2; ++ch) {
+      auto* dest = static_cast<uint8_t*>(s->infos[ch].buffers[index]);
+      if (dest) {
+        std::memset(dest, kSilenceMsb, static_cast<size_t>(s->buffer_bytes));
+      }
+    }
+    return;
+  }
   const bool lsb = s->sample_type == ASIOSTDSDInt8LSB1;
   const bool ner8 = s->sample_type == ASIOSTDSDInt8NER8;
   const long nbytes = s->buffer_bytes;
@@ -100,7 +168,7 @@ static void write_outputs(Session* s, long index, bool consume) {
     if (!dest) {
       continue;
     }
-    const std::vector<uint8_t>& src = s->ch[ch];
+    const std::deque<uint8_t>& src = s->ch[ch];
     if (ner8) {
       for (long i = 0; i < nbytes; ++i) {
         const size_t src_i = s->cursor + static_cast<size_t>(i / 8);
@@ -108,6 +176,10 @@ static void write_outputs(Session* s, long index, bool consume) {
         dest[i] = static_cast<uint8_t>((b >> (7 - (i & 7))) & 1);
       }
     } else {
+      /* Demodulate the bytes as they are played: a one-pole low-pass over the
+       * ±1 bit stream gives the audible envelope at the read cursor, so the UI
+       * meter follows the music instead of the 12 s read-ahead. */
+      float peak = 0.0f;
       for (long i = 0; i < nbytes; ++i) {
         const size_t src_i = s->cursor + static_cast<size_t>(i);
         uint8_t b = (src_i < src.size()) ? src[src_i] : kSilenceMsb;
@@ -115,7 +187,15 @@ static void write_outputs(Session* s, long index, bool consume) {
           b = reverse_bits(b);
         }
         dest[i] = b;
+        const float avg = (static_cast<float>(popcount8(b)) * 2.0f - 8.0f) * 0.125f;
+        s->demod_y[ch] += 0.05f * (avg - s->demod_y[ch]);
+        const float a = std::abs(s->demod_y[ch]);
+        if (a > peak) {
+          peak = a;
+        }
       }
+      const float scaled = (peak * 2.2f) > 1.0f ? 1.0f : (peak * 2.2f);
+      s->lvl[ch] = scaled > s->lvl[ch] * 0.85f ? scaled : s->lvl[ch] * 0.85f;
     }
   }
   if (consume && step > 0) {
@@ -150,6 +230,10 @@ extern "C" long hifi_asio_message(long selector, long value, void*, double*) {
       }
       return 0;
     case kAsioResetRequest:
+      /* Driver wants the host to rebuild buffers. Do it from the engine
+       * thread; tearing down inside the callback would deadlock. */
+      g_reset_requested.store(true, std::memory_order_release);
+      return 1;
     case kAsioResyncRequest:
     case kAsioLatenciesChanged:
       return 1;
@@ -280,7 +364,7 @@ static int ensure_driver(const char* hint) {
     }
   }
   if (!loadAsioDriver(load_name)) {
-    set_err("loadAsioDriver failed");
+    set_err("loadAsioDriver failed（设备可能未连接，或仍被 WASAPI/DoP 独占）");
     return -1;
   }
   return 0;
@@ -323,8 +407,18 @@ extern "C" int hifi_asio_dsd_probe(const char* clsid_utf8) {
 #if defined(_WIN32)
   info.sysRef = reinterpret_cast<void*>(GetForegroundWindow());
 #endif
-  if (ASIOInit(&info) != ASE_OK) {
-    set_err("ASIOInit failed during probe");
+  const ASIOError probe_rc = ASIOInit(&info);
+  if (probe_rc != ASE_OK) {
+    if (probe_rc == ASE_NotPresent) {
+      set_err("ASIOInit failed: 设备未连接或不可用 (ASE_NotPresent)");
+    } else {
+      set_errf("ASIOInit failed during probe", static_cast<long>(probe_rc));
+    }
+#if defined(HIFI_HAS_LOAD_ASIO_DRIVER)
+    if (asioDrivers) {
+      asioDrivers->removeCurrentDriver();
+    }
+#endif
     return -1;
   }
   g_driver_up = true;
@@ -341,7 +435,8 @@ extern "C" int hifi_asio_dsd_probe(const char* clsid_utf8) {
   return 1;
 }
 
-extern "C" int hifi_asio_dsd_open(const char* clsid_utf8, uint32_t dsd_rate, int channels, void** out_handle) {
+extern "C" int hifi_asio_dsd_open(const char* clsid_utf8, uint32_t dsd_rate, int channels,
+                                  size_t reserve_per_channel, void** out_handle) {
   if (!out_handle) {
     set_err("null out_handle");
     return -1;
@@ -368,8 +463,22 @@ extern "C" int hifi_asio_dsd_open(const char* clsid_utf8, uint32_t dsd_rate, int
 #if defined(_WIN32)
   info.sysRef = reinterpret_cast<void*>(GetForegroundWindow());
 #endif
-  if (ASIOInit(&info) != ASE_OK) {
-    set_err(info.errorMessage[0] ? info.errorMessage : "ASIOInit failed");
+  const ASIOError init_rc = ASIOInit(&info);
+  if (init_rc != ASE_OK) {
+    if (init_rc == ASE_NotPresent) {
+      set_err("ASIOInit failed: 设备未连接或不可用 (ASE_NotPresent)");
+    } else if (info.errorMessage[0]) {
+      set_errf(info.errorMessage, static_cast<long>(init_rc));
+    } else {
+      set_errf("ASIOInit failed", static_cast<long>(init_rc));
+    }
+#if defined(HIFI_HAS_LOAD_ASIO_DRIVER)
+    /* Init failed: the driver is not started. Drop the loaded DLL so the
+     * next open is not stuck inside a second ASIOInit. */
+    if (asioDrivers) {
+      asioDrivers->removeCurrentDriver();
+    }
+#endif
     return -1;
   }
   g_driver_up = true;
@@ -425,6 +534,22 @@ extern "C" int hifi_asio_dsd_open(const char* clsid_utf8, uint32_t dsd_rate, int
   }
   s->dsd_rate = dsd_rate;
   s->channels = channels;
+  if (clsid_utf8) {
+    std::strncpy(s->driver_hint, clsid_utf8, sizeof(s->driver_hint) - 1);
+  }
+  g_max_lock_wait_us.store(0, std::memory_order_relaxed);
+  g_max_hold_us.store(0, std::memory_order_relaxed);
+  /* One second of played history per channel, so trim_locked() has something
+   * to keep and the DAC never re-reads a torn bitstream. */
+  s->keep = static_cast<size_t>(dsd_rate) / 8;
+  if (s->keep < (64u << 10)) {
+    s->keep = 64u << 10;
+  }
+  /* A deque never reallocates or moves existing bytes: appends and front
+   * trimming are O(1)-ish, so the callback lock is held for a memcpy of one
+   * slice instead of a multi-megabyte vector grow. `reserve_per_channel` is
+   * therefore informational only. */
+  (void)reserve_per_channel;
   s->buffer_samples = bsize;
   s->num_outputs = outs > 2 ? 2 : static_cast<int>(outs);
   for (int i = 0; i < s->num_outputs; ++i) {
@@ -476,28 +601,153 @@ extern "C" int hifi_asio_dsd_open(const char* clsid_utf8, uint32_t dsd_rate, int
   return 0;
 }
 
+/* Append one slice under `s->mu`. `submit`/`cut_and_append` feed the buffer in
+ * 256 KB slices so the audio callback never waits for a whole-track copy: a DSF
+ * splice used to hold the lock for the entire track. */
+static void append_chunk(Session* s, const std::vector<uint8_t>& left,
+                         const std::vector<uint8_t>& right, bool cut) {
+  const size_t pairs = left.size();
+  const auto wait_start = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(s->mu);
+  const auto acquired = std::chrono::steady_clock::now();
+  note_max(
+      g_max_lock_wait_us,
+      static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                            acquired - wait_start)
+                            .count()));
+  if (cut) {
+    /* Drop everything, including the played history, and restart at 0.
+     * Shrinking a deque down to `cursor` has to destroy the unplayed tail one
+     * element at a time — with 12 s of read-ahead that is millions of elements
+     * and held the lock for tens of milliseconds. Clearing resets in O(blocks)
+     * and the next callback simply reads the new data from the front. */
+    s->ch[0].clear();
+    s->ch[1].clear();
+    s->cursor = 0;
+  } else {
+    trim_locked(s);
+    if (s->cursor > s->ch[0].size() || s->cursor > s->ch[1].size()) {
+      const size_t keep = s->keep;
+      size_t gap = 0;
+      if (s->cursor > s->ch[0].size()) {
+        gap = s->cursor - s->ch[0].size();
+      }
+      if (s->cursor > s->ch[1].size()) {
+        const size_t g1 = s->cursor - s->ch[1].size();
+        if (g1 > gap) {
+          gap = g1;
+        }
+      }
+      if (keep == 0 || gap > keep) {
+        s->ch[0].clear();
+        s->ch[1].clear();
+        s->cursor = 0;
+      } else {
+        if (s->ch[0].size() < s->cursor) {
+          s->ch[0].resize(s->cursor, kSilenceMsb);
+        }
+        if (s->ch[1].size() < s->cursor) {
+          s->ch[1].resize(s->cursor, kSilenceMsb);
+        }
+      }
+    }
+  }
+  s->ch[0].insert(s->ch[0].end(), left.begin(), left.end());
+  s->ch[1].insert(s->ch[1].end(), right.begin(), right.end());
+  note_max(
+      g_max_hold_us,
+      static_cast<long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - acquired)
+                            .count()));
+}
+
+/// Interleaved stereo bytes → one 256 KB slice of per-channel data.
+static void slice_channels(const uint8_t* bytes, size_t first_pair, size_t pairs,
+                           std::vector<uint8_t>& left, std::vector<uint8_t>& right) {
+  left.resize(pairs);
+  right.resize(pairs);
+  for (size_t i = 0; i < pairs; ++i) {
+    left[i] = bytes[(first_pair + i) * 2];
+    right[i] = bytes[(first_pair + i) * 2 + 1];
+  }
+}
+
 extern "C" int hifi_asio_dsd_submit(void* handle, const uint8_t* bytes, size_t nbytes) {
   if (!handle || !bytes || nbytes < 2) {
     set_err("bad submit args");
     return -1;
   }
   auto* s = static_cast<Session*>(handle);
+  const size_t pairs = nbytes / 2;
+  constexpr size_t kSlicePairs = 128 * 1024;  // 256 KB interleaved
   try {
-    std::lock_guard<std::mutex> lock(s->mu);
-    /* Append after ASIOStart so a network SACD can start from a short preroll.
-     * bufferSwitch copies under this same mutex. */
-    const size_t pairs = nbytes / 2;
-    s->ch[0].reserve(s->ch[0].size() + pairs);
-    s->ch[1].reserve(s->ch[1].size() + pairs);
-    for (size_t i = 0; i + 1 < nbytes; i += 2) {
-      s->ch[0].push_back(bytes[i]);
-      s->ch[1].push_back(bytes[i + 1]);
+    size_t done = 0;
+    while (done < pairs) {
+      const size_t n = (std::min)(kSlicePairs, pairs - done);
+      std::vector<uint8_t> left;
+      std::vector<uint8_t> right;
+      slice_channels(bytes, done, n, left, right);
+      append_chunk(s, left, right, false);
+      done += n;
     }
   } catch (const std::bad_alloc&) {
     set_err("out of memory for DSD buffer");
     return -1;
   }
   return 0;
+}
+
+extern "C" int hifi_asio_dsd_cut_and_append(void* handle, const uint8_t* bytes, size_t nbytes) {
+  if (!handle || !bytes || nbytes < 2) {
+    set_err("bad cut args");
+    return -1;
+  }
+  auto* s = static_cast<Session*>(handle);
+  const size_t pairs = nbytes / 2;
+  constexpr size_t kSlicePairs = 128 * 1024;
+  try {
+    size_t done = 0;
+    bool first = true;
+    while (done < pairs) {
+      const size_t n = (std::min)(kSlicePairs, pairs - done);
+      std::vector<uint8_t> left;
+      std::vector<uint8_t> right;
+      slice_channels(bytes, done, n, left, right);
+      append_chunk(s, left, right, first);
+      first = false;
+      done += n;
+    }
+  } catch (const std::bad_alloc&) {
+    set_err("out of memory for DSD cut");
+    return -1;
+  }
+  set_err("");
+  return 0;
+}
+
+extern "C" int hifi_asio_dsd_drained(void* handle) {
+  if (!handle) {
+    return 0;
+  }
+  auto* s = static_cast<Session*>(handle);
+  std::lock_guard<std::mutex> lock(s->mu);
+  if (s->ch[0].empty() || s->ch[1].empty()) {
+    return 0;
+  }
+  return (s->cursor >= s->ch[0].size() && s->cursor >= s->ch[1].size()) ? 1 : 0;
+}
+
+extern "C" size_t hifi_asio_dsd_ahead(void* handle) {
+  if (!handle) {
+    return 0;
+  }
+  auto* s = static_cast<Session*>(handle);
+  std::lock_guard<std::mutex> lock(s->mu);
+  const size_t n = std::min(s->ch[0].size(), s->ch[1].size());
+  if (s->cursor >= n) {
+    return 0;
+  }
+  return n - s->cursor;
 }
 
 extern "C" int hifi_asio_dsd_start(void* handle) {
@@ -520,11 +770,76 @@ extern "C" int hifi_asio_dsd_start(void* handle) {
   return 0;
 }
 
-extern "C" void hifi_asio_dsd_close(void* handle) {
+extern "C" int hifi_asio_dsd_reset_pending(void*) {
+  return g_reset_requested.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+/* Re-apply the DSD format and create buffers on an already-initialised driver. */
+static int arm_buffers(Session* s) {
+  for (int i = 0; i < s->num_outputs; ++i) {
+    s->infos[i].buffers[0] = nullptr;
+    s->infos[i].buffers[1] = nullptr;
+  }
+  ASIOIoFormat fmt;
+  std::memset(&fmt, 0, sizeof(fmt));
+  fmt.FormatType = kASIODSDFormat;
+  if (!future_ok(ASIOFuture(kAsioSetIoFormat, &fmt))) {
+    set_err("ASIOFuture(kAsioSetIoFormat DSD) failed on reset");
+    return -1;
+  }
+  const ASIOSampleRate rate = static_cast<ASIOSampleRate>(s->dsd_rate);
+  (void)ASIOSetSampleRate(rate);
+  const ASIOError created =
+      ASIOCreateBuffers(s->infos, s->num_outputs, s->buffer_samples, &g_callbacks);
+  if (created != ASE_OK) {
+    set_errf("ASIOCreateBuffers failed on reset", created);
+    return -1;
+  }
+  s->buffers_ready = true;
+  ASIOChannelInfo ci;
+  std::memset(&ci, 0, sizeof(ci));
+  ci.channel = s->infos[0].channelNum;
+  ci.isInput = ASIOFalse;
+  if (ASIOGetChannelInfo(&ci) == ASE_OK && is_dsd_type(ci.type)) {
+    s->sample_type = ci.type;
+    s->buffer_bytes = (ci.type == ASIOSTDSDInt8NER8) ? s->buffer_samples
+                                                     : s->buffer_samples / 8;
+  }
+  s->post_output = (ASIOOutputReady() == ASE_OK);
+  return 0;
+}
+
+/* Heavier fallback: drop the driver and load it again, keeping the queued audio
+ * in this session so playback can continue after the reset. */
+static int reopen_driver(Session* s) {
+  if (s->buffers_ready) {
+    ASIODisposeBuffers();
+    s->buffers_ready = false;
+  }
+  driver_down();
+  if (ensure_driver(s->driver_hint) != 0) {
+    return -1;
+  }
+  ASIODriverInfo info;
+  std::memset(&info, 0, sizeof(info));
+  info.asioVersion = 2;
+#if defined(_WIN32)
+  info.sysRef = reinterpret_cast<void*>(GetForegroundWindow());
+#endif
+  if (ASIOInit(&info) != ASE_OK) {
+    set_err(info.errorMessage[0] ? info.errorMessage : "ASIOInit failed on reset");
+    return -1;
+  }
+  g_driver_up = true;
+  return arm_buffers(s);
+}
+
+extern "C" int hifi_asio_dsd_recover(void* handle) {
   if (!handle) {
-    return;
+    return -1;
   }
   auto* s = static_cast<Session*>(handle);
+  g_reset_requested.store(false, std::memory_order_release);
   if (s->started) {
     ASIOStop();
     s->started = false;
@@ -533,7 +848,73 @@ extern "C" void hifi_asio_dsd_close(void* handle) {
     ASIODisposeBuffers();
     s->buffers_ready = false;
   }
+  /* First try to rebuild in place; if the driver rejects that (the -994 seen
+   * after some resets), reload the driver and rebuild from scratch. */
+  if (arm_buffers(s) != 0) {
+    if (reopen_driver(s) != 0) {
+      return -1;
+    }
+  }
+  const ASIOError started = ASIOStart();
+  if (started != ASE_OK) {
+    set_errf("ASIOStart failed on reset", started);
+    return -1;
+  }
+  s->started = true;
+  set_err("");
+  return 0;
+}
+
+extern "C" int hifi_asio_dsd_set_paused(void* handle, int paused) {
+  if (!handle) {
+    return -1;
+  }
+  auto* s = static_cast<Session*>(handle);
+  std::lock_guard<std::mutex> lock(s->mu);
+  s->paused = paused != 0;
+  if (s->paused) {
+    s->lvl[0] = 0.0f;
+    s->lvl[1] = 0.0f;
+  }
+  return 0;
+}
+
+extern "C" int hifi_asio_dsd_meter(void* handle, float* l, float* r) {
+  if (!handle || !l || !r) {
+    return -1;
+  }
+  auto* s = static_cast<Session*>(handle);
+  std::lock_guard<std::mutex> lock(s->mu);
+  *l = s->lvl[0];
+  *r = s->lvl[1];
+  return 0;
+}
+
+extern "C" long hifi_asio_dsd_max_lock_wait_us(void) {
+  return g_max_lock_wait_us.load(std::memory_order_relaxed);
+}
+
+extern "C" long hifi_asio_dsd_max_hold_us(void) {
+  return g_max_hold_us.load(std::memory_order_relaxed);
+}
+
+extern "C" void hifi_asio_dsd_close(void* handle) {
+  if (!handle) {
+    return;
+  }
+  auto* s = static_cast<Session*>(handle);
+  /* Stop the callback path before touching buffers: clear the published
+   * pointer first so an in-flight bufferSwitch bails out immediately. */
   g_session.store(nullptr, std::memory_order_release);
+  if (s->started) {
+    ASIOStop();
+    s->started = false;
+  }
+  if (s->buffers_ready) {
+    ASIODisposeBuffers();
+    s->buffers_ready = false;
+  }
   driver_down();
   delete s;
 }
+

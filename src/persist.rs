@@ -148,6 +148,9 @@ pub enum ThemePersist {
     Rose,
     Mist,
     Oled,
+    Aurora,
+    Moss,
+    Neon,
 }
 
 impl From<ThemeId> for ThemePersist {
@@ -156,10 +159,11 @@ impl From<ThemeId> for ThemePersist {
             ThemeId::Black => ThemePersist::Black,
             ThemeId::Warm => ThemePersist::Warm,
             ThemeId::Blue => ThemePersist::Blue,
-            ThemeId::Forest => ThemePersist::Forest,
-            ThemeId::Rose => ThemePersist::Rose,
             ThemeId::Mist => ThemePersist::Mist,
             ThemeId::Oled => ThemePersist::Oled,
+            ThemeId::Aurora => ThemePersist::Aurora,
+            ThemeId::Moss => ThemePersist::Moss,
+            ThemeId::Neon => ThemePersist::Neon,
         }
     }
 }
@@ -170,10 +174,14 @@ impl From<ThemePersist> for ThemeId {
             ThemePersist::Black => ThemeId::Black,
             ThemePersist::Warm => ThemeId::Warm,
             ThemePersist::Blue => ThemeId::Blue,
-            ThemePersist::Forest => ThemeId::Forest,
-            ThemePersist::Rose => ThemeId::Rose,
+            // Removed themes stay deserialisable; map them onto survivors.
+            ThemePersist::Forest => ThemeId::Moss,
+            ThemePersist::Rose => ThemeId::Black,
             ThemePersist::Mist => ThemeId::Mist,
             ThemePersist::Oled => ThemeId::Oled,
+            ThemePersist::Aurora => ThemeId::Aurora,
+            ThemePersist::Moss => ThemeId::Moss,
+            ThemePersist::Neon => ThemeId::Neon,
         }
     }
 }
@@ -244,24 +252,40 @@ pub(crate) fn library_save_due(
     save_after.is_some_and(|t| now >= t)
 }
 
+/// Stream `library.json` instead of reading it into a 56 MB string first.
+fn read_state(path: &std::path::Path) -> Option<AppState> {
+    let file = fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+    serde_json::from_reader(&mut reader).ok()
+}
+
 pub fn load() -> Option<AppState> {
     let path = state_path();
-    let bytes = fs::read(&path).ok()?;
-    match serde_json::from_slice::<AppState>(&bytes) {
-        Ok(mut state) => {
-            // Do NOT call Path::is_file / exists here — on slow / offline / network
-            // volumes a large library can stall startup for a minute+. Missing files
-            // are pruned later via `prune_missing_tracks` on a background thread.
-            if let Some(session) = load_session() {
-                apply_session(&mut state, session);
+    let mut state = match read_state(&path) {
+        Some(state) => state,
+        None => {
+            // A crash between the two renames in `save` leaves `.bak` as the
+            // newest complete copy; recover from it rather than starting empty.
+            let bak = path.with_extension("json.bak");
+            match read_state(&bak) {
+                Some(state) => {
+                    eprintln!("recovered {} from {}", path.display(), bak.display());
+                    state
+                }
+                None => {
+                    eprintln!("failed to load {}", path.display());
+                    return None;
+                }
             }
-            Some(state)
         }
-        Err(e) => {
-            eprintln!("failed to load {}: {e:#}", path.display());
-            None
-        }
+    };
+    // Do NOT call Path::is_file / exists here — on slow / offline / network
+    // volumes a large library can stall startup for a minute+. Missing files
+    // are pruned later via `prune_missing_tracks` on a background thread.
+    if let Some(session) = load_session() {
+        apply_session(&mut state, session);
     }
+    Some(state)
 }
 
 fn load_session() -> Option<SessionState> {
@@ -301,14 +325,33 @@ pub fn prune_missing_tracks(mut library: crate::library::Library) -> crate::libr
     library
 }
 
+/// Two writers (the background saver and the UI thread on exit) must never
+/// share `library.json.tmp`; serialize them.
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn save(state: &AppState) -> Result<()> {
+    use std::io::Write;
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = data_dir();
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = state_path();
+    let bak = path.with_extension("json.bak");
     let tmp = dir.join("library.json.tmp");
-    // Compact JSON. Pretty-printing the whole catalog was the slow part of each save.
-    let json = serde_json::to_vec(state).context("serialize state")?;
-    fs::write(&tmp, &json).with_context(|| format!("write {}", tmp.display()))?;
+    // Stream into the temp file: building a 56 MB Vec for every save doubled the
+    // peak memory and took longer than the disk needed.
+    {
+        let file = fs::File::create(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+        serde_json::to_writer(&mut writer, state).context("serialize state")?;
+        writer.flush().context("flush state")?;
+        writer.get_ref().sync_all().context("sync state")?;
+    }
+    // Keep the previous complete copy; a crash between the renames is
+    // recoverable because `load` falls back to `.bak`.
+    if path.exists() {
+        let _ = fs::remove_file(&bak);
+        fs::rename(&path, &bak).with_context(|| format!("backup {}", path.display()))?;
+    }
     fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))?;
     Ok(())
 }
@@ -422,4 +465,35 @@ mod tests {
         assert_eq!(back.f0_min_hz, 80.0);
         assert_eq!(back.f0_max_hz, 1600.0);
     }
+
+    /// The save path streams to a temp file, syncs, then rotates the previous
+    /// copy to `.bak`; a crash in between must leave a loadable library.
+    #[test]
+    fn save_is_atomic_and_recovers_from_backup() {
+        let dir = std::env::temp_dir().join(format!("chifi-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("APPDATA", &dir);
+
+        let lib = crate::library::Library::default();
+        let json = format!(
+            "{{\"library\":{}}}",
+            serde_json::to_string(&lib).unwrap()
+        );
+        let state: AppState = serde_json::from_str(&json).unwrap();
+
+        save(&state).unwrap();
+        let path = state_path();
+        assert!(path.exists(), "library.json missing after save");
+        save(&state).unwrap();
+        let bak = path.with_extension("json.bak");
+        assert!(bak.exists(), "previous copy not rotated to .bak");
+
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(load().is_some(), "load must fall back to the .bak copy");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
+
+

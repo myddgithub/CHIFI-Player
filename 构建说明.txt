@@ -82,7 +82,7 @@ SDK 示例：D:\SDKs\ASIO-SDK_2.3.4（需含 common\asio.h）
   $env:HIFI_ASIO_NATIVE = "1"
   cargo build --release
   # 有 libclang 时还可以：.\build-asio.ps1
-  # 或：cargo build --release --features asio
+  # 不建议再加 --features asio：当前 clang/bindgen 组合下会编译失败
   # 不要用 -Features asio 覆盖 dist\CHIFI-Player-windows-x64（那是日常包）
 
 
@@ -101,3 +101,4 @@ SDK 示例：D:\SDKs\ASIO-SDK_2.3.4（需含 common\asio.h）
 六、与网页版关系
 ----------------
 浏览器原型「高保真音频播放器.html」仍在私有库 myddgithub/mypy 的「音频播放器」目录；本 exe/.app 才是原生听感路线。
+

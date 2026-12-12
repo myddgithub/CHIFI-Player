@@ -23,6 +23,7 @@ enum RightTab {
     Playlist,
     Queue,
     Settings,
+    Help,
 }
 
 /// Left-panel library filter.
@@ -70,6 +71,7 @@ pub struct HiFiApp {
     cue_seek: Option<(PathBuf, f64)>,
     /// When false, hide lyrics panel so wave/VU can expand.
     show_lyrics: bool,
+    /// Help window with usage and the detailed settings explanation.
     /// Spectrogram vs pitch contour in the lyrics-off meter slot.
     viz_mode: VizModePersist,
     /// Pitch-plot floor (50–100 Hz) and ceiling (800–1600 Hz).
@@ -220,7 +222,65 @@ enum UpnpBrowseMsg {
 }
 
 impl HiFiApp {
-    pub fn new(engine: PlaybackEngine, font_name: Option<String>) -> Self {
+    /// Help lives in the right panel as its own tab: no floating window to close.
+    fn draw_help_panel(&mut self, ui: &mut egui::Ui) {
+        let en = self.lang == Lang::En;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let sections: &[(&str, &str)] = if en {
+                &[
+                    (
+                        "Playing",
+                        "Double-click a track to start. The waveform is clickable: click or drag to seek. Space toggles play/pause, ←/→ seek, ↑/↓ change volume.",
+                    ),
+                    (
+                        "Output modes",
+                        "ASIO 1-bit sends native DSD to a compatible DAC (Sony driver preferred). DoP packs DSD into 24-bit PCM over WASAPI exclusive. If neither is available, DSD is decoded to PCM; multichannel DSD is downmixed to stereo.",
+                    ),
+                    (
+                        "Waveform and meters",
+                        "The waveform comes from the 1-bit stream's density (no PCM decode) and is cached per file; the first scan of a SACD can take several seconds and fills in progressively. The stereo meter demodulates the audio at the playback cursor.",
+                    ),
+                    (
+                        "Library",
+                        "Import folders to scan. SACD ISOs list both the stereo and multichannel areas; multichannel entries are labelled. Settings, library and session are stored under %APPDATA%\\HiFiPlayer.",
+                    ),
+                ]
+            } else {
+                &[
+                    (
+                        "播放",
+                        "双击曲目开始播放。波形可点击或拖动跳转。空格播放/暂停，←/→ 快退快进，↑/↓ 调音量。",
+                    ),
+                    (
+                        "输出模式",
+                        "ASIO 1-bit 把原生 DSD 直接送到兼容 DAC（优先 Sony 驱动）。DoP 把 DSD 封装进 24-bit PCM，经 WASAPI 独占输出。两者都不可用时，DSD 会解码成 PCM；多声道 DSD 会下混成立体声。",
+                    ),
+                    (
+                        "波形与电平",
+                        "波形由 1-bit 流的密度解调生成，不做 PCM 解码，并按文件缓存；SACD 首次扫描需要几秒，边扫边显示。双声道电平按播放游标实时解调。",
+                    ),
+                    (
+                        "资料库",
+                        "导入文件夹即可扫描。SACD ISO 会同时列出立体声区与多声道区，多声道条目带标注。设置、曲库与会话保存在 %APPDATA%\\HiFiPlayer。",
+                    ),
+                ]
+            };
+            for (title, body) in sections {
+                ui.label(
+                    egui::RichText::new(*title)
+                        .color(theme::TEXT_BRIGHT())
+                        .strong()
+                        .size(theme::palette().heading_pt),
+                );
+                ui.label(
+                    egui::RichText::new(*body)
+                        .color(theme::TEXT_DIM())
+                        .size(theme::palette().body_pt - 1.0),
+                );
+                ui.add_space(10.0);
+            }
+        });
+    }    pub fn new(engine: PlaybackEngine, font_name: Option<String>) -> Self {
         let saved = persist::load();
         let lang = saved
             .as_ref()
@@ -676,6 +736,105 @@ impl HiFiApp {
         Tr::new(self.lang)
     }
 
+    /// Engine status messages are written in Chinese (they also go to the log).
+    /// Translate the user-visible ones at render time so the UI is fully English
+    /// when the language is English.
+    fn localize(&self, text: &str) -> String {
+        if self.lang != Lang::En {
+            return text.to_string();
+        }
+        const PAIRS: &[(&str, &str)] = &[
+            ("正在打开音频设备…", "Opening audio device…"),
+            ("正在尝试 WASAPI 独占…", "Trying WASAPI exclusive…"),
+            ("正在按新设备采样率重解码…", "Re-decoding for the new device rate…"),
+            (
+                "已停止推送，下一首按新目标播放",
+                "Casting stopped; next track uses the new target",
+            ),
+            (
+                "输出设备已记下，下一首 PCM 生效",
+                "Output device saved; applies to the next PCM track",
+            ),
+            (
+                "独占偏好已记下，下一首 PCM 生效",
+                "Exclusive preference saved; applies to the next PCM track",
+            ),
+            ("下次播放优先 WASAPI 独占", "Next playback prefers WASAPI exclusive"),
+            ("下次播放推送到 ", "Next playback casts to "),
+            ("下次播放使用 ", "Next playback uses "),
+            ("蓝牙音箱已连接：", "Bluetooth speaker connected: "),
+            ("，这一首结束后使用", "; used after this track"),
+            ("正在推送到 ", "Casting to "),
+            ("已暂停 · ", "Paused · "),
+            ("渲染器暂停失败：", "Renderer pause failed: "),
+            ("渲染器继续失败：", "Renderer resume failed: "),
+            ("渲染器跳转失败：", "Renderer seek failed: "),
+            ("ASIO 跳转失败：", "ASIO seek failed: "),
+            ("准备播放 ", "Preparing "),
+            ("推送失败（", "Cast failed ("),
+            ("），改在本机播放…", "); playing locally…"),
+            ("正在打包 DoP… ", "Packing DoP… "),
+            ("DSD→PCM 转换中… ", "Converting DSD→PCM… "),
+            ("正在准备 ASIO 1-bit… ", "Preparing ASIO 1-bit… "),
+            (
+                "DoP 失败，正在打开 PCM 输出…",
+                "DoP failed; opening PCM output…",
+            ),
+            (
+                "正在把 DSD 解码为 PCM（多声道会下混成立体声；首次较慢，之后走缓存）…",
+                "Decoding DSD→PCM (multichannel is downmixed; the first play is slower)…",
+            ),
+            ("音频设备已断开", "Audio device disconnected"),
+            ("DoP 中断", "DoP interrupted"),
+            ("下一曲转换中…", "Converting the next track…"),
+            ("预转换下一曲", "pre-converting next track"),
+            ("独占未打开（", "Exclusive unavailable ("),
+            ("），改用共享 · ", "); shared · "),
+            ("播放中 · WASAPI Exclusive · ", "Playing · WASAPI Exclusive · "),
+            ("播放中 · 共享模式 · ", "Playing · shared · "),
+            ("播放中 · ", "Playing · "),
+            ("未找到「", "\""),
+            ("」，改用 ", "\" not found; using "),
+            ("引擎线程崩溃: ", "Engine thread crashed: "),
+            ("引擎已停止，无法发送命令: ", "Engine stopped; cannot send command: "),
+            ("音频设备打开失败: ", "Opening audio device failed: "),
+            ("错误: ", "Error: "),
+            ("只支持 SACD 立体声或单声道（这一区是 ", "SACD stereo/mono only (this area has "),
+            (" 声道）", " channels)"),
+            ("▶ 发送播放: ", "▶ Playing: "),
+            ("▶ 无效曲目索引 ", "▶ Invalid track index "),
+            ("正在把 DSD 解码为 PCM", "Decoding DSD→PCM"),
+            ("SACD ISO 仍在本机播放", "SACD ISO keeps playing locally"),
+            ("DSD 文件仍在本机播放", "DSD keeps playing locally"),
+            (
+                "文件不在本机，改走原来的播放",
+                "File is not local; using normal playback",
+            ),
+            (
+                "原生 1-bit 只支持未压缩的 DSF、DFF 和立体声 SACD ISO",
+                "Native 1-bit supports uncompressed DSF, DFF and stereo SACD ISO only",
+            ),
+            ("这台设备没有 AVTransport", "This device has no AVTransport"),
+            ("AVTransport 没有 controlURL", "AVTransport has no controlURL"),
+            ("Chromecast 这一版不跳转", "Chromecast seeking is not supported yet"),
+            (
+                "Chromecast 要求设备认证，这一版改在本机播放",
+                "Chromecast requires authentication; playing locally",
+            ),
+            ("Chromecast 没有返回媒体通道", "Chromecast returned no media channel"),
+            ("Chromecast 主机名无效", "Invalid Chromecast host name"),
+            ("无法解析 Chromecast 消息", "Could not decode the Chromecast message"),
+            ("cast 消息过长", "Cast message too large"),
+        ];
+        let mut out = text.to_string();
+        for (zh, en) in PAIRS {
+            if out.contains(zh) {
+                out = out.replace(zh, en);
+            }
+        }
+        out
+    }
+
     fn exclusive_note(&self) -> String {
         #[cfg(windows)]
         {
@@ -1012,8 +1171,22 @@ impl HiFiApp {
                 .unwrap_or_else(|| t.title.clone());
             self.status_line = format!("▶ 发送播放: {name}");
             self.apply_replaygain_for_track(&t);
-            self.engine
-                .send(EngineCommand::LoadAndPlay(t.path.clone()));
+            // The engine may already be on this track (OS media echo, the play
+            // button and the row click can both fire). Re-sending LoadAndPlay
+            // restarts the decode for nothing, so resume instead.
+            let snap = self.engine.snapshot();
+            let already = snap
+                .path
+                .as_ref()
+                .is_some_and(|p| m3u::same_path(p, &t.path));
+            if already && !snap.finished {
+                if !snap.playing {
+                    self.engine.send(EngineCommand::Resume);
+                }
+            } else {
+                self.engine
+                    .send(EngineCommand::LoadAndPlay(t.path.clone()));
+            }
             // Defer gapless prime so LoadAndPlay is not followed by another full decode
             // in the same engine burst (keeps "click → sound" snappy).
             self.begin_lyrics_for(&t);
@@ -2950,6 +3123,12 @@ impl HiFiApp {
         let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label(bright(&tr.t("settings")).strong().size(theme::palette().heading_pt));
+            ui.horizontal(|ui| {
+                let help = if self.lang == Lang::En { "Help" } else { "帮助" };
+                if ui.small_button(help).clicked() {
+                    self.right_tab = RightTab::Help;
+                }
+            });
             ui.add_space(4.0);
 
             // DSP / EQ first (merged from former DSP tab).
@@ -3034,7 +3213,10 @@ impl HiFiApp {
             ui.label(bright(&tr.t("lang")));
             ui.horizontal(|ui| {
                 if ui
-                    .selectable_label(self.lang == Lang::Zh, bright("中文"))
+                    .selectable_label(
+                        self.lang == Lang::Zh,
+                        bright(if self.lang == Lang::En { "Chinese" } else { "中文" }),
+                    )
                     .clicked()
                 {
                     self.set_lang(Lang::Zh);
@@ -3088,6 +3270,13 @@ impl HiFiApp {
             {
                 ui.label(
                     egui::RichText::new(tr.tf("output_saved_missing", &self.output_device))
+                        .color(theme::TEXT_DIM())
+                        .small(),
+                );
+            }
+            if self.dsd_mode == crate::engine::dsd_out::DsdOutputMode::AsioNative {
+                ui.label(
+                    egui::RichText::new(tr.t("output_asio_busy"))
                         .color(theme::TEXT_DIM())
                         .small(),
                 );
@@ -3405,6 +3594,7 @@ impl HiFiApp {
         height: f32,
         pos: f64,
         snap: &crate::engine::player::PlayerSnapshot,
+        info_only: bool,
     ) {
         let tr = self.tr();
         let (rect, _) =
@@ -3414,7 +3604,8 @@ impl HiFiApp {
             .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
 
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect.shrink(8.0)), |ui| {
-            ui.horizontal(|ui| {
+            if !info_only {
+                ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(tr.t("lyrics"))
                         .color(theme::TEXT_BRIGHT())
@@ -3487,9 +3678,10 @@ impl HiFiApp {
                     });
                 }
             });
-            if self.lyrics.lines.is_empty() {
-                // No lyrics: show current track metadata in the lyrics area.
-                ui.add_space(12.0);
+            }
+            if info_only || self.lyrics.lines.is_empty() {
+                // No lyrics selected (or none available): metadata only.
+                ui.add_space(if info_only { 2.0 } else { 12.0 });
                 if let Some(idx) = self.selected {
                     if let Some(t) = self.library.tracks.get(idx) {
                         let unknown = tr.t("unknown_artist");
@@ -4112,8 +4304,9 @@ impl eframe::App for HiFiApp {
                     );
                     ui.separator();
                     if let Some(err) = snap.error.as_ref() {
+                        let msg = self.localize(&format!("错误: {err}"));
                         ui.label(
-                            egui::RichText::new(format!("错误: {err}"))
+                            egui::RichText::new(msg)
                                 .color(egui::Color32::from_rgb(255, 120, 100))
                                 .strong(),
                         );
@@ -4133,6 +4326,7 @@ impl eframe::App for HiFiApp {
                         } else {
                             "—"
                         };
+                        let text = self.localize(text);
                         ui.label(
                             egui::RichText::new(text)
                                 .color(theme::TEXT_BRIGHT())
@@ -4471,29 +4665,56 @@ impl eframe::App for HiFiApp {
                             .monospace()
                             .small(),
                     );
-                    let device = format!("{} · {:.0} Hz", snap.device_name, snap.sample_rate);
-                    let device_w = 180.0_f32;
-                    let seek_w = (ui.available_width() - device_w - 56.0).max(80.0);
-                    ui.scope(|ui| {
-                        ui.set_width(seek_w);
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut pos, 0.0..=dur)
-                                    .show_value(false)
-                                    .trailing_fill(true),
-                            )
-                            .changed()
-                        {
-                            self.engine.send(EngineCommand::Seek(cue_origin + pos as f64));
-                        }
-                    });
+                    // Total duration sits next to the elapsed time, not at the far
+                    // right: that keeps the device text readable.
                     ui.label(
-                        egui::RichText::new(format_time(cue_len))
+                        egui::RichText::new(format!("/ {}", format_time(cue_len)))
                             .color(theme::TEXT_DIM())
                             .monospace()
                             .small(),
                     );
+                    let device = format!("{} · {:.0} Hz", snap.device_name, snap.sample_rate);
+                    // A DSD track that is not going out as 1-bit is being
+                    // converted to PCM (Bluetooth, or DoP unavailable). Say so
+                    // instead of leaving it to the status bar.
+                    let dsd_source = snap.path.as_deref().is_some_and(|p| {
+                        crate::engine::dsd::is_dsd_file(p)
+                            || crate::engine::dsd::parse_sacd_path(p).is_some()
+                    });
+                    let dsd_to_pcm =
+                        dsd_source && !snap.dsd_direct && snap.sample_rate > 0;
+                    let device = if dsd_to_pcm {
+                        format!("{device} · DSD→PCM")
+                    } else {
+                        device
+                    };
+                    let seek_w = (ui.available_width() - 260.0).max(120.0);
+                    ui.scope(|ui| {
+                        ui.set_width(seek_w);
+                        let resp = ui.add(
+                            egui::Slider::new(&mut pos, 0.0..=dur)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        );
+                        // A native (ASIO) seek is not a cursor move: it restarts
+                        // the reader and splices the stream. Dragging emits one
+                        // Seek per frame, so a DSF (whole-track re-read) queues
+                        // dozens of jumps and ends up bouncing between stale
+                        // positions. Jump once, on release.
+                        let native_seek = self.dsd_mode
+                            == crate::engine::dsd_out::DsdOutputMode::AsioNative;
+                        let fire = if native_seek {
+                            resp.drag_stopped() || resp.clicked()
+                        } else {
+                            resp.changed()
+                        };
+                        if fire {
+                            self.engine.send(EngineCommand::Seek(cue_origin + pos as f64));
+                        }
+                    });
                     ui.add_space(8.0);
+                    let device_w = ui.available_width().max(80.0);
+                    let full_device = device;
                     ui.allocate_ui_with_layout(
                         egui::vec2(device_w, 18.0),
                         egui::Layout::right_to_left(egui::Align::Center),
@@ -4501,7 +4722,7 @@ impl eframe::App for HiFiApp {
                             ui.set_max_width(device_w);
                             ui.add(
                                 egui::Label::new(
-                                    egui::RichText::new(device)
+                                    egui::RichText::new(full_device)
                                         .color(theme::TEXT_DIM())
                                         .small(),
                                 )
@@ -4647,6 +4868,10 @@ impl eframe::App for HiFiApp {
                         self.right_tab = RightTab::Settings;
                     }
                     self.sleep_menu(ui);
+                    let help_label = if self.lang == Lang::En { "Help" } else { "帮助" };
+                    if ui.button(help_label).clicked() {
+                        self.right_tab = RightTab::Help;
+                    }
                 });
                 ui.separator();
                 match self.right_tab {
@@ -5042,6 +5267,9 @@ impl eframe::App for HiFiApp {
                     RightTab::Settings => {
                         self.draw_settings_panel(ui, ctx, &snap.device_name, snap.sample_rate);
                     }
+                    RightTab::Help => {
+                        self.draw_help_panel(ui);
+                    }
                 }
             });
 
@@ -5088,7 +5316,15 @@ impl eframe::App for HiFiApp {
                         let top_h = avail.y * 0.5;
                         let lower_h = (avail.y - top_h - gap).max(1.0);
                         if hide_viz {
-                            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, lower_h, true)
+                            // 1-bit / DoP has no PCM frames: density waveform plus
+                            // the live stereo meter in the top third of the info
+                            // area; the track card keeps the lower two thirds.
+                            let viz_h = ((lower_h - gap - 4.0) / 3.0).max(52.0);
+                            let info_h = (lower_h - viz_h - gap - 4.0).max(140.0);
+                            let inner = (viz_h - ROW_GAP * 2.0).max(16.0);
+                            let wave = (inner * 0.55).floor().max(24.0);
+                            let vu = (inner - wave).max(12.0);
+                            (0.0, viz_h, wave, 0.0, 0.0, vu, info_h, false)
                         } else {
                             // three ROW_GAPs between wave|gram|spectrum|vu
                             let inner = (lower_h - ROW_GAP * 3.0).max(7.0);
@@ -5300,7 +5536,7 @@ impl eframe::App for HiFiApp {
 
                 if (lyrics_on || hide_viz) && lyrics_h > 0.0 {
                     ui.add_space(4.0);
-                    self.draw_lyrics_panel(ui, full_w, lyrics_h, snap.position_secs, &snap);
+                    self.draw_lyrics_panel(ui, full_w, lyrics_h, snap.position_secs, &snap, !lyrics_on);
                 }
             });
 
@@ -5318,15 +5554,29 @@ impl eframe::App for HiFiApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
 
+
+
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "windows")]
         self.tray.shutdown();
-        if let Some(rx) = self.library_save_rx.take() {
-            let _ = rx.recv_timeout(Duration::from_secs(120));
-        }
-        self.save_state_now();
-        self.save_session_now();
+        // Stop the device first so the audio threads start unwinding while the
+        // library is written.
         self.engine.send(EngineCommand::Shutdown);
+        // An in-flight background save gets a short grace period, not the old
+        // two minutes. On a 55 MB catalog that wait is what made closing look
+        // like a hang. If it is still running, let it finish in its own thread:
+        // racing it with a second full write would share library.json.tmp.
+        if let Some(rx) = self.library_save_rx.take() {
+            if rx.recv_timeout(Duration::from_millis(800)).is_err() {
+                self.save_session_now();
+                return;
+            }
+        }
+        self.save_session_now();
+        // Only rewrite the whole catalog when something actually changed.
+        if self.persist_dirty {
+            self.save_state_now();
+        }
     }
 }
 
@@ -6001,3 +6251,7 @@ fn resize_color_image(img: &egui::ColorImage, max_side: usize) -> egui::ColorIma
         pixels: out,
     }
 }
+
+
+
+

@@ -2,3 +2,8 @@
 **/*.rs.bk
 *.pdb
 .DS_Store
+/tmp/
+*.log
+/dist/
+*.bak
+

@@ -5594,8 +5594,19 @@ fn draw_cover_square(
     let (rect, _) = ui.allocate_exact_size(cover_size, egui::Sense::hover());
     ui.painter().rect_filled(rect, 2.0, theme::BG_RAISED());
     if let Some(tex) = tex {
-        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
+        // Keep the square slot but letterbox the artwork: scale to fit, never
+        // stretch. Tall/wide covers stay in proportion and the lyrics stay put.
+        let tex_size = tex.size_vec2();
+        if tex_size.x > 0.0 && tex_size.y > 0.0 {
+            let scale = (rect.width() / tex_size.x).min(rect.height() / tex_size.y);
+            let draw_rect = egui::Rect::from_center_size(
+                rect.center(),
+                egui::vec2(tex_size.x * scale, tex_size.y * scale),
+            );
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            ui.painter()
+                .image(tex.id(), draw_rect, uv, egui::Color32::WHITE);
+        }
     } else {
         ui.painter()
             .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));

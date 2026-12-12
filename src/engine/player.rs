@@ -599,7 +599,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut prime_wait: Option<PathBuf> = None;
     let mut seek_need: Option<usize> = None;
     let mut auto_start = false;
-    let mut page_shown: Option<u64> = None;
+    let mut page_shown: Option<(u64, usize)> = None;
     let mut page_complete = false;
     let mut live_spectrum_cache: Vec<f32> = Vec::new();
     let mut live_spec_tick: u32 = 0;
@@ -2466,7 +2466,7 @@ fn publish_page(
     snap: &Arc<Mutex<PlayerSnapshot>>,
     sr: u32,
     duration: f64,
-    shown: &mut Option<u64>,
+    shown: &mut Option<(u64, usize)>,
     complete: &mut bool,
 ) {
     if sr == 0 || duration <= 0.0 {
@@ -2486,19 +2486,35 @@ fn publish_page(
         };
         let page_start = page as f64 * PAGE_SECS;
         let page_end = (page_start + PAGE_SECS).min(duration.max(page_start + 0.05));
-        let page_secs = (page_end - page_start).max(0.05);
         let start_f = (page_start * sr as f64) as usize;
         let end_f = ((page_end * sr as f64) as usize).max(start_f + 1);
         if frames <= start_f {
             return;
         }
-        let have_end = frames >= end_f || b.input_done;
-        if *shown == Some(page) && (*complete || !have_end) {
+        let take = end_f.min(frames);
+        let take_frames = take - start_f;
+        if take_frames == 0 {
             return;
         }
-        let take = end_f.min(frames);
+        let have_end = frames >= end_f || b.input_done;
+        if let Some((shown_page, shown_frames)) = *shown {
+            if shown_page == page {
+                if have_end && *complete {
+                    return;
+                }
+                // Streaming decode fills a page gradually; refresh once ~50 ms
+                // more audio is available so the playhead stays aligned.
+                if !have_end && take_frames < shown_frames + (sr as usize / 20) {
+                    return;
+                }
+            }
+        }
+        // The window must cover only the decoded audio. Using the nominal 4 s
+        // page for a partial slice stretched the waveform/spectrogram and put
+        // the playhead far ahead of the picture.
+        let page_secs = (take_frames as f64 / sr as f64).max(0.05);
         let slice = b.samples[start_f * 2..take * 2].to_vec();
-        *shown = Some(page);
+        *shown = Some((page, take_frames));
         *complete = have_end;
         (slice, page_start, page_secs)
     };

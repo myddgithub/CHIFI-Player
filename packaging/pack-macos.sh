@@ -32,11 +32,11 @@ export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 native=$(uname -m)
 if [[ "$native" == "arm64" ]]; then
   NATIVE_TARGET=aarch64-apple-darwin
-  NATIVE_ZIP=CHIFI-Player-macos-arm64
+  NATIVE_ZIP=CHIFI-Player-${ver}-macos-arm64
   NATIVE_LABEL="Apple Silicon / arm64"
 else
   NATIVE_TARGET=x86_64-apple-darwin
-  NATIVE_ZIP=CHIFI-Player-macos-x86_64
+  NATIVE_ZIP=CHIFI-Player-${ver}-macos-x86_64
   NATIVE_LABEL="Intel / x86_64"
 fi
 
@@ -52,8 +52,8 @@ fi
 PAIRS=()
 if [[ "$ALL" == "1" ]]; then
   PAIRS=(
-    "aarch64-apple-darwin|CHIFI-Player-macos-arm64|Apple Silicon / arm64"
-    "x86_64-apple-darwin|CHIFI-Player-macos-x86_64|Intel / x86_64"
+    "aarch64-apple-darwin|CHIFI-Player-${ver}-macos-arm64|Apple Silicon / arm64"
+    "x86_64-apple-darwin|CHIFI-Player-${ver}-macos-x86_64|Intel / x86_64"
   )
   if command -v rustup >/dev/null 2>&1; then
     rustup target add aarch64-apple-darwin x86_64-apple-darwin >/dev/null || true
@@ -172,3 +172,4 @@ echo "==> done v${ver}  (${ok} ok, ${fail} failed)"
 if [[ "$fail" -gt 0 ]]; then
   exit 1
 fi
+

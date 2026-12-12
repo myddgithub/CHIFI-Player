@@ -5587,16 +5587,16 @@ fn draw_cover_square(
     tex: Option<&egui::TextureHandle>,
     no_cover: &str,
 ) {
+    // Always reserve the full square. `Image::fit_to_exact_size` keeps the
+    // texture's aspect ratio, so a wide booklet scan used to shrink the cover
+    // area and push the lyrics/waveform up, leaving a large blank below.
     let cover_size = egui::vec2(side, side);
+    let (rect, _) = ui.allocate_exact_size(cover_size, egui::Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, theme::BG_RAISED());
     if let Some(tex) = tex {
-        ui.add(
-            egui::Image::new(tex)
-                .fit_to_exact_size(cover_size)
-                .rounding(egui::Rounding::same(2.0)),
-        );
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ui.painter().image(tex.id(), rect, uv, egui::Color32::WHITE);
     } else {
-        let (rect, _) = ui.allocate_exact_size(cover_size, egui::Sense::hover());
-        ui.painter().rect_filled(rect, 2.0, theme::BG_RAISED());
         ui.painter()
             .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
         ui.painter().text(

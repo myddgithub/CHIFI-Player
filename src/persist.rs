@@ -264,12 +264,14 @@ pub fn load() -> Option<AppState> {
     let mut state = match read_state(&path) {
         Some(state) => state,
         None => {
-            // A crash between the two renames in `save` leaves `.bak` as the
-            // newest complete copy; recover from it rather than starting empty.
+            // A crash between the renames in `save`, or a save that wrote a
+            // damaged catalog, leaves `.bak` (or `.bak2`) as the newest complete
+            // copy; recover from it rather than starting empty.
             let bak = path.with_extension("json.bak");
-            match read_state(&bak) {
+            let bak2 = path.with_extension("json.bak2");
+            match read_state(&bak).or_else(|| read_state(&bak2)) {
                 Some(state) => {
-                    eprintln!("recovered {} from {}", path.display(), bak.display());
+                    eprintln!("recovered {} from a backup", path.display());
                     state
                 }
                 None => {
@@ -311,17 +313,51 @@ pub fn save_session(path: Option<&str>, secs: f64) -> Result<()> {
 /// Drop tracks whose files no longer exist. Safe to run off the UI thread; returns
 /// the filtered library (caller swaps it in).
 pub fn prune_missing_tracks(mut library: crate::library::Library) -> crate::library::Library {
-    library.tracks.retain(|t| {
+    // A root that is temporarily unreachable (network share, USB drive that
+    // mounts late) must not be mistaken for "every file was deleted". Only prune
+    // tracks that live under a root which is reachable right now; offline roots
+    // are left untouched.
+    let roots = library.roots.clone();
+    if !roots.iter().any(|r| r.exists()) {
+        return library;
+    }
+    let under_offline_root = |path: &std::path::Path| {
+        roots
+            .iter()
+            .filter(|r| path.starts_with(r))
+            .max_by_key(|r| r.as_os_str().len())
+            .is_some_and(|r| !r.exists())
+    };
+    let exists = |t: &crate::library::Track| {
+        if under_offline_root(&t.path) {
+            return true;
+        }
         let s = t.path.to_string_lossy();
         if s.contains("|SACD|") {
-            if let Some((iso, _, _)) = crate::engine::dsd::parse_sacd_path(&t.path) {
-                return iso.is_file();
-            }
-            return false;
+            return crate::engine::dsd::parse_sacd_path(&t.path)
+                .is_some_and(|(iso, _, _)| iso.is_file());
         }
         t.path.is_file()
+    };
+    let keep: Vec<bool> = library.tracks.iter().map(exists).collect();
+    let kept = keep.iter().filter(|k| **k).count();
+    // Second safety net: a mounted root that suddenly reports most of the
+    // catalog missing is far more likely a broken mount than real deletions.
+    if library.tracks.len() > 1000 && kept * 2 < library.tracks.len() {
+        eprintln!(
+            "prune skipped: {} of {} tracks missing",
+            library.tracks.len() - kept,
+            library.tracks.len()
+        );
+        return library;
+    }
+    let mut idx = 0usize;
+    library.tracks.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
     });
-    library.roots.retain(|r| r.exists());
+    // Keep the configured roots even when offline: they are the user's intent.
     library
 }
 
@@ -346,10 +382,15 @@ pub fn save(state: &AppState) -> Result<()> {
         writer.flush().context("flush state")?;
         writer.get_ref().sync_all().context("sync state")?;
     }
-    // Keep the previous complete copy; a crash between the renames is
-    // recoverable because `load` falls back to `.bak`.
+    // Keep two complete generations: a single bad save (for example a catalog
+    // pruned while a network root was offline) must not destroy the only copy.
     if path.exists() {
-        let _ = fs::remove_file(&bak);
+        let bak = path.with_extension("json.bak");
+        let bak2 = path.with_extension("json.bak2");
+        if bak.exists() {
+            let _ = fs::remove_file(&bak2);
+            let _ = fs::rename(&bak, &bak2);
+        }
         fs::rename(&path, &bak).with_context(|| format!("backup {}", path.display()))?;
     }
     fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))?;
@@ -494,6 +535,36 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn prune_keeps_tracks_under_offline_roots() {
+        let mut lib = crate::library::Library::default();
+        let root = std::env::temp_dir().join("chifi-offline-root-not-there");
+        lib.roots.push(root.clone());
+        lib.tracks
+            .push(crate::library::Track::from_path(root.join("a.flac")));
+        let pruned = prune_missing_tracks(lib);
+        assert_eq!(pruned.tracks.len(), 1, "offline root must not prune");
+        assert_eq!(pruned.roots.len(), 1);
+    }
+
+    #[test]
+    fn prune_refuses_to_drop_most_of_a_large_library() {
+        let dir = std::env::temp_dir().join(format!("chifi-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lib = crate::library::Library::default();
+        lib.roots.push(dir.clone());
+        for i in 0..1500 {
+            lib.tracks.push(crate::library::Track::from_path(
+                dir.join(format!("missing{i}.flac")),
+            ));
+        }
+        std::fs::write(dir.join("keep.flac"), b"x").unwrap();
+        lib.tracks
+            .push(crate::library::Track::from_path(dir.join("keep.flac")));
+        let pruned = prune_missing_tracks(lib);
+        assert_eq!(pruned.tracks.len(), 1501, "mass disappearance must be ignored");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
-
-

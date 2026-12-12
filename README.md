@@ -24,15 +24,15 @@ Zip packages (same layout as a local release):
 ```powershell
 # Windows PowerShell
 .\packaging\pack-windows.ps1
-# dist\CHIFI-Player-windows-x64.zip
+# dist\CHIFI-Player-<version>-windows-x64.zip
 ```
 
 ```bash
 # macOS: this machine's chip, or both Apple Silicon and Intel
 ./packaging/pack-macos.sh
 ./packaging/pack-macos.sh --all
-# dist/CHIFI-Player-macos-arm64.zip
-# dist/CHIFI-Player-macos-x86_64.zip
+# dist/CHIFI-Player-<version>-macos-arm64.zip
+# dist/CHIFI-Player-<version>-macos-x86_64.zip
 ```
 
 Details: `构建说明.txt`. macOS pack and upload steps: `HANDOFF-MACOS.md`.
@@ -45,4 +45,5 @@ Packaging does not run on every push or tag.
 - **Actions**: GitHub → Actions → “HiFi Player Build” → Run workflow. Leave “Also publish GitHub Release” off to only keep build artifacts. Turn it on to publish the zips. That job uses this public repo’s Actions minutes.
 
 License: MIT (`Cargo.toml`).
+
 

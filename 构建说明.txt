@@ -25,11 +25,11 @@ CHIFI Player · C 档（Windows / macOS）· 本机优先
 打 zip（与原先 CI 产物同结构）：
   Windows PowerShell：
     .\packaging\pack-windows.ps1
-    → dist\CHIFI-Player-windows-x64.zip
+    → dist\CHIFI-Player-<版本>-windows-x64.zip
   macOS：
     ./packaging/pack-macos.sh          # 只打本机芯片
     ./packaging/pack-macos.sh --all    # arm64 + Intel（较慢）
-    → dist/CHIFI-Player-macos-arm64.zip 与 dist/CHIFI-Player-macos-x86_64.zip
+    → dist/CHIFI-Player-<版本>-macos-arm64.zip 与 dist/CHIFI-Player-<版本>-macos-x86_64.zip
 
 发 GitHub Release（本机 gh，不扣 Actions 额度）：
   先 gh auth login（一次性）
@@ -39,7 +39,7 @@ CHIFI Player · C 档（Windows / macOS）· 本机优先
 
 可选 MSI / 签名（仅 Windows，需本机 WiX 3 的 candle.exe / light.exe）：
   .\packaging\build-msi.ps1
-  默认用 CARGO_TARGET_DIR\release\hifi_player.exe，否则用 dist\CHIFI-Player-windows-x64\CHIFI Player.exe
+  默认用 CARGO_TARGET_DIR\release\hifi_player.exe，否则用 dist\CHIFI-Player-<版本>-windows-x64\CHIFI Player <版本>.exe
   产物：dist\msi\CHIFI-Player-<版本>-win64.msi
   .\packaging\sign.ps1 -Path <exe或msi> [-PfxPath …]
 
@@ -82,8 +82,8 @@ SDK 示例：D:\SDKs\ASIO-SDK_2.3.4（需含 common\asio.h）
   $env:HIFI_ASIO_NATIVE = "1"
   cargo build --release
   # 有 libclang 时还可以：.\build-asio.ps1
-  # 不建议再加 --features asio：当前 clang/bindgen 组合下会编译失败
-  # 不要用 -Features asio 覆盖 dist\CHIFI-Player-windows-x64（那是日常包）
+  # 或：cargo build --release --features asio
+  # 不要用 -Features asio 覆盖 dist\CHIFI-Player-<版本>-windows-x64（那是日常包）
 
 
 五、能力说明（B 档）

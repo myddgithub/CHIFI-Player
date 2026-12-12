@@ -1,6 +1,6 @@
 [package]
 name = "hifi_player"
-version = "0.2.57"
+version = "0.2.58"
 edition = "2021"
 description = "CHIFI Player (Windows WASAPI exclusive PCM / DoP, optional ASIO 1-bit + macOS CoreAudio shared)"
 license = "MIT"
@@ -63,6 +63,7 @@ codegen-units = 1
 opt-level = 3
 strip = true
 panic = "abort"
+
 
 
 

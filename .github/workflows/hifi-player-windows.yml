@@ -41,7 +41,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CHIFI-Player-windows-x64
-          path: dist/CHIFI-Player-windows-x64.zip
+          path: dist/CHIFI-Player-*-windows-x64.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -67,13 +67,13 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: CHIFI-Player-macos-arm64
-          path: dist/CHIFI-Player-macos-arm64.zip
+          path: dist/CHIFI-Player-*-macos-arm64.zip
           if-no-files-found: error
           retention-days: 30
       - uses: actions/upload-artifact@v4
         with:
           name: CHIFI-Player-macos-x86_64
-          path: dist/CHIFI-Player-macos-x86_64.zip
+          path: dist/CHIFI-Player-*-macos-x86_64.zip
           if-no-files-found: error
           retention-days: 30
 
@@ -124,3 +124,4 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+

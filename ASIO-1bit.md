@@ -2,9 +2,9 @@
 
 日常安装包里的 `CHIFI Player.exe` 没有编进 ASIO。把它拷到任何 Windows 电脑，都只会走 DoP，日志是 `ASIO native not in this build`。
 
-能做 ASIO 原生 1-bit 的，是用 Steinberg ASIO SDK 另编的程序。这一版在 Release [hifi-player-v0.2.21](https://github.com/myddgithub/CHIFI-Player/releases/tag/hifi-player-v0.2.21) 里，文件名是 `CHIFI-Player-windows-x64-asio.zip`，解压后运行 `hifi_player-0.2.21-asio.exe`。把它拷到别的 **64 位 Windows** 即可。对方电脑不用再安装 ASIO SDK，SDK 只在编译这一份 exe 时需要。
+能做 ASIO 原生 1-bit 的，是用 Steinberg ASIO SDK 另编的程序。ASIO 版由本机用 `HIFI_ASIO_NATIVE=1` 另编，文件名形如 `CHIFI Player <版本>.exe`，不随 GitHub Release 的日常包发布。把它拷到别的 **64 位 Windows** 即可。对方电脑不用再安装 ASIO SDK，SDK 只在编译这一份 exe 时需要。
 
-同一页上的 `CHIFI-Player-windows-x64.zip` 仍是日常包，里面的 `CHIFI Player.exe` 没有 ASIO。不要用 ASIO 程序覆盖那个日常包。
+Release 里的 `CHIFI-Player-<版本>-windows-x64.zip` 是日常包（ASIO 桩），解压后的 `CHIFI Player <版本>.exe` 不含 ASIO。不要用 ASIO 程序覆盖那个日常包。
 
 ## 对方电脑要满足的条件
 
@@ -63,3 +63,4 @@ cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\A
 成功时，编译日志里要有 `ASIO native DSD shim against ...\common`，或者 `compiling SDK host objects (HIFI_ASIO_NATIVE)`。产物是 `target\release\hifi_player.exe`。不要用它覆盖日常 zip 里的 `CHIFI Player.exe`。
 
 播放端另外要有能输出 DSD 的 ASIO 驱动（索尼耳放是 Sony ASIO driver）。那是运行条件，不是编译条件。
+

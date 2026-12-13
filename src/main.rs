@@ -18,6 +18,7 @@ mod media_keys;
 mod network;
 mod persist;
 mod queue;
+mod separate;
 mod theme;
 #[cfg(target_os = "windows")]
 mod tray;
@@ -34,12 +35,17 @@ use std::time::Instant;
 fn startup_log(msg: &str) {
     let dir = persist::data_dir();
     let _ = fs::create_dir_all(&dir);
-    if let Ok(mut f) = fs::OpenOptions::new()
+    match fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(dir.join("startup.log"))
     {
-        let _ = writeln!(f, "{msg}");
+        Ok(mut f) => {
+            if let Err(e) = writeln!(f, "{msg}") {
+                eprintln!("[startup] write {} failed: {e}", dir.display());
+            }
+        }
+        Err(e) => eprintln!("[startup] open {} failed: {e}", dir.display()),
     }
     eprintln!("{msg}");
 }

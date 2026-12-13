@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::cover;
 use crate::cue;
 use crate::engine::dsp::{DspSettings, ReplayGainMode, EQ_BANDS, EQ_FREQS};
+use crate::engine::pitch::PitchParams;
 use crate::engine::{EngineCommand, PlaybackEngine, PlaybackMode};
 use crate::fonts::{self, FontLoadRx};
 use crate::i18n::{Lang, Tr};
@@ -16,6 +17,7 @@ use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
 use crate::media_keys::{MediaCmd, OsMedia};
 use crate::persist::{self, AppState, VizModePersist};
 use crate::queue::{PlayQueue, SleepPlan};
+use crate::separate::{self, SepSettings, StemKind, StemSet};
 use crate::theme::{self, ThemeId};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,8 +25,18 @@ enum RightTab {
     Playlist,
     Queue,
     Settings,
+    Separate,
     Help,
 }
+
+/// Pretrained models offered in the 音韵 tab (name, i18n tooltip key).
+const SEP_MODELS: &[(&str, &str)] = &[
+    ("htdemucs", "sep_model_htdemucs_tip"),
+    ("htdemucs_ft", "sep_model_htdemucs_ft_tip"),
+    ("htdemucs_6s", "sep_model_htdemucs_6s_tip"),
+    ("mdx_extra", "sep_model_mdx_extra_tip"),
+    ("mdx_extra_q", "sep_model_mdx_extra_q_tip"),
+];
 
 /// Left-panel library filter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +91,29 @@ pub struct HiFiApp {
     /// Pitch-plot floor (50–100 Hz) and ceiling (800–1600 Hz).
     f0_min_hz: f32,
     f0_max_hz: f32,
+    /// Pitch-extraction settings sent to the engine (音韵 tab).
+    pitch_params: PitchParams,
+    /// Vocal separation preferences and the running job (background Demucs).
+    separator: SepSettings,
+    sep_job: Option<separate::RunningSep>,
+    /// DSD→PCM conversion running in the background before separation starts.
+    sep_convert_rx: Option<mpsc::Receiver<Result<(PathBuf, PathBuf), String>>>,
+    /// Whether the app venv sees CUDA (checked once in the background).
+    sep_gpu: Option<bool>,
+    sep_gpu_rx: Option<mpsc::Receiver<bool>>,
+    /// One-click environment installer (venv + Demucs + optional CUDA torch).
+    installer: Option<separate::Installer>,
+    install_dialog: bool,
+    install_gpu: bool,
+    install_gpu_avail: bool,
+    /// Start the pending separation right after the installer succeeds.
+    pending_separate: bool,
+    /// Stems known for `sep_base`.
+    sep_stems: Option<StemSet>,
+    /// Original track the cached `sep_stems` were produced from.
+    sep_base: Option<PathBuf>,
+    /// Which source is playing right now (original mix / vocals / instrumental).
+    stem_view: StemKind,
     /// Active lyric line font size in points (inactive ≈ size − 2).
     lyrics_font_size: f32,
     /// Last track path (kept for persist / resume).
@@ -232,7 +267,7 @@ impl HiFiApp {
                 &[
                     (
                         "Playing",
-                        "Double-click a track to start. The waveform is clickable: click or drag to seek. Space toggles play/pause, ←/→ seek, ↑/↓ change volume.",
+                        "Double-click a track to start. The waveform is clickable: click or drag to seek. Space toggles play/pause, ←/→ seek, ↑/↓ change volume. Buttons: ⏪/⏩ back/forward 10 s, ⏮/⏭ previous/next track, ⏹ stop, Slow/Fast change tempo without pitch.",
                     ),
                     (
                         "Output modes",
@@ -246,12 +281,20 @@ impl HiFiApp {
                         "Library",
                         "Import folders to scan. SACD ISOs list both the stereo and multichannel areas; multichannel entries are labelled. Settings, library and session are stored under %APPDATA%\\HiFiPlayer.",
                     ),
+                    (
+                        "Yinyun · vocal separation",
+                        "In the Yinyun tab press Separate this track; Demucs runs in the background (command and model are editable there; by default it uses the Demucs installed in the app data directory's venv — the exact path is shown at the bottom of the tab; macOS is CPU-only). When it finishes, switch between Mix / Vocals / Instrumental at the same position. Waveform, spectrogram and pitch follow the playing source, so the vocal view has no accompaniment. DSD (DFF/DSF/SACD ISO) is converted to 44.1 kHz PCM first and the tab shows a conversion note. Export vocals copies the result as '<name> - vocals.wav'; Open cache folder shows the cached stems (about two wavs per track). The tab shows whether CUDA is available; Demucs switches to the GPU automatically when it is, roughly an order of magnitude faster. The model can be changed on the same page (htdemucs / htdemucs_ft / mdx_extra …) and applies to the next run.",
+                    ),
+                    (
+                        "Pitch extraction",
+                        "In Yinyun → Pitch extraction. The analysis window (20–60 ms) trades ornament tracking against stability; the voicing threshold decides where the curve breaks (raise it for breathy material); smoothing removes isolated octave jumps; the F0 range is both the search range and the plot axis. Male / Female / Bel canto / Opera presets configure all of it in one click and the matching preset stays highlighted. The top-left readout shows Hz, nearest note and cents at the playhead.",
+                    ),
                 ]
             } else {
                 &[
                     (
                         "播放",
-                        "双击曲目开始播放。波形可点击或拖动跳转。空格播放/暂停，←/→ 快退快进，↑/↓ 调音量。",
+                        "双击曲目开始播放。波形可点击或拖动跳转。空格播放/暂停，←/→ 快退快进，↑/↓ 调音量。底部按钮：⏪/⏩ 后退/前进 10 秒，⏮/⏭ 上一首/下一首，⏹ 停止，慢/快 变速不变调。",
                     ),
                     (
                         "输出模式",
@@ -264,6 +307,14 @@ impl HiFiApp {
                     (
                         "资料库",
                         "导入文件夹即可扫描。SACD ISO 会同时列出立体声区与多声道区，多声道条目带标注。设置、曲库与会话保存在 %APPDATA%\\HiFiPlayer。",
+                    ),
+                    (
+                        "音韵 · 人声分离",
+                        "右侧「音韵」页。点「分离当前曲目」会在后台运行 Demucs；命令与模型可在同页修改，默认调用应用数据目录下 venv 里的 Demucs（具体路径显示在页面底部；macOS 仅能用 CPU）。完成后用「原曲 / 人声 / 伴奏」在同一时间点切换；波形、语图、音高都跟随当前播放源，所以人声视图没有伴奏。DSD（DFF/DSF/SACD ISO）会先转成 44.1 kHz PCM 再分离，转换期间显示「正在把 DSD 转成 PCM…」。「导出人声」把结果复制成「曲名 - vocals.wav」，「打开缓存目录」可查看或清理分离结果（每首约两份 wav）。页面底部显示 GPU 是否可用；检测到 CUDA 时 Demucs 会自动改用 GPU，速度约快一个数量级。模型可在同页切换（htdemucs / htdemucs_ft / mdx_extra 等），对下一次分离生效。",
+                    ),
+                    (
+                        "音高提取",
+                        "「音韵 → 音高提取」。分析窗 20–60 ms：越短越跟得上装饰音与滑音，越长越稳、适合低沉男声；浊音置信度决定曲线在哪里断开，气声多的录音可以调高；平滑去掉孤立的八度跳变；音高上下限同时作为搜索范围和纵轴范围。男声 / 女声 / 美声 / 戏曲四个预设一键配置，当前匹配的预设会高亮。音高图左上角实时显示播放头处的 Hz、最近音名与音分差。",
                     ),
                 ]
             };
@@ -311,6 +362,53 @@ impl HiFiApp {
             .map(|s| s.f0_max_hz)
             .unwrap_or(crate::engine::pitch::F0_VIEW_MAX_DEFAULT)
             .clamp(500.0, 1600.0);
+        let mut separator = saved
+            .as_ref()
+            .map(|s| s.separator.clone())
+            .unwrap_or_default();
+        // Older saves froze the plain `python` template before the local venv
+        // existed; upgrade it in place so the app-local Demucs is picked up.
+        if separator.cmd.trim() == separate::DEFAULT_CMD && separate::venv_python().is_some() {
+            separator.cmd = separate::default_command();
+        }
+        // Templates saved before the model field worked hard-coded `-n htdemucs`.
+        // Rewrite them so editing the model actually changes the run.
+        if !separator.cmd.contains("{model}") && separator.cmd.contains("-n htdemucs") {
+            separator.cmd = separator.cmd.replace("-n htdemucs", "-n {model}");
+        }
+        let mut pitch_params = saved.as_ref().map(|s| s.pitch).unwrap_or_default();
+        pitch_params.f_min = f0_min_hz;
+        pitch_params.f_max = f0_max_hz;
+        engine.send(EngineCommand::SetPitch(pitch_params));
+        // One-shot CUDA probe for the Yinyun tab; torch import takes a few
+        // seconds, so it must never run on the UI thread.
+        let (gpu_tx, gpu_rx) = mpsc::channel::<bool>();
+        let sep_gpu_rx = match separate::venv_python() {
+            Some(py) => {
+                let _ = std::thread::Builder::new()
+                    .name("hifi-gpu-probe".into())
+                    .spawn(move || {
+                        let mut cmd = std::process::Command::new(&py);
+                        cmd.args([
+                            "-c",
+                            "import torch,sys;sys.stdout.write('1' if torch.cuda.is_available() else '0')",
+                        ]);
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::process::CommandExt;
+                            cmd.creation_flags(0x0800_0000);
+                        }
+                        let ok = cmd
+                            .output()
+                            .ok()
+                            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+                            .unwrap_or(false);
+                        let _ = gpu_tx.send(ok);
+                    });
+                Some(gpu_rx)
+            }
+            None => None,
+        };
         let cast_target = saved
             .as_ref()
             .and_then(|s| crate::cast::parse_cast_target(&s.cast_target));
@@ -513,6 +611,20 @@ impl HiFiApp {
             viz_mode,
             f0_min_hz,
             f0_max_hz,
+            pitch_params,
+            separator,
+            sep_job: None,
+            sep_convert_rx: None,
+            sep_gpu: None,
+            sep_gpu_rx,
+            installer: None,
+            install_dialog: false,
+            install_gpu: false,
+            install_gpu_avail: false,
+            pending_separate: false,
+            sep_stems: None,
+            sep_base: None,
+            stem_view: StemKind::Original,
             lyrics_font_size,
             last_track_path,
             last_position_secs,
@@ -618,6 +730,69 @@ impl HiFiApp {
         self.probe_cursor = 0;
     }
 
+    /// Remove one track from the library. The file on disk is untouched.
+    fn remove_track_from_library(&mut self, idx: usize) {
+        if idx >= self.library.tracks.len() {
+            return;
+        }
+        let removed = self.library.tracks.remove(idx);
+        self.library.note_tracks_changed();
+        if self.selected == Some(idx) {
+            self.selected = None;
+        } else if let Some(s) = self.selected.as_mut() {
+            if *s > idx {
+                *s -= 1;
+            }
+        }
+        self.invalidate_list_view();
+        self.mark_persist();
+        self.status_line = self.tr().tf("lib_removed_track", removed.title);
+    }
+
+    /// Append every track under `folder` to the play queue (library order).
+    fn queue_folder_paths(&mut self, folder: &Path) {
+        let key = folder.to_string_lossy().to_ascii_lowercase();
+        let is_under = |p: &Path| {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            s == key || s.starts_with(&format!("{key}\\")) || s.starts_with(&format!("{key}/"))
+        };
+        let paths: Vec<PathBuf> = self
+            .library
+            .tracks
+            .iter()
+            .filter(|t| is_under(&t.path))
+            .map(|t| t.path.clone())
+            .collect();
+        let n = paths.len();
+        for p in paths {
+            self.play_queue.push_back(p);
+        }
+        self.prime_following_track();
+        self.status_line = self.tr().tf("queue_folder_ok", n);
+    }
+
+    /// Remove every track under `folder` (and the import root itself) from the
+    /// library. Files on disk are untouched.
+    fn remove_folder_from_library(&mut self, folder: &Path) {
+        let key = folder.to_string_lossy().to_ascii_lowercase();
+        let is_under = |p: &Path| {
+            let s = p.to_string_lossy().to_ascii_lowercase();
+            s == key || s.starts_with(&format!("{key}\\")) || s.starts_with(&format!("{key}/"))
+        };
+        let before = self.library.tracks.len();
+        self.library.tracks.retain(|t| !is_under(&t.path));
+        self.library.roots.retain(|r| !paths_eq(r, folder));
+        let removed = before - self.library.tracks.len();
+        self.library.note_tracks_changed();
+        if matches!(&self.lib_filter, LibFilter::Folder(p) if paths_eq(p, folder)) {
+            self.lib_filter = LibFilter::All;
+        }
+        self.selected = None;
+        self.invalidate_list_view();
+        self.mark_persist();
+        self.status_line = self.tr().tf("lib_removed_folder", removed);
+    }
+
     fn capture_state(&self) -> AppState {
         AppState {
             library: self.library.clone(),
@@ -648,6 +823,8 @@ impl HiFiApp {
                 .unwrap_or_default(),
             profiles: self.profiles.clone(),
             active_profile: self.active_profile.clone(),
+            separator: self.separator.clone(),
+            pitch: self.pitch_params,
         }
     }
 
@@ -655,8 +832,15 @@ impl HiFiApp {
         // Refresh resume fields from the live engine snapshot before writing.
         let snap = self.engine.snapshot();
         if let Some(path) = snap.path.as_ref() {
-            self.last_track_path = Some(path.clone());
-            self.last_position_secs = snap.position_secs.max(0.0);
+            let persist_path = if self.is_stem_path(path) {
+                self.sep_base.clone()
+            } else {
+                Some(path.clone())
+            };
+            if let Some(path) = persist_path {
+                self.last_track_path = Some(path);
+                self.last_position_secs = snap.position_secs.max(0.0);
+            }
         }
         let state = self.capture_state();
         if let Err(e) = persist::save(&state) {
@@ -1165,6 +1349,7 @@ impl HiFiApp {
     fn play_index(&mut self, idx: usize) {
         self.cue_index = None;
         self.cue_seek = None;
+        self.stem_view = StemKind::Original;
         if let Some(t) = self.library.tracks.get(idx).cloned() {
             self.selected = Some(idx);
             // Re-try cover lookup for this track (prior miss may have been a Z: glitch).
@@ -1883,7 +2068,9 @@ impl HiFiApp {
             }
             SleepPlan::EndOfTrack => tr.t("sleep_end_short"),
         };
-        ui.menu_button(egui::RichText::new(label).small(), |ui| {
+        ui.menu_button(
+            egui::RichText::new(label).color(theme::TEXT_BRIGHT()),
+            |ui| {
             for mins in [15_u64, 30, 45, 60, 90] {
                 if ui.button(tr.tf("sleep_min", mins)).clicked() {
                     self.arm_sleep_minutes(mins);
@@ -2534,6 +2721,15 @@ impl HiFiApp {
         self.mark_persist();
     }
 
+    /// Keep the view range and the extraction range in sync, then ask the
+    /// engine to rebuild the pitch page with the new parameters.
+    fn apply_pitch(&mut self) {
+        self.pitch_params.f_min = self.f0_min_hz;
+        self.pitch_params.f_max = self.f0_max_hz;
+        self.engine.send(EngineCommand::SetPitch(self.pitch_params));
+        self.mark_persist();
+    }
+
     fn set_lang(&mut self, lang: Lang) {
         self.lang = lang;
         self.mark_persist();
@@ -2711,8 +2907,12 @@ impl HiFiApp {
         filter: &mut LibFilter,
         depth: u32,
         open_folder_label: &str,
+        remove_folder_label: &str,
+        queue_folder_label: &str,
         reveal: Option<&Path>,
         scroll_to_sel: &mut bool,
+        remove: &mut Option<PathBuf>,
+        queue: &mut Option<PathBuf>,
     ) {
         const INDENT: f32 = 14.0;
         const TOGGLE_W: f32 = 16.0;
@@ -2774,6 +2974,14 @@ impl HiFiApp {
                         Self::open_path_in_os(&node.path);
                         ui.close_menu();
                     }
+                    if ui.button(queue_folder_label).clicked() {
+                        *queue = Some(node.path.clone());
+                        ui.close_menu();
+                    }
+                    if ui.button(remove_folder_label).clicked() {
+                        *remove = Some(node.path.clone());
+                        ui.close_menu();
+                    }
                 });
             });
 
@@ -2786,8 +2994,12 @@ impl HiFiApp {
                     filter,
                     depth + 1,
                     open_folder_label,
+                    remove_folder_label,
+                    queue_folder_label,
                     reveal,
                     scroll_to_sel,
+                    remove,
+                    queue,
                 );
             }
         }
@@ -2842,15 +3054,29 @@ impl HiFiApp {
             self.folder_tree_gen = gen;
         }
         let reveal = self.folder_reveal.clone();
+        let remove_label = self.tr().t("lib_remove_folder");
+        let queue_label = self.tr().t("queue_folder_add");
+        let mut remove_folder: Option<PathBuf> = None;
+        let mut queue_folder: Option<PathBuf> = None;
         Self::show_folder_tree(
             ui,
             &self.folder_tree_view,
             &mut self.lib_filter,
             0,
             open_label,
+            &remove_label,
+            &queue_label,
             reveal.as_deref(),
             &mut self.scroll_lib_to_folder,
+            &mut remove_folder,
+            &mut queue_folder,
         );
+        if let Some(folder) = remove_folder {
+            self.remove_folder_from_library(&folder);
+        }
+        if let Some(folder) = queue_folder {
+            self.queue_folder_paths(&folder);
+        }
         if self.folder_reveal.is_some() {
             self.folder_reveal_frames = self.folder_reveal_frames.saturating_sub(1);
             if self.folder_reveal_frames == 0 || !self.scroll_lib_to_folder {
@@ -3120,6 +3346,634 @@ impl HiFiApp {
         }
     }
 
+    /// Original track the stems belong to (falls back to the playing file).
+    fn sep_base_path(&self) -> Option<PathBuf> {
+        self.sep_base
+            .clone()
+            .or_else(|| self.engine.snapshot().path.clone())
+            .or_else(|| self.last_track_path.clone())
+    }
+
+    fn is_stem_path(&self, path: &Path) -> bool {
+        self.sep_stems.as_ref().is_some_and(|s| {
+            s.vocals.as_deref().is_some_and(|p| m3u::same_path(p, path))
+                || s.instrumental.as_deref().is_some_and(|p| m3u::same_path(p, path))
+        })
+    }
+
+    /// Re-check the stem cache when the playing track changes.
+    fn refresh_stems(&mut self) {
+        let Some(cur) = self
+            .engine
+            .snapshot()
+            .path
+            .clone()
+            .or_else(|| self.last_track_path.clone())
+        else {
+            return;
+        };
+        if self.is_stem_path(&cur) {
+            return;
+        }
+        if self
+            .sep_base
+            .as_ref()
+            .is_some_and(|b| m3u::same_path(b, &cur))
+            && self.sep_stems.is_some()
+        {
+            return;
+        }
+        self.sep_base = Some(cur.clone());
+        self.sep_stems = separate::find_stems(&cur, self.separator.sidecar);
+        if !self.sep_stems.as_ref().is_some_and(|s| s.any()) {
+            self.sep_stems = None;
+        }
+        self.stem_view = StemKind::Original;
+    }
+
+    /// Play the mix, the vocals or the instrumental at the same position.
+    /// Visualisation follows the playing buffer, so the vocal view is
+    /// accompaniment-free with no engine changes.
+    fn switch_stem(&mut self, kind: StemKind) {
+        let Some(base) = self.sep_base.clone() else {
+            return;
+        };
+        let Some(set) = self.sep_stems.clone() else {
+            return;
+        };
+        let target = match kind {
+            StemKind::Original => base.clone(),
+            other => match set.path(other) {
+                Some(p) => p.to_path_buf(),
+                None => return,
+            },
+        };
+        let snap = self.engine.snapshot();
+        let here = snap
+            .path
+            .as_ref()
+            .is_some_and(|p| m3u::same_path(p, &base) || self.is_stem_path(p));
+        let pos = if here {
+            snap.position_secs
+        } else {
+            self.last_position_secs
+        };
+        self.stem_view = kind;
+        if snap
+            .path
+            .as_ref()
+            .is_some_and(|p| m3u::same_path(p, &target))
+        {
+            return;
+        }
+        self.engine.send(EngineCommand::DropPrime);
+        self.engine.send(EngineCommand::LoadAndPlay(target.clone()));
+        if pos > 0.25 {
+            self.cue_seek = Some((target, pos));
+        }
+        let name = base
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let tr = self.tr();
+        self.status_line = format!("{} · {name}", tr.t(kind.key()));
+    }
+
+    fn start_separation(&mut self) {
+        if self.sep_job.is_some() || self.installer.is_some() {
+            return;
+        }
+        if !separate::env_ready() {
+            // No local Demucs yet: ask before downloading anything.
+            self.install_dialog = true;
+            self.pending_separate = true;
+            self.install_gpu_avail = separate::has_nvidia();
+            self.install_gpu = self.install_gpu_avail;
+            return;
+        }
+        let Some(base) = self.sep_base_path() else {
+            return;
+        };
+        let input = base.clone();
+        if separate::is_dsd(&base) {
+            // Demucs cannot read DSD: decode to 44.1 kHz PCM on a worker thread
+            // so the UI stays responsive (a first-time SACD can take seconds).
+            if self.sep_convert_rx.is_some() {
+                return;
+            }
+            self.status_line = self.tr().t("sep_dsd_convert");
+            let (tx, rx) = mpsc::channel();
+            let src = base.clone();
+            let _ = std::thread::Builder::new()
+                .name("hifi-dsd-pcm".into())
+                .spawn(move || {
+                    let res = (|| -> Result<PathBuf, String> {
+                        let dir = separate::cache_dir(&src);
+                        std::fs::create_dir_all(&dir)
+                            .map_err(|e| format!("create {}: {e}", dir.display()))?;
+                        let wav = dir.join("dsd_input.wav");
+                        let track = crate::engine::dsd::decode_dsd_or_sacd(&src, 44_100)
+                            .map_err(|e| format!("DSD→PCM: {e:#}"))?;
+                        separate::write_wav_pcm16(&wav, &track.samples, 44_100)?;
+                        Ok(wav)
+                    })();
+                    let _ = tx.send(res.map(|wav| (src, wav)));
+                });
+            self.sep_convert_rx = Some(rx);
+            return;
+        }
+        match separate::start_with_input(&base, &input, &self.separator) {            Ok(job) => {
+                self.status_line = self.tr().t("sep_started");
+                self.sep_job = Some(job);
+            }
+            Err(e) => self.sep_failed(&e),
+        }
+    }
+
+    fn sep_failed(&mut self, msg: &str) {
+        separate::log_error(&format!(
+            "separation failed: {msg}\n  data_dir={}\n  cache_root={}\n  cmd={}",
+            persist::data_dir().display(),
+            separate::cache_root().display(),
+            self.separator.cmd
+        ));
+        self.status_line = format!("{}: {msg}", self.tr().t("sep_failed"));
+    }
+
+    fn poll_separation(&mut self) {
+        let install_result = self.installer.as_mut().and_then(|i| i.poll());
+        if let Some(res) = install_result {
+            self.installer = None;
+            match res {
+                Ok(()) => {
+                    self.status_line = self.tr().t("install_done");
+                    // A venv created during this session should replace the
+                    // plain `python` template.
+                    if self.separator.cmd.trim() == separate::DEFAULT_CMD {
+                        self.separator.cmd = separate::default_command();
+                        self.mark_persist();
+                    }
+                    let again = self.pending_separate;
+                    self.pending_separate = false;
+                    if again {
+                        self.start_separation();
+                    }
+                }
+                Err(e) => {
+                    self.pending_separate = false;
+                    self.sep_failed(&format!("install: {e}"));
+                }
+            }
+        }
+        if let Some(rx) = self.sep_gpu_rx.take() {
+            match rx.try_recv() {
+                Ok(v) => self.sep_gpu = Some(v),
+                Err(mpsc::TryRecvError::Empty) => self.sep_gpu_rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some(rx) = self.sep_convert_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok((source, wav))) => {
+                    match separate::start_with_input(&source, &wav, &self.separator) {
+                        Ok(job) => {
+                            self.sep_job = Some(job);
+                            self.status_line = self.tr().t("sep_started");
+                        }
+                        Err(e) => self.sep_failed(&e),
+                    }
+                    return;
+                }
+                Ok(Err(e)) => {
+                    self.sep_failed(&e);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => self.sep_convert_rx = Some(rx),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.sep_failed("DSD→PCM worker ended unexpectedly");
+                    return;
+                }
+            }
+        }
+        let Some(job) = self.sep_job.as_mut() else {
+            return;
+        };
+        let Some(result) = job.poll() else {
+            return;
+        };
+        let base = job.source.clone();
+        self.sep_job = None;
+        let _ = std::fs::remove_file(separate::cache_dir(&base).join("dsd_input.wav"));
+        match result {
+            Ok(set) => {
+                // Only adopt the stems if the user is still on the separated
+                // track; otherwise they stay on disk and `refresh_stems` finds
+                // them when that track is played again.
+                let cur = self.sep_base_path();
+                if cur.as_ref().is_some_and(|c| m3u::same_path(c, &base)) {
+                    self.sep_base = Some(base);
+                    self.sep_stems = Some(set);
+                    self.stem_view = StemKind::Original;
+                }
+                self.status_line = self.tr().t("sep_done");
+            }
+            Err(e) => self.sep_failed(&e),
+        }
+    }
+
+    fn export_vocals(&mut self) {
+        let Some(src) = self.sep_stems.as_ref().and_then(|s| s.vocals.clone()) else {
+            return;
+        };
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let ext = src
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_else(|| "wav".into());
+        let base = self
+            .sep_base
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "vocals".into());
+        let dest = dir.join(format!("{base} - vocals.{ext}"));
+        self.status_line = match separate::export_to(&src, &dest) {
+            Ok(()) => format!("{}: {}", self.tr().t("sep_exported"), dest.display()),
+            Err(e) => format!("{}: {e}", self.tr().t("sep_failed")),
+        };
+    }
+
+    /// Modal-ish prompt shown when Demucs is missing; installs on confirm.
+    fn install_window(&mut self, ctx: &egui::Context) {
+        if !self.install_dialog || self.installer.is_some() {
+            return;
+        }
+        let tr = self.tr();
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new(tr.t("install_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(430.0);
+                ui.label(
+                    egui::RichText::new(tr.t("install_body")).color(theme::TEXT()),
+                );
+                ui.add_space(6.0);
+                if self.install_gpu_avail {
+                    ui.checkbox(
+                        &mut self.install_gpu,
+                        egui::RichText::new(tr.t("install_gpu")).color(theme::TEXT_BRIGHT()),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(tr.t("install_no_gpu"))
+                            .color(theme::TEXT_DIM())
+                            .small(),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(tr.t("install_go")).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button(tr.t("sep_cancel")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            match separate::install(self.install_gpu) {
+                Ok(inst) => {
+                    self.installer = Some(inst);
+                    self.install_dialog = false;
+                    self.status_line = self.tr().t("install_started");
+                }
+                Err(e) => {
+                    self.install_dialog = false;
+                    self.pending_separate = false;
+                    self.sep_failed(&e);
+                }
+            }
+        } else if cancel || !open {
+            self.install_dialog = false;
+            self.pending_separate = false;
+        }
+    }
+
+    fn draw_sep_panel(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(
+                bright(&tr.t("sep_section"))
+                    .strong()
+                    .size(theme::palette().heading_pt),
+            )
+            .on_hover_text(tr.t("sep_hint"));
+            ui.add_space(2.0);
+            self.draw_sep_body(ui);
+        });
+    }
+
+    fn draw_sep_body(&mut self, ui: &mut egui::Ui) {
+        let tr = self.tr();
+        let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
+
+        let set = self.sep_stems.clone();
+        let has = set.as_ref().is_some_and(|s| s.any());
+        let status = if has {
+            tr.t("sep_found")
+        } else {
+            tr.t("sep_none")
+        };
+        ui.label(bright(&status).small());
+        if self.sep_base_path().is_some_and(|p| separate::is_dsd(&p)) {
+            ui.label(bright(&tr.t("sep_dsd")).small());
+        }
+
+        let mut want: Option<StemKind> = None;
+        ui.horizontal(|ui| {
+            for kind in [StemKind::Original, StemKind::Vocals, StemKind::Instrumental] {
+                let enabled = match kind {
+                    StemKind::Original => true,
+                    _ => set.as_ref().and_then(|s| s.path(kind)).is_some(),
+                };
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::SelectableLabel::new(
+                            self.stem_view == kind,
+                            bright(&tr.t(kind.key())),
+                        ),
+                    )
+                    .clicked()
+                {
+                    want = Some(kind);
+                }
+            }
+        });
+        if let Some(kind) = want {
+            self.switch_stem(kind);
+        }
+
+        if let Some(job) = self.sep_job.as_ref() {
+            let progress = (job.progress / 100.0).clamp(0.0, 1.0);
+            // Never show the raw tqdm line: its block glyphs render as tofu in
+            // the CJK UI font. A clean percentage carries the same information.
+            let text = if job.progress > 0.0 {
+                format!("{:.0}%", job.progress)
+            } else {
+                tr.t("sep_preparing")
+            };
+            ui.add(egui::ProgressBar::new(progress).text(text));
+            let secs = job.elapsed().as_secs();
+            let elapsed = format!("{}:{:02}", secs / 60, secs % 60);
+            ui.label(bright(&tr.tf("sep_elapsed", elapsed)).small());
+            if ui.button(bright(&tr.t("sep_cancel"))).clicked() {
+                job.cancel();
+            }
+        } else if let Some(inst) = self.installer.as_ref() {
+            ui.add(
+                egui::ProgressBar::new(0.0)
+                    .animate(true)
+                    .text(tr.t("install_running")),
+            );
+            let step = match inst.step {
+                0 => tr.t("install_step_env"),
+                1 => tr.t("install_step_demucs"),
+                _ => tr.t("install_step_cuda"),
+            };
+            let line = if inst.last_line.is_empty() {
+                step
+            } else {
+                format!("{step} · {}", inst.last_line)
+            };
+            let line: String = line.chars().take(90).collect();
+            ui.label(bright(&line).small());
+            let secs = inst.elapsed().as_secs();
+            ui.label(
+                bright(&tr.tf("sep_elapsed", format!("{}:{:02}", secs / 60, secs % 60))).small(),
+            );
+            if ui.button(bright(&tr.t("sep_cancel"))).clicked() {
+                inst.cancel();
+            }
+        } else if self.sep_convert_rx.is_some() {
+            ui.label(bright(&tr.t("sep_dsd_convert")).small());
+        } else if ui
+            .add_enabled(
+                self.sep_base_path().is_some(),
+                egui::Button::new(bright(&tr.t("sep_run"))),
+            )
+            .clicked()
+        {
+            self.start_separation();
+        }
+
+        ui.label(bright(&tr.t("sep_cmd")).small());
+        if ui
+            .add(egui::TextEdit::singleline(&mut self.separator.cmd).desired_width(f32::INFINITY))
+            .changed()
+        {
+            self.mark_persist();
+        }
+        ui.horizontal(|ui| {
+            ui.label(bright(&tr.t("sep_model")).small())
+                .on_hover_text(tr.t("sep_model_tip"));
+            let before = self.separator.model.clone();
+            egui::ComboBox::from_id_salt("sep_model_combo")
+                .selected_text(bright(&before))
+                .width(160.0)
+                .show_ui(ui, |ui| {
+                    for (name, key) in SEP_MODELS {
+                        ui.selectable_value(
+                            &mut self.separator.model,
+                            (*name).to_string(),
+                            bright(name),
+                        )
+                        .on_hover_text(tr.t(key));
+                    }
+                    if !SEP_MODELS.iter().any(|(n, _)| *n == before) {
+                        // Keep a name saved by an older build selectable.
+                        ui.selectable_value(
+                            &mut self.separator.model,
+                            before.clone(),
+                            bright(&before),
+                        );
+                    }
+                });
+            if self.separator.model != before {
+                self.mark_persist();
+            }
+        });
+        if ui
+            .checkbox(&mut self.separator.sidecar, bright(&tr.t("sep_sidecar")))
+            .changed()
+        {
+            self.sep_stems = None;
+            self.sep_base = None;
+            self.mark_persist();
+        }
+
+        let vocals = set.as_ref().and_then(|s| s.vocals.as_ref()).cloned();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    vocals.is_some(),
+                    egui::Button::new(bright(&tr.t("sep_export"))),
+                )
+                .clicked()
+            {
+                self.export_vocals();
+            }
+            if ui.button(bright(&tr.t("sep_open_cache"))).clicked() {
+                let dir = separate::cache_root();
+                let _ = std::fs::create_dir_all(&dir);
+                Self::open_path_in_os(&dir);
+            }
+        });
+        let env = separate::venv_python()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "python (PATH)".into());
+        ui.label(bright(&tr.tf("sep_env", env)).small());
+        let gpu = match self.sep_gpu {
+            Some(true) => tr.t("sep_gpu_on"),
+            Some(false) => tr.t("sep_gpu_off"),
+            None => tr.t("sep_gpu_check"),
+        };
+        ui.label(bright(&gpu).small());
+        if ui
+            .small_button(bright(&tr.t("install_repair")))
+            .on_hover_text(tr.t("install_repair_tip"))
+            .clicked()
+        {
+            self.install_dialog = true;
+            self.pending_separate = false;
+            self.install_gpu_avail = separate::has_nvidia();
+            self.install_gpu = self.install_gpu_avail;
+        }
+
+        ui.separator();
+        ui.label(bright(&tr.t("viz_section")).strong())
+            .on_hover_text(tr.t("viz_section_tip"));
+        if self.dsd_mode.wants_bitperfect() {
+            ui.label(bright(&tr.t("viz_hidden_direct")).small());
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(
+                    self.viz_mode == VizModePersist::Spectrogram,
+                    bright(&tr.t("viz_spectrogram")),
+                )
+                .clicked()
+            {
+                self.viz_mode = VizModePersist::Spectrogram;
+                self.mark_persist();
+            }
+            let pitch = ui
+                .selectable_label(
+                    self.viz_mode == VizModePersist::Pitch,
+                    bright(&tr.t("viz_pitch")),
+                )
+                .on_hover_text(tr.t("viz_pitch_hint"));
+            if pitch.clicked() {
+                self.viz_mode = VizModePersist::Pitch;
+                self.mark_persist();
+            }
+        });
+        ui.label(bright(&tr.t("viz_f0_min")).small());
+        let mut f0_min = self.f0_min_hz;
+        if ui
+            .add(
+                egui::Slider::new(&mut f0_min, 50.0..=100.0)
+                    .integer()
+                    .suffix(" Hz"),
+            )
+            .changed()
+        {
+            self.f0_min_hz = f0_min;
+            self.apply_pitch();
+        }
+        ui.label(bright(&tr.t("viz_f0_max")).small());
+        let mut f0_max = self.f0_max_hz;
+        if ui
+            .add(
+                egui::Slider::new(&mut f0_max, 500.0..=1600.0)
+                    .integer()
+                    .suffix(" Hz"),
+            )
+            .changed()
+        {
+            self.f0_max_hz = f0_max;
+            self.apply_pitch();
+        }
+
+        ui.separator();
+        ui.label(bright(&tr.t("pitch_section")).strong());
+        ui.horizontal_wrapped(|ui| {
+            for (key, fmin, fmax, win, conf) in [
+                ("pitch_preset_male", 50.0, 900.0, 35.0, 0.25),
+                ("pitch_preset_female", 100.0, 1600.0, 25.0, 0.25),
+                ("pitch_preset_belcanto", 90.0, 1600.0, 20.0, 0.30),
+                ("pitch_preset_opera", 50.0, 1200.0, 25.0, 0.28),
+            ] {
+                let selected = (self.f0_min_hz - fmin).abs() < 0.5
+                    && (self.f0_max_hz - fmax).abs() < 0.5
+                    && (self.pitch_params.window_ms - win).abs() < 0.5
+                    && (self.pitch_params.min_conf - conf).abs() < 0.005;
+                if ui
+                    .selectable_label(selected, bright(&tr.t(key)))
+                    .clicked()
+                {
+                    self.f0_min_hz = fmin;
+                    self.f0_max_hz = fmax;
+                    self.pitch_params.window_ms = win;
+                    self.pitch_params.min_conf = conf;
+                    self.apply_pitch();
+                }
+            }
+        });
+        ui.label(bright(&tr.t("pitch_window")).small())
+            .on_hover_text(tr.t("pitch_window_tip"));
+        let mut win_ms = self.pitch_params.window_ms;
+        if ui
+            .add(
+                egui::Slider::new(&mut win_ms, 20.0..=60.0)
+                    .integer()
+                    .suffix(" ms"),
+            )
+            .changed()
+        {
+            self.pitch_params.window_ms = win_ms;
+            self.apply_pitch();
+        }
+        ui.label(bright(&tr.t("pitch_conf")).small())
+            .on_hover_text(tr.t("pitch_conf_tip"));
+        let mut min_conf = self.pitch_params.min_conf;
+        if ui
+            .add(egui::Slider::new(&mut min_conf, 0.15..=0.60))
+            .changed()
+        {
+            self.pitch_params.min_conf = min_conf;
+            self.apply_pitch();
+        }
+        if ui
+            .checkbox(
+                &mut self.pitch_params.smooth,
+                bright(&tr.t("pitch_smooth")),
+            )
+            .on_hover_text(tr.t("pitch_smooth_tip"))
+            .changed()
+        {
+            self.apply_pitch();
+        }
+    }
+
     fn draw_settings_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -3164,86 +4018,7 @@ impl HiFiApp {
             });
 
             ui.separator();
-            ui.label(bright(&tr.t("viz_section")));
-            if self.dsd_mode.wants_bitperfect() {
-                ui.label(bright(&tr.t("viz_hidden_direct")).small());
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(
-                        self.viz_mode == VizModePersist::Spectrogram,
-                        bright(&tr.t("viz_spectrogram")),
-                    )
-                    .clicked()
-                {
-                    self.viz_mode = VizModePersist::Spectrogram;
-                    self.mark_persist();
-                }
-                let pitch = ui
-                    .selectable_label(
-                        self.viz_mode == VizModePersist::Pitch,
-                        bright(&tr.t("viz_pitch")),
-                    )
-                    .on_hover_text(tr.t("viz_pitch_hint"));
-                if pitch.clicked() {
-                    self.viz_mode = VizModePersist::Pitch;
-                    self.mark_persist();
-                }
-            });
-            ui.label(bright(&tr.t("viz_f0_min")).small());
-            let mut f0_min = self.f0_min_hz;
-            if ui
-                .add(
-                    egui::Slider::new(&mut f0_min, 50.0..=100.0)
-                        .integer()
-                        .suffix(" Hz"),
-                )
-                .changed()
-            {
-                self.f0_min_hz = f0_min;
-                self.mark_persist();
-            }
-            ui.label(bright(&tr.t("viz_f0_max")).small());
-            let mut f0_max = self.f0_max_hz;
-            if ui
-                .add(
-                    egui::Slider::new(&mut f0_max, 500.0..=1600.0)
-                        .integer()
-                        .suffix(" Hz"),
-                )
-                .changed()
-            {
-                self.f0_max_hz = f0_max;
-                self.mark_persist();
-            }
-
-            ui.separator();
-            ui.label(bright(&tr.t("lang")));
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(
-                        self.lang == Lang::Zh,
-                        bright(if self.lang == Lang::En { "Chinese" } else { "中文" }),
-                    )
-                    .clicked()
-                {
-                    self.set_lang(Lang::Zh);
-                }
-                if ui
-                    .selectable_label(self.lang == Lang::En, bright("EN"))
-                    .clicked()
-                {
-                    self.set_lang(Lang::En);
-                }
-            });
-
-            ui.separator();
-            ui.label(bright(&tr.t("output")));
-            ui.label(
-                egui::RichText::new(tr.t("output_hint"))
-                    .color(theme::TEXT_DIM())
-                    .small(),
-            );
+            ui.label(bright(&tr.t("output"))).on_hover_text(tr.t("output_hint"));
             if self.output_dev_names.is_none() && self.output_dev_rx.is_none() {
                 self.refresh_output_devices();
             }
@@ -3867,6 +4642,7 @@ impl HiFiApp {
 
 impl eframe::App for HiFiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_separation();
         #[cfg(target_os = "windows")]
         self.handle_tray(ctx);
         self.os_media.ensure_attached();
@@ -4012,15 +4788,24 @@ impl eframe::App for HiFiApp {
         }
 
         // Remember last track / position for the next launch (disk write throttled).
+        // While a stem is playing, remember the original track instead so the next
+        // launch resumes the real library entry, not a cache file.
         if let Some(path) = snap.path.as_ref() {
-            let path_changed = self.last_track_path.as_ref() != Some(path);
-            self.last_track_path = Some(path.clone());
-            self.last_position_secs = snap.position_secs.max(0.0);
-            if path_changed
-                || (self.last_position_secs - self.last_pos_persist_secs).abs() >= 5.0
-            {
-                self.last_pos_persist_secs = self.last_position_secs;
-                self.save_session_now();
+            let persist_path = if self.is_stem_path(path) {
+                self.sep_base.clone()
+            } else {
+                Some(path.clone())
+            };
+            if let Some(path) = persist_path {
+                let path_changed = self.last_track_path.as_ref() != Some(&path);
+                self.last_track_path = Some(path);
+                self.last_position_secs = snap.position_secs.max(0.0);
+                if path_changed
+                    || (self.last_position_secs - self.last_pos_persist_secs).abs() >= 5.0
+                {
+                    self.last_pos_persist_secs = self.last_position_secs;
+                    self.save_session_now();
+                }
             }
         }
 
@@ -4034,6 +4819,7 @@ impl eframe::App for HiFiApp {
         let mut skip_consumed = false;
         if path_changed {
             self.last_snap_path = snap.path.clone();
+            self.refresh_stems();
             if let Some(path) = snap.path.as_ref() {
                 if self.skip_queue_pop {
                     self.skip_queue_pop = false;
@@ -4063,11 +4849,21 @@ impl eframe::App for HiFiApp {
 
         // Publish Now Playing / SMTC metadata for OS media keys.
         {
+            // A stem plays from the cache; show the original track's metadata.
+            let lookup = if let Some(path) = snap.path.as_ref() {
+                if self.is_stem_path(path) {
+                    self.sep_base.clone()
+                } else {
+                    Some(path.clone())
+                }
+            } else {
+                None
+            };
             let (mut title, mut artist, mut album, cover) = if let Some(path) = snap.path.as_ref() {
                 self.library
                     .tracks
                     .iter()
-                    .find(|t| &t.path == path)
+                    .find(|t| Some(&t.path) == lookup.as_ref())
                     .map(|t| {
                         (
                             t.title.clone(),
@@ -4099,6 +4895,10 @@ impl eframe::App for HiFiApp {
                         album = sheet.album.clone();
                     }
                 }
+            }
+            if self.stem_view != StemKind::Original {
+                let tag = self.tr().t(self.stem_view.key());
+                title = format!("{title} · {tag}");
             }
             self.os_media.sync(
                 &title,
@@ -4388,6 +5188,10 @@ impl eframe::App for HiFiApp {
                         artist = track.performer.clone();
                     }
                 }
+                if self.stem_view != StemKind::Original {
+                    let tag = tr.t(self.stem_view.key());
+                    title = format!("{title} · {tag}");
+                }
 
                 // Row 1: three equal columns — title | large transport | volume
                 let (row1, _) = ui.allocate_exact_size(
@@ -4444,14 +5248,9 @@ impl eframe::App for HiFiApp {
                         .layout(egui::Layout::top_down(egui::Align::Center)),
                     |ui| {
                         // Equal-size transport: prev / play / stop / next / slow / fast / lyrics + A−/A+.
-                        let btn = 40.0_f32;
+                        let btn = 36.0_f32;
                         let size_btn_w = 28.0_f32;
-                        let n_btns = 7.0_f32;
-                        let n_size = 2.0_f32;
                         let gap_x = 6.0_f32;
-                        let transport_w = btn * n_btns
-                            + size_btn_w * n_size
-                            + gap_x * (n_btns + n_size - 1.0);
                         let rate = if snap.playback_rate > 0.01 {
                             snap.playback_rate
                         } else {
@@ -4460,8 +5259,8 @@ impl eframe::App for HiFiApp {
                         let rate_tip = tr.tf("rate_tip", format!("{rate:.2}"));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap_x;
-                            let pad = ((col_w - transport_w) * 0.5).max(0.0);
-                            ui.add_space(pad);
+                            // The parent top_down(Center) layout already centres
+                            // this row; an extra pad here pushed it right.
 
                             let icon_btn = |label: &str| {
                                 egui::Button::new(egui::RichText::new(label).size(16.0))
@@ -4488,6 +5287,13 @@ impl eframe::App for HiFiApp {
                                 .stroke(stroke)
                             };
 
+                            if ui
+                                .add_sized([btn, btn], icon_btn("⏪"))
+                                .on_hover_text(tr.t("seek_back"))
+                                .clicked()
+                            {
+                                self.seek_by(-10.0);
+                            }
                             if ui.add_sized([btn, btn], icon_btn("⏮")).clicked() {
                                 self.play_next(-1);
                             }
@@ -4527,6 +5333,13 @@ impl eframe::App for HiFiApp {
                                 .clicked()
                             {
                                 self.play_next(1);
+                            }
+                            if ui
+                                .add_sized([btn, btn], icon_btn("⏩"))
+                                .on_hover_text(tr.t("seek_fwd"))
+                                .clicked()
+                            {
+                                self.seek_by(10.0);
                             }
                             let slow_r = ui
                                 .add_sized([btn, btn], text_btn(&tr.t("slow"), rate < 0.99))
@@ -4885,10 +5698,33 @@ impl eframe::App for HiFiApp {
                     {
                         self.right_tab = RightTab::Settings;
                     }
+                    if ui
+                        .selectable_label(
+                            self.right_tab == RightTab::Separate,
+                            egui::RichText::new(tr.t("sep_tab")).color(theme::TEXT_BRIGHT()),
+                        )
+                        .clicked()
+                    {
+                        self.right_tab = RightTab::Separate;
+                    }
                     self.sleep_menu(ui);
                     let help_label = if self.lang == Lang::En { "Help" } else { "帮助" };
                     if ui.button(help_label).clicked() {
                         self.right_tab = RightTab::Help;
+                    }
+                    // Language toggle sits just right of Help (was buried in Settings).
+                    ui.add_space(10.0);
+                    let lang_label = if self.lang == Lang::Zh { "EN" } else { "中" };
+                    if ui
+                        .button(lang_label)
+                        .on_hover_text(tr.t("lang"))
+                        .clicked()
+                    {
+                        self.set_lang(if self.lang == Lang::Zh {
+                            Lang::En
+                        } else {
+                            Lang::Zh
+                        });
                     }
                 });
                 ui.separator();
@@ -4985,12 +5821,14 @@ impl eframe::App for HiFiApp {
                         let mut rating_set: Option<(usize, u8)> = None;
                         let mut album_rating_set: Option<(usize, u8)> = None;
                         let mut album_fav_toggle: Option<(usize, bool)> = None;
+                        let mut remove_track: Option<usize> = None;
                         let mut queue_action: Option<(usize, bool)> = None;
                         let rate_hint = tr.t("rate_album_hint");
                         let album_fav_add = tr.t("album_fav_add");
                         let album_fav_clear = tr.t("album_fav_clear");
                         let queue_add = tr.t("queue_add");
                         let queue_next_label = tr.t("queue_next");
+                        let remove_track_label = tr.t("lib_remove_track");
                         let mut list_scroll =
                             egui::ScrollArea::vertical().auto_shrink([false, false]);
                         if self.scroll_track_frames > 0 {
@@ -5056,6 +5894,10 @@ impl eframe::App for HiFiApp {
                                         }
                                         if ui.button(&album_fav_clear).clicked() {
                                             album_fav_toggle = Some((idx, false));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(&remove_track_label).clicked() {
+                                            remove_track = Some(idx);
                                             ui.close_menu();
                                         }
                                     });
@@ -5265,6 +6107,9 @@ impl eframe::App for HiFiApp {
                         if let Some((idx, front)) = queue_action {
                             self.enqueue(idx, front);
                         }
+                        if let Some(idx) = remove_track {
+                            self.remove_track_from_library(idx);
+                        }
                         if let Some((idx, add)) = album_fav_toggle {
                             let stars = if add { 5 } else { 0 };
                             let n = self.library.set_album_rating(idx, stars);
@@ -5284,6 +6129,9 @@ impl eframe::App for HiFiApp {
                     }
                     RightTab::Settings => {
                         self.draw_settings_panel(ui, ctx, &snap.device_name, snap.sample_rate);
+                    }
+                    RightTab::Separate => {
+                        self.draw_sep_panel(ui);
                     }
                     RightTab::Help => {
                         self.draw_help_panel(ui);
@@ -5539,6 +6387,7 @@ impl eframe::App for HiFiApp {
                                 spectrum_rect,
                                 &snap.live_spectrum,
                                 snap.sample_rate,
+                                inset_l,
                             );
                         }
 
@@ -5569,6 +6418,7 @@ impl eframe::App for HiFiApp {
             self.spawn_library_save_if_idle();
         }
 
+        self.install_window(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
 
@@ -5677,13 +6527,22 @@ fn draw_cover_fill(
 }
 
 /// Live 2D spectrum analyzer (frequency bars) with a log Hz axis along the bottom.
-fn draw_spectrum_bars(ui: &mut egui::Ui, rect: egui::Rect, bars: &[f32], sample_rate: u32) {
+fn draw_spectrum_bars(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    bars: &[f32],
+    sample_rate: u32,
+    inset_l: f32,
+) {
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 2.0, theme::BG_RAISED());
     let pad = 4.0_f32;
     let label_h = 14.0_f32;
+    // Left gutter for the dB scale. `inset_l` matches the waveform/spectrogram
+    // axes so all three plots start on the same vertical line.
+    let axis_w = (inset_l - pad).max(6.0);
     let inner = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + pad, rect.top() + 2.0),
+        egui::pos2(rect.left() + pad + axis_w, rect.top() + 2.0),
         egui::pos2(rect.right() - pad, rect.bottom() - label_h),
     );
     if bars.is_empty() || inner.width() < 4.0 || inner.height() < 4.0 {
@@ -5716,6 +6575,31 @@ fn draw_spectrum_bars(ui: &mut egui::Ui, rect: egui::Rect, bars: &[f32], sample_
         painter.rect_filled(bar, 0.0, color);
     }
     let fft_n = crate::engine::spectrogram::live_spectrum_fft_n(sample_rate);
+    // Level axis in dB. The bars are normalized from -75 dB (bottom) to 0 dB
+    // (top), so the ticks sit on a linear-in-dB scale.
+    for db in [0.0_f32, -30.0, -60.0] {
+        let t = ((db + 75.0) / 75.0).clamp(0.0, 1.0);
+        let y = inner.bottom() - t * inner.height();
+        painter.hline(
+            inner.x_range(),
+            y,
+            egui::Stroke::new(1.0_f32, theme::BORDER().gamma_multiply(0.35)),
+        );
+        painter.text(
+            egui::pos2(inner.left() - 3.0, (y - 1.0).max(inner.top() + 1.0)),
+            egui::Align2::RIGHT_BOTTOM,
+            format!("{db:.0}"),
+            viz_axis_font(),
+            theme::TEXT_DIM(),
+        );
+    }
+    painter.text(
+        egui::pos2(rect.left() + pad, inner.top() + 1.0),
+        egui::Align2::LEFT_TOP,
+        "dB",
+        viz_axis_font(),
+        theme::TEXT_DIM(),
+    );
     draw_horizontal_hz_axis(
         &painter,
         inner.left(),
@@ -6079,6 +6963,32 @@ fn draw_pitch_contour(
                 painter.circle_filled(p, 1.6, theme::ACCENT());
             }
             prev = Some(p);
+        }
+    }
+
+    // Readout at the playhead: Hz, nearest note, cents. Makes the finer
+    // 192-column contour usable at a glance.
+    if contour.cols > 0 && !contour.hz.is_empty() {
+        let idx = ((progress.clamp(0.0, 1.0) * contour.cols as f32) as usize)
+            .min(contour.cols - 1);
+        if let (Some(&hz), Some(&conf)) = (contour.hz.get(idx), contour.conf.get(idx)) {
+            if hz >= f_min && hz <= f_max && conf >= 0.25 {
+                let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+                let names = [
+                    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+                ];
+                let nearest = midi.round();
+                let name = names[(nearest as i32).rem_euclid(12) as usize];
+                let octave = (nearest as i32) / 12 - 1;
+                let cents = (midi - nearest) * 100.0;
+                painter.text(
+                    egui::pos2(plot.left() + 4.0, plot.top() + 4.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{hz:.1} Hz  {name}{octave} {cents:+.0}¢"),
+                    viz_axis_font(),
+                    theme::TEXT_BRIGHT(),
+                );
+            }
         }
     }
 

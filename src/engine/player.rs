@@ -11,7 +11,7 @@ use super::dsd_out::{self, DopShared, DsdOutputMode};
 use super::dsp::DspSettings;
 use super::output::SharedBuffer;
 use super::output_worker::{OpenedInfo, OutputWorker};
-use super::pitch::{self, PitchContour};
+use super::pitch::{self, PitchContour, PitchParams};
 use super::spectrogram::{self, SpecGram};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -44,6 +44,8 @@ pub enum EngineCommand {
     /// Tape-style playback speed (0.25..=3.0). Affects PCM shared path.
     SetRate(f32),
     SetDsp(DspSettings),
+    /// Pitch-extraction settings (window, voicing threshold, search range).
+    SetPitch(PitchParams),
     SetMode(PlaybackMode),
     SetDsdMode(DsdOutputMode),
     /// PCM prefers WASAPI exclusive on the selected device. Ignored while DoP / ASIO is playing.
@@ -590,6 +592,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut mode = PlaybackMode::Sequential;
     let mut dsd_mode = DsdOutputMode::Pcm;
     let mut current_path: Option<PathBuf> = None;
+    let mut pitch_params = PitchParams::default();
     let mut duration = 0.0f64;
     let mut dsd_direct = false;
     let mut dop_fault_logged = false;
@@ -697,6 +700,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::Seek(_) => "Seek".into(),
                 EngineCommand::SetRate(r) => format!("SetRate {r:.2}"),
                 EngineCommand::SetDsp(_) => "SetDsp".into(),
+                EngineCommand::SetPitch(_) => "SetPitch".into(),
                 EngineCommand::SetMode(_) => "SetMode".into(),
                 EngineCommand::SetDsdMode(_) => "SetDsdMode".into(),
                 EngineCommand::SetPreferExclusive(on) => format!("SetPreferExclusive {on}"),
@@ -967,6 +971,14 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
                 EngineCommand::SetDsp(settings) => {
                     buffer.lock().dsp.set_settings(settings);
+                }
+                EngineCommand::SetPitch(p) => {
+                    pitch_params = p;
+                    // Force the current 4 s page to be rebuilt with the new
+                    // window / threshold / range instead of waiting for the
+                    // next page boundary.
+                    page_shown = None;
+                    page_complete = false;
                 }
                 EngineCommand::DropPrime => {
                     primed_next = None;
@@ -2351,6 +2363,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 duration,
                 &mut page_shown,
                 &mut page_complete,
+                &pitch_params,
             );
         }
     }
@@ -2585,6 +2598,7 @@ fn publish_page(
     duration: f64,
     shown: &mut Option<(u64, usize)>,
     complete: &mut bool,
+    pitch_params: &PitchParams,
 ) {
     if sr == 0 || duration <= 0.0 {
         return;
@@ -2654,7 +2668,9 @@ fn publish_page(
         i += 2 * step;
     }
     let spec = spectrogram::build_from_mono(&mono, 160, 96, analysis_sr);
-    let contour = pitch::contour_from_mono(&mono, analysis_sr, 96);
+    // 192 columns over the page ≈ 21 ms per point at the default 4 s page:
+    // enough to follow vibrato and portamento without looking stepped.
+    let contour = pitch::contour_from_mono(&mono, analysis_sr, 192, *pitch_params);
     let mut s = snap.lock();
     s.live_wave = wave;
     s.live_spectrogram = spec;

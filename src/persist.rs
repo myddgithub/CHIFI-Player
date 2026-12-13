@@ -77,6 +77,12 @@ pub struct AppState {
     /// Pitch-plot ceiling, Hz. Clamped to 800–1600. Missing in old libraries.
     #[serde(default = "default_f0_max_hz")]
     pub f0_max_hz: f32,
+    /// Vocal separation command template and model. Missing in old libraries.
+    #[serde(default)]
+    pub separator: crate::separate::SepSettings,
+    /// Pitch-extraction settings (觅韵 tab). Missing in old libraries.
+    #[serde(default)]
+    pub pitch: crate::engine::pitch::PitchParams,
 }
 
 /// One saved listening setup. Volume lives inside `dsp`.
@@ -465,6 +471,8 @@ mod tests {
             active_profile: String::new(),
             f0_min_hz: 80.0,
             f0_max_hz: 1600.0,
+            separator: crate::separate::SepSettings::default(),
+            pitch: crate::engine::pitch::PitchParams::default(),
         };
         apply_session(
             &mut state,
@@ -508,6 +516,8 @@ mod tests {
             active_profile: "night".into(),
             f0_min_hz: 80.0,
             f0_max_hz: 1600.0,
+            separator: crate::separate::SepSettings::default(),
+            pitch: crate::engine::pitch::PitchParams::default(),
         };
         let mut value = serde_json::to_value(&state).unwrap();
         let obj = value.as_object_mut().unwrap();

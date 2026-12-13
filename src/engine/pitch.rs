@@ -1,5 +1,34 @@
 //! Lightweight F0 / melody pitch contour for the UI (autocorrelation, vocal-ish band).
 
+use serde::{Deserialize, Serialize};
+
+/// Extraction settings shown in the "觅韵" tab. View range doubles as the
+/// search range, which keeps soprano high notes from being read an octave low.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct PitchParams {
+    pub f_min: f32,
+    pub f_max: f32,
+    /// Analysis window in milliseconds (20–60). Shorter tracks ornaments,
+    /// longer is steadier for low male voices.
+    pub window_ms: f32,
+    /// Voicing threshold: frames below this confidence are drawn as gaps.
+    pub min_conf: f32,
+    /// Median-filter isolated octave jumps.
+    pub smooth: bool,
+}
+
+impl Default for PitchParams {
+    fn default() -> Self {
+        Self {
+            f_min: F0_MIN_HZ,
+            f_max: F0_MAX_HZ,
+            window_ms: 30.0,
+            min_conf: 0.25,
+            smooth: true,
+        }
+    }
+}
+
 /// Lowest fundamental searched. The plot can zoom its floor between 50 and 100 Hz.
 pub const F0_MIN_HZ: f32 = 50.0;
 /// Highest fundamental searched. The plot can zoom its ceiling between 800 and 1600 Hz.
@@ -27,17 +56,25 @@ impl PitchContour {
 
 /// Estimate a pitch contour from mono PCM (e.g. live window at full sample rate).
 ///
-/// Uses normalized autocorrelation in an approximate vocal / melody band
-/// (~50–1600 Hz). Not a full multi-pitch separator, but tracks the dominant
-/// pitched component (often lead vocal / main melody on music mixes).
-pub fn contour_from_mono(mono: &[f32], sample_rate: u32, cols: usize) -> PitchContour {
+/// Uses normalized autocorrelation in the requested band. Not a full
+/// multi-pitch separator, but tracks the dominant pitched component (often the
+/// lead vocal / main melody on music mixes).
+pub fn contour_from_mono(
+    mono: &[f32],
+    sample_rate: u32,
+    cols: usize,
+    p: PitchParams,
+) -> PitchContour {
     if mono.len() < 64 || cols == 0 || sample_rate < 2000 {
         return PitchContour::empty();
     }
     let sr = sample_rate as f32;
-    let (lag_min, lag_max) = lag_bounds(sr, mono.len() / 2);
-    // ~40 ms analysis window, hop across the buffer.
-    let win = ((sr * 0.04) as usize).clamp(256, 4096).min(mono.len());
+    let (lag_min, lag_max) = lag_bounds(sr, mono.len() / 2, p.f_min, p.f_max);
+    // Two periods of a 65 Hz bass voice, with enough time resolution to track
+    // vibrato/portamento instead of smearing it.
+    let win = ((sr * p.window_ms / 1000.0) as usize)
+        .clamp(256, 4096)
+        .min(mono.len());
     let hop = (mono.len().saturating_sub(win) / cols.max(1)).max(1);
 
     let mut hz = vec![0.0f32; cols];
@@ -46,12 +83,12 @@ pub fn contour_from_mono(mono: &[f32], sample_rate: u32, cols: usize) -> PitchCo
     for c in 0..cols {
         let start = (c * hop).min(mono.len().saturating_sub(win));
         let slice = &mono[start..start + win];
-        let (f0, c0) = estimate_f0(slice, sr, lag_min, lag_max);
+        let (f0, c0) = estimate_f0(slice, sr, lag_min, lag_max, p.f_min, p.f_max);
         hz[c] = f0;
         conf[c] = c0;
     }
 
-    cleanup_contour(&mut hz, &mut conf);
+    cleanup_contour(&mut hz, &mut conf, p.min_conf, p.smooth);
     PitchContour { cols, hz, conf }
 }
 
@@ -62,14 +99,17 @@ pub fn contour_from_stereo_overview(
     samples: &[f32],
     sample_rate: u32,
     cols: usize,
+    p: PitchParams,
 ) -> PitchContour {
     let frames = samples.len() / 2;
     if frames < 64 || cols == 0 || sample_rate < 2000 {
         return PitchContour::empty();
     }
     let sr = sample_rate as f32;
-    let win = ((sr * 0.04) as usize).clamp(256, 4096).min(frames);
-    let (lag_min, lag_max) = lag_bounds(sr, win / 2);
+    let win = ((sr * p.window_ms / 1000.0) as usize)
+        .clamp(256, 4096)
+        .min(frames);
+    let (lag_min, lag_max) = lag_bounds(sr, win / 2, p.f_min, p.f_max);
 
     let mut hz = vec![0.0f32; cols];
     let mut conf = vec![0.0f32; cols];
@@ -82,20 +122,23 @@ pub fn contour_from_stereo_overview(
             let f = start + i;
             mono[i] = (samples[f * 2] + samples[f * 2 + 1]) * 0.5;
         }
-        let (f0, c0) = estimate_f0(&mono, sr, lag_min, lag_max);
+        let (f0, c0) = estimate_f0(&mono, sr, lag_min, lag_max, p.f_min, p.f_max);
         hz[c] = f0;
         conf[c] = c0;
     }
 
-    cleanup_contour(&mut hz, &mut conf);
+    cleanup_contour(&mut hz, &mut conf, p.min_conf, p.smooth);
     PitchContour { cols, hz, conf }
 }
 
-fn cleanup_contour(hz: &mut [f32], conf: &mut [f32]) {
+fn cleanup_contour(hz: &mut [f32], conf: &mut [f32], min_conf: f32, smooth: bool) {
     let cols = hz.len();
     for i in 1..cols.saturating_sub(1) {
-        if conf[i] < 0.25 {
+        if conf[i] < min_conf {
             hz[i] = 0.0;
+            continue;
+        }
+        if !smooth {
             continue;
         }
         let a = hz[i - 1];
@@ -112,7 +155,14 @@ fn cleanup_contour(hz: &mut [f32], conf: &mut [f32]) {
     }
 }
 
-fn estimate_f0(win: &[f32], sr: f32, lag_min: usize, lag_max: usize) -> (f32, f32) {
+fn estimate_f0(
+    win: &[f32],
+    sr: f32,
+    lag_min: usize,
+    lag_max: usize,
+    f_min: f32,
+    f_max: f32,
+) -> (f32, f32) {
     let n = win.len();
     if n < lag_max + 8 {
         return (0.0, 0.0);
@@ -193,7 +243,7 @@ fn estimate_f0(win: &[f32], sr: f32, lag_min: usize, lag_max: usize) -> (f32, f3
     }
 
     let f0 = sr / lag_f.max(1.0);
-    if !(F0_MIN_HZ..=F0_MAX_HZ).contains(&f0) {
+    if !(f_min..=f_max).contains(&f0) {
         return (0.0, y0.clamp(0.0, 1.0));
     }
     (f0, y0.clamp(0.0, 1.0))
@@ -222,15 +272,15 @@ pub fn note_scale_marks(f_min: f32, f_max: f32) -> Vec<(f32, String)> {
     out
 }
 
-fn lag_bounds(sr: f32, max_lag: usize) -> (usize, usize) {
-    let lag_max = ((sr / F0_MIN_HZ) as usize).clamp(8, max_lag.max(8));
-    let lag_min = ((sr / F0_MAX_HZ) as usize).clamp(2, lag_max.saturating_sub(1));
+fn lag_bounds(sr: f32, max_lag: usize, f_min: f32, f_max: f32) -> (usize, usize) {
+    let lag_max = ((sr / f_min.max(20.0)) as usize).clamp(8, max_lag.max(8));
+    let lag_min = ((sr / f_max.max(f_min + 20.0)) as usize).clamp(2, lag_max.saturating_sub(1));
     (lag_min, lag_max)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::contour_from_mono;
+    use super::{contour_from_mono, PitchParams};
 
     fn sine(sr: u32, hz: f32, secs: f32) -> Vec<f32> {
         let n = (sr as f32 * secs) as usize;
@@ -243,7 +293,7 @@ mod tests {
     fn soprano_high_c_stays_in_band() {
         let sr = 16_000;
         let target = 1046.5;
-        let contour = contour_from_mono(&sine(sr, target, 0.12), sr, 4);
+        let contour = contour_from_mono(&sine(sr, target, 0.12), sr, 4, PitchParams::default());
         let hit = contour
             .hz
             .iter()
@@ -259,7 +309,7 @@ mod tests {
     #[test]
     fn concert_a_stays_near_440() {
         let sr = 16_000;
-        let contour = contour_from_mono(&sine(sr, 440.0, 0.12), sr, 4);
+        let contour = contour_from_mono(&sine(sr, 440.0, 0.12), sr, 4, PitchParams::default());
         let hit = contour
             .hz
             .iter()

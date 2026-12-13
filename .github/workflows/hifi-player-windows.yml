@@ -45,6 +45,49 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  build-windows-asio:
+    name: Build Windows ASIO exe
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: windows-asio
+
+      # Steinberg's SDK is downloaded at build time (not stored in the repo).
+      - name: Fetch ASIO SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri "https://download.steinberg.net/sdk_downloads/asiosdk_2.3.3_2019-06-14.zip" -OutFile asio-sdk.zip
+          Expand-Archive asio-sdk.zip -DestinationPath asio-sdk -Force
+          $asioH = Get-ChildItem asio-sdk -Recurse -Filter asio.h | Where-Object { $_.Directory.Name -eq "common" } | Select-Object -First 1
+          if (-not $asioH) { throw "asio.h not found in the SDK archive" }
+          $root = Split-Path $asioH.Directory.FullName -Parent
+          "CPAL_ASIO_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "ASIO SDK root: $root"
+
+      - name: Build + pack ASIO zip
+        shell: pwsh
+        env:
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: ./packaging/pack-windows.ps1 -Features asio -Suffix "-asio"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CHIFI-Player-windows-x64-asio
+          path: dist/CHIFI-Player-*-windows-x64-asio.zip
+          if-no-files-found: error
+          retention-days: 30
+
   build-macos:
     name: Build macOS arm64 + Intel apps
     # macos-latest is an arm64 image. Those runners are being cancelled after
@@ -81,11 +124,12 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-windows-asio, build-macos]
     if: >-
       always()
       && inputs.publish_release
       && needs.build-windows.result == 'success'
+      && needs.build-windows-asio.result == 'success'
       && needs.build-macos.result == 'success'
     runs-on: ubuntu-latest
     steps:
@@ -93,6 +137,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: CHIFI-Player-windows-x64
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: CHIFI-Player-windows-x64-asio
           path: release-assets
       - uses: actions/download-artifact@v4
         with:

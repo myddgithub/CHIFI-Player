@@ -2,7 +2,7 @@
 
 CHIFI Player is a desktop HiFi music player (Rust + egui), version **0.2.21**.
 
-- Windows: WASAPI shared output, optional exclusive PCM / DoP, and optional ASIO 1-bit when you build with the Steinberg ASIO SDK. How to build that ASIO exe on a local Windows PC, and how to use it on another PC: [ASIO-1bit.md](ASIO-1bit.md).
+- Windows: WASAPI shared output, optional exclusive PCM / DoP, and optional ASIO 1-bit (a prebuilt ASIO zip is attached to each release; building it yourself with the Steinberg ASIO SDK is also supported). How to build that ASIO exe on a local Windows PC, and how to use it on another PC: [ASIO-1bit.md](ASIO-1bit.md).
 - macOS: CoreAudio shared output. DSD is converted to PCM.
 
 The library folder stays `HiFiPlayer` (`%APPDATA%\HiFiPlayer` on Windows, `~/Library/Application Support/HiFiPlayer` on macOS).

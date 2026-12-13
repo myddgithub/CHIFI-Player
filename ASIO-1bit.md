@@ -2,7 +2,7 @@
 
 日常安装包里的 `CHIFI Player.exe` 没有编进 ASIO。把它拷到任何 Windows 电脑，都只会走 DoP，日志是 `ASIO native not in this build`。
 
-能做 ASIO 原生 1-bit 的，是用 Steinberg ASIO SDK 另编的程序。ASIO 版由本机用 `HIFI_ASIO_NATIVE=1` 另编，文件名形如 `CHIFI Player <版本>.exe`，不随 GitHub Release 的日常包发布。把它拷到别的 **64 位 Windows** 即可。对方电脑不用再安装 ASIO SDK，SDK 只在编译这一份 exe 时需要。
+能做 ASIO 原生 1-bit 的，是用 Steinberg ASIO SDK 另编的程序。发布页另外提供 `CHIFI-Player-<版本>-windows-x64-asio.zip`（本机构建，文件名形如 `CHIFI Player <版本> ASIO.exe`）；日常包仍是 ASIO 桩。把它拷到别的 **64 位 Windows** 即可。对方电脑不用再安装 ASIO SDK，SDK 只在编译这一份 exe 时需要。
 
 Release 里的 `CHIFI-Player-<版本>-windows-x64.zip` 是日常包（ASIO 桩），解压后的 `CHIFI Player <版本>.exe` 不含 ASIO。不要用 ASIO 程序覆盖那个日常包。
 

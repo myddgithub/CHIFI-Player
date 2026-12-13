@@ -31,7 +31,7 @@ SACD ISO 先读约 2 秒再开声，其余边读边播。DSF 仍是整首读完�
 
 ## 本地编译
 
-ASIO 版只能在本机 Windows 上编译。GitHub Actions 和 Cursor 云端没有 Steinberg ASIO SDK，编出来的日常包会在日志里写 `ASIO native not in this build`，然后走 DoP。源码在公开仓库分支 `chifi-player-split`。
+ASIO 版既可以本机 Windows 编译（推荐，见下），也可以交给 GitHub Actions：工作流的 `build-windows-asio` 任务会在构建时下载 Steinberg ASIO SDK 2.3.3，并使用 runner 自带的 LLVM，产出 `CHIFI-Player-<版本>-windows-x64-asio.zip`。不带 ASIO 的日常包仍会在日志里写 `ASIO native not in this build` 并走 DoP。源码在公开仓库分支 `chifi-player-split`。
 
 编译机需要：
 

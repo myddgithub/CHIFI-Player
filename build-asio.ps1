@@ -1,4 +1,5 @@
-# Local Windows build with Steinberg ASIO SDK (not used by GitHub CI).
+# Local Windows build with the Steinberg ASIO SDK. Optional: the GitHub CI
+# workflow also builds the ASIO zip (it downloads the SDK at build time).
 # Your SDK install:
 #   D:\SDKs\ASIO-SDK_2.3.4
 #   zip backup: D:\SDKs\ASIO-SDK_2.3.4_2025-10-15.zip

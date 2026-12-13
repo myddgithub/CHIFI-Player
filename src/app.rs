@@ -88,7 +88,7 @@ pub struct HiFiApp {
     /// Help window with usage and the detailed settings explanation.
     /// Spectrogram vs pitch contour in the lyrics-off meter slot.
     viz_mode: VizModePersist,
-    /// Pitch-plot floor (50–100 Hz) and ceiling (800–1600 Hz).
+    /// Pitch-plot floor (50–100 Hz) and ceiling (500–3500 Hz).
     f0_min_hz: f32,
     f0_max_hz: f32,
     /// Pitch-extraction settings sent to the engine (拾韵 tab).
@@ -108,6 +108,8 @@ pub struct HiFiApp {
     install_gpu_avail: bool,
     /// Start the pending separation right after the installer succeeds.
     pending_separate: bool,
+    /// Background "vocals + original high band" render.
+    hf_mix_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     /// Stems known for `sep_base`.
     sep_stems: Option<StemSet>,
     /// Original track the cached `sep_stems` were produced from.
@@ -287,7 +289,7 @@ impl HiFiApp {
                     ),
                     (
                         "Pitch extraction",
-                        "In Shiyun → Pitch extraction. The analysis window (20–60 ms) trades ornament tracking against stability; the voicing threshold decides where the curve breaks (raise it for breathy material); smoothing removes isolated octave jumps; the F0 range is both the search range and the plot axis. Male / Female / Bel canto / Opera presets configure all of it in one click and the matching preset stays highlighted. The top-left readout shows Hz, nearest note and cents at the playhead. Smoothing is a 3-point median; the Hann window reduces frame edge effects and sharpens the autocorrelation peak; Fold octaves maps suspected x2 / /2 errors back into the right register; Context (3/5/7/9 frames) sets how wide the octave judgement looks; the jump limit (semitones) triggers correction outside the local median — lower removes jumps more aggressively, higher keeps fast portamento.",
+                        "In Shiyun → Pitch extraction. The analysis window (20–80 ms) trades ornament tracking against stability; the voicing threshold decides where the curve breaks (raise it for breathy material); smoothing removes isolated octave jumps; the F0 range is both the search range and the plot axis. Male / Female / Bel canto / Opera presets configure all of it in one click and the matching preset stays highlighted. The top-left readout shows Hz, nearest note and cents at the playhead. Smoothing is a 3-point median; the Hann window reduces frame edge effects and sharpens the autocorrelation peak; Fold octaves maps suspected x2 / /2 errors back into the right register; Context (3/5/7/9 frames) sets how wide the octave judgement looks; the jump limit (semitones) triggers correction outside the local median — lower removes jumps more aggressively, higher keeps fast portamento.",
                     ),
                 ]
             } else {
@@ -314,7 +316,7 @@ impl HiFiApp {
                     ),
                     (
                         "音高提取",
-                        "「拾韵 → 音高提取」。分析窗 20–60 ms：越短越跟得上装饰音与滑音，越长越稳、适合低沉男声；浊音置信度决定曲线在哪里断开，气声多的录音可以调高；平滑去掉孤立的八度跳变；音高上下限同时作为搜索范围和纵轴范围。男声 / 女声 / 美声 / 戏曲四个预设一键配置，当前匹配的预设会高亮。音高图左上角实时显示播放头处的 Hz、最近音名与音分差。平滑做 3 点中值滤波；Hann 窗减少帧边缘效应、让自相关峰更尖；八度折叠把 ×2 / ÷2 的疑似误判折回正确音区；判据帧（3/5/7/9）决定跳变比较的上下文宽度；跳变阈限（半音）在上下文中值外触发纠正，调小更积极去跳变，调大保留快速滑音。",
+                        "「拾韵 → 音高提取」。分析窗 20–80 ms：越短越跟得上装饰音与滑音，越长越稳、适合低沉男声；浊音置信度决定曲线在哪里断开，气声多的录音可以调高；平滑去掉孤立的八度跳变；音高上下限同时作为搜索范围和纵轴范围。男声 / 女声 / 美声 / 戏曲四个预设一键配置，当前匹配的预设会高亮。音高图左上角实时显示播放头处的 Hz、最近音名与音分差。平滑做 3 点中值滤波；Hann 窗减少帧边缘效应、让自相关峰更尖；八度折叠把 ×2 / ÷2 的疑似误判折回正确音区；判据帧（3/5/7/9）决定跳变比较的上下文宽度；跳变阈限（半音）在上下文中值外触发纠正，调小更积极去跳变，调大保留快速滑音。",
                     ),
                 ]
             };
@@ -356,12 +358,12 @@ impl HiFiApp {
             .as_ref()
             .map(|s| s.f0_min_hz)
             .unwrap_or(crate::engine::pitch::F0_VIEW_MIN_DEFAULT)
-            .clamp(50.0, 100.0);
+            .clamp(30.0, 500.0);
         let f0_max_hz = saved
             .as_ref()
             .map(|s| s.f0_max_hz)
             .unwrap_or(crate::engine::pitch::F0_VIEW_MAX_DEFAULT)
-            .clamp(500.0, 1600.0);
+            .clamp(500.0, 4000.0);
         let mut separator = saved
             .as_ref()
             .map(|s| s.separator.clone())
@@ -624,6 +626,7 @@ impl HiFiApp {
             install_gpu: false,
             install_gpu_avail: false,
             pending_separate: false,
+            hf_mix_rx: None,
             sep_stems: None,
             sep_base: None,
             stem_view: StemKind::Original,
@@ -3360,6 +3363,7 @@ impl HiFiApp {
         self.sep_stems.as_ref().is_some_and(|s| {
             s.vocals.as_deref().is_some_and(|p| m3u::same_path(p, path))
                 || s.instrumental.as_deref().is_some_and(|p| m3u::same_path(p, path))
+                || m3u::same_path(&s.dir.join("vocals_hf.wav"), path)
         })
     }
 
@@ -3405,6 +3409,16 @@ impl HiFiApp {
         };
         let target = match kind {
             StemKind::Original => base.clone(),
+            StemKind::Vocals if self.separator.keep_hf => {
+                let hf = set.dir.join("vocals_hf.wav");
+                if hf.is_file() {
+                    hf
+                } else if let Some(p) = set.path(StemKind::Vocals) {
+                    p.to_path_buf()
+                } else {
+                    return;
+                }
+            }
             other => match set.path(other) {
                 Some(p) => p.to_path_buf(),
                 None => return,
@@ -3439,6 +3453,60 @@ impl HiFiApp {
             .unwrap_or_default();
         let tr = self.tr();
         self.status_line = format!("{} · {name}", tr.t(kind.key()));
+    }
+
+    /// Render `vocals_hf.wav` in the background (vocals + high-passed original).
+    fn start_hf_mix(&mut self) {
+        if self.hf_mix_rx.is_some() {
+            return;
+        }
+        let (Some(base), Some(set)) = (self.sep_base.clone(), self.sep_stems.clone()) else {
+            return;
+        };
+        let Some(voc) = set.vocals.clone() else {
+            return;
+        };
+        let out = set.dir.join("vocals_hf.wav");
+        let cutoff = self.separator.hf_cutoff_hz;
+        let amount = self.separator.hf_amount;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = separate::make_vocals_hf(&base, &voc, &out, cutoff, amount).map(|_| out);
+            let _ = tx.send(res);
+        });
+        self.hf_mix_rx = Some(rx);
+        self.status_line = self.tr().t("sep_hf_mixing");
+    }
+
+    fn poll_hf_mix(&mut self) {
+        let Some(rx) = self.hf_mix_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(out)) => {
+                self.status_line = self.tr().t("sep_hf_done");
+                // The mix was rewritten at the same path; without forcing a
+                // reload the engine keeps playing the previous buffer.
+                let snap = self.engine.snapshot();
+                let playing = snap
+                    .path
+                    .as_ref()
+                    .is_some_and(|p| m3u::same_path(p, &out));
+                if playing {
+                    let pos = snap.position_secs;
+                    self.engine.send(EngineCommand::DropPrime);
+                    self.engine.send(EngineCommand::LoadAndPlay(out.clone()));
+                    if pos > 0.25 {
+                        self.cue_seek = Some((out, pos));
+                    }
+                } else if self.stem_view == StemKind::Vocals {
+                    self.switch_stem(StemKind::Vocals);
+                }
+            }
+            Ok(Err(e)) => self.sep_failed(&e),
+            Err(mpsc::TryRecvError::Empty) => self.hf_mix_rx = Some(rx),
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
     }
 
     fn start_separation(&mut self) {
@@ -3509,6 +3577,7 @@ impl HiFiApp {
     }
 
     fn poll_separation(&mut self) {
+        self.poll_hf_mix();
         let install_result = self.installer.as_mut().and_then(|i| i.poll());
         if let Some(res) = install_result {
             self.installer = None;
@@ -3584,6 +3653,9 @@ impl HiFiApp {
                     self.stem_view = StemKind::Original;
                 }
                 self.status_line = self.tr().t("sep_done");
+                if self.separator.keep_hf {
+                    self.start_hf_mix();
+                }
             }
             Err(e) => self.sep_failed(&e),
         }
@@ -3730,16 +3802,84 @@ impl HiFiApp {
             self.switch_stem(kind);
         }
 
+        ui.add_space(2.0);
+        if ui
+            .checkbox(
+                &mut self.separator.keep_hf,
+                bright(&tr.t("sep_keep_hf")),
+            )
+            .on_hover_text(tr.t("sep_keep_hf_tip"))
+            .changed()
+        {
+            self.mark_persist();
+            if self.separator.keep_hf {
+                self.start_hf_mix();
+            } else if self.stem_view == StemKind::Vocals {
+                self.switch_stem(StemKind::Vocals);
+            }
+        }
+        if self.separator.keep_hf {
+            ui.scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() * 0.65).clamp(110.0, 280.0);
+                ui.label(bright(&tr.t("sep_hf_cutoff")).small())
+                    .on_hover_text(tr.t("sep_hf_cutoff_tip"));
+                let mut cutoff = self.separator.hf_cutoff_hz;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut cutoff, 1_500.0..=16_000.0)
+                            .integer()
+                            .suffix(" Hz"),
+                    )
+                    .changed()
+                {
+                    self.separator.hf_cutoff_hz = cutoff;
+                    self.mark_persist();
+                }
+                ui.label(bright(&tr.t("sep_hf_amount")).small())
+                    .on_hover_text(tr.t("sep_hf_amount_tip"));
+                let mut amount = self.separator.hf_amount;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut amount, 0.0..=1.5)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    )
+                    .changed()
+                {
+                    self.separator.hf_amount = amount;
+                    self.mark_persist();
+                }
+                if ui
+                    .button(bright(&tr.t("sep_hf_apply")))
+                    .on_hover_text(tr.t("sep_hf_apply_tip"))
+                    .clicked()
+                {
+                    self.start_hf_mix();
+                }
+            });
+        }
+
         if let Some(job) = self.sep_job.as_ref() {
-            let progress = (job.progress / 100.0).clamp(0.0, 1.0);
-            // Never show the raw tqdm line: its block glyphs render as tofu in
-            // the CJK UI font. A clean percentage carries the same information.
-            let text = if job.progress > 0.0 {
-                format!("{:.0}%", job.progress)
+            // Distinguish "downloading the model" from "separating": the
+            // HuggingFace download also prints tqdm percentages, which used to
+            // look like a very slow separation.
+            let (progress, text) = if job.phase == separate::SepPhase::Download {
+                (
+                    (job.download_pct / 100.0).clamp(0.0, 1.0),
+                    format!("{} {:.0}%", tr.t("sep_download_model"), job.download_pct),
+                )
+            } else if job.progress > 0.0 {
+                (
+                    (job.progress / 100.0).clamp(0.0, 1.0),
+                    format!("{:.0}%", job.progress),
+                )
             } else {
-                tr.t("sep_preparing")
+                (0.0, tr.t("sep_preparing"))
             };
             ui.add(egui::ProgressBar::new(progress).text(text));
+            if job.phase == separate::SepPhase::Download {
+                ui.label(bright(&tr.t("sep_download_hint")).small());
+            }
             let secs = job.elapsed().as_secs();
             let elapsed = format!("{}:{:02}", secs / 60, secs % 60);
             ui.label(bright(&tr.tf("sep_elapsed", elapsed)).small());
@@ -3900,7 +4040,7 @@ impl HiFiApp {
             let mut f0_min = self.f0_min_hz;
             if ui
                 .add(
-                    egui::Slider::new(&mut f0_min, 50.0..=100.0)
+                    egui::Slider::new(&mut f0_min, 30.0..=500.0)
                         .integer()
                         .suffix(" Hz"),
                 )
@@ -3913,7 +4053,7 @@ impl HiFiApp {
             let mut f0_max = self.f0_max_hz;
             if ui
                 .add(
-                    egui::Slider::new(&mut f0_max, 500.0..=1600.0)
+                    egui::Slider::new(&mut f0_max, 500.0..=4000.0)
                         .integer()
                         .suffix(" Hz"),
                 )
@@ -3956,7 +4096,7 @@ impl HiFiApp {
             let mut win_ms = self.pitch_params.window_ms;
             if ui
                 .add(
-                    egui::Slider::new(&mut win_ms, 20.0..=60.0)
+                    egui::Slider::new(&mut win_ms, 20.0..=80.0)
                         .integer()
                         .suffix(" ms"),
                 )
@@ -6829,9 +6969,9 @@ fn viz_text_width(ui: &egui::Ui, text: &str) -> f32 {
     })
 }
 
-/// Shared time-plot gutters. Left fits `1600`, right fits `G5`, both flush to the panel.
+/// Shared time-plot gutters. Left fits `3500`, right fits `A7`, both flush to the panel.
 fn viz_time_insets(ui: &egui::Ui) -> (f32, f32) {
-    let left = VIZ_EDGE_PAD + viz_text_width(ui, "1600") + VIZ_LABEL_GAP;
+    let left = VIZ_EDGE_PAD + viz_text_width(ui, "4000") + VIZ_LABEL_GAP;
     let right = VIZ_EDGE_PAD + viz_text_width(ui, "G5") + VIZ_LABEL_GAP;
     (left.ceil(), right.ceil())
 }
@@ -6942,8 +7082,8 @@ fn draw_pitch_contour(
     painter.rect_filled(rect, 0.0, theme::BG_PANEL());
     painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
 
-    let f_min = f_min.clamp(50.0, 100.0);
-    let f_max = f_max.clamp(500.0, 1600.0);
+    let f_min = f_min.clamp(30.0, 500.0);
+    let f_max = f_max.clamp(500.0, 4000.0);
     let plot = viz_time_plot(rect, inset_l, inset_r);
     let y_for_hz = |hz: f32| -> f32 {
         let t = ((hz.ln() - f_min.ln()) / (f_max.ln() - f_min.ln())).clamp(0.0, 1.0);

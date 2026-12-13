@@ -102,7 +102,13 @@ pub fn decode_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
     {
         return super::dsd::decode_dsd_or_sacd(path, target_sr);
     }
-    decode_pcm_file(path, target_sr)
+    match decode_pcm_file(path, target_sr) {
+        Ok(track) => Ok(track),
+        Err(err) => match crate::transcode::ensure_playable(path) {
+            Ok(wav) if wav.as_path() != path => decode_pcm_file(&wav, target_sr),
+            _ => Err(err),
+        },
+    }
 }
 
 /// Symphonia decode of a regular PCM/compressed audio file.
@@ -294,6 +300,16 @@ pub struct PcmStream {
 
 impl PcmStream {
     pub fn open(path: &Path, target_sr: u32) -> Result<Self> {
+        match Self::open_raw(path, target_sr) {
+            Ok(stream) => Ok(stream),
+            Err(err) => match crate::transcode::ensure_playable(path) {
+                Ok(wav) if wav.as_path() != path => Self::open_raw(&wav, target_sr),
+                _ => Err(err),
+            },
+        }
+    }
+
+    fn open_raw(path: &Path, target_sr: u32) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();

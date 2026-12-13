@@ -20,6 +20,7 @@ mod persist;
 mod queue;
 mod separate;
 mod textfix;
+mod transcode;
 mod theme;
 #[cfg(target_os = "windows")]
 mod tray;

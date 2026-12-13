@@ -62,9 +62,14 @@ impl Default for PitchParams {
 
 /// Lowest fundamental searched. The plot can zoom its floor between 50 and 100 Hz.
 pub const F0_MIN_HZ: f32 = 50.0;
-/// Highest fundamental searched. The plot can zoom its ceiling between 800 and 1600 Hz.
+/// Highest fundamental searched by default (and the default plot ceiling).
 /// 1600 Hz covers soprano high C (C6 ≈ 1047 Hz) and F6 (≈ 1397 Hz).
 pub const F0_MAX_HZ: f32 = 1600.0;
+/// Hard ceiling for the pitch-range slider: vocal extremes (whistle register,
+/// coloratura) can reach ~3500 Hz, about A7.
+pub const F0_MAX_CEIL_HZ: f32 = 4000.0;
+/// Lowest floor offered by the pitch-range slider.
+pub const F0_MIN_FLOOR_HZ: f32 = 30.0;
 /// Default plot floor. Old libraries without a saved range use this.
 pub const F0_VIEW_MIN_DEFAULT: f32 = 80.0;
 /// Default plot ceiling.
@@ -384,7 +389,7 @@ fn estimate_f0(
 
 /// Round Hz marks used on the left of the pitch plot.
 pub fn hz_scale_marks(f_min: f32, f_max: f32) -> Vec<f32> {
-    [50.0, 100.0, 200.0, 400.0, 800.0, 1600.0]
+    [30.0, 50.0, 100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0]
         .into_iter()
         .filter(|hz| *hz >= f_min - 0.5 && *hz <= f_max + 0.5)
         .collect()
@@ -459,6 +464,23 @@ mod tests {
         let mut hz = vec![220.0, 220.0, 880.0, 220.0, 220.0];
         super::median3(&mut hz);
         assert_eq!(hz[2], 220.0);
+    }
+
+    #[test]
+    fn tracks_high_soprano_above_the_default_ceiling() {
+        let sr = 48_000u32;
+        let p = PitchParams {
+            f_min: 500.0,
+            f_max: 3500.0,
+            window_ms: 20.0,
+            ..PitchParams::default()
+        };
+        let contour = contour_from_mono(&sine(sr, 3000.0, 0.12), sr, 4, p);
+        let best = contour.hz.iter().copied().fold(0.0f32, f32::max);
+        assert!(
+            (best - 3000.0).abs() < 80.0,
+            "3000 Hz should be tracked with a 3500 Hz ceiling, got {best}"
+        );
     }
 
     #[test]

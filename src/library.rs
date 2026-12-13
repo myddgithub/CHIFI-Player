@@ -8,7 +8,7 @@ use crate::cover;
 use crate::engine::dsd;
 
 const AUDIO_EXT: &[&str] = &[
-    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "aif", "wma", "wv", "dsf",
+    "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "aiff", "aif", "wma", "wv", "ape", "tta", "mpc", "dsf",
     "dff", "dsdiff",
 ];
 

@@ -92,6 +92,23 @@ pub struct SepSettings {
     /// Also look for `<name>.vocals.wav` next to the source file.
     #[serde(default = "default_true")]
     pub sidecar: bool,
+    /// Mix the original high band into the vocal stem for playback.
+    #[serde(default)]
+    pub keep_hf: bool,
+    /// Crossover of that mix, Hz.
+    #[serde(default = "default_hf_cutoff")]
+    pub hf_cutoff_hz: f32,
+    /// Gain of the high band (1.0 = original level).
+    #[serde(default = "default_hf_amount")]
+    pub hf_amount: f32,
+}
+
+fn default_hf_cutoff() -> f32 {
+    8000.0
+}
+
+fn default_hf_amount() -> f32 {
+    1.0
 }
 
 fn default_cmd() -> String {
@@ -172,6 +189,9 @@ impl Default for SepSettings {
             cmd: default_cmd(),
             model: default_model(),
             sidecar: true,
+            keep_hf: false,
+            hf_cutoff_hz: default_hf_cutoff(),
+            hf_amount: default_hf_amount(),
         }
     }
 }
@@ -199,10 +219,20 @@ impl StemSet {
 }
 
 /// One inference job running in a worker thread.
+/// What the separator is doing right now: pulling model weights (first use of
+/// a model) or actually separating audio.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SepPhase {
+    Download,
+    Separate,
+}
+
 pub struct RunningSep {
     pub source: PathBuf,
     pub started: Instant,
     pub progress: f32,
+    pub phase: SepPhase,
+    pub download_pct: f32,
     pub last_line: String,
     pub log_path: PathBuf,
     child: Arc<Mutex<Option<std::process::Child>>>,
@@ -216,6 +246,7 @@ pub struct RunningSep {
 enum SepEvent {
     Line(String),
     Progress(f32),
+    Download(f32),
     Done(Result<StemSet, String>),
 }
 
@@ -230,7 +261,14 @@ impl RunningSep {
                         self.last_line = line;
                     }
                 }
-                SepEvent::Progress(p) => self.progress = p,
+                SepEvent::Progress(p) => {
+                    self.phase = SepPhase::Separate;
+                    self.progress = p;
+                }
+                SepEvent::Download(p) => {
+                    self.phase = SepPhase::Download;
+                    self.download_pct = p;
+                }
                 SepEvent::Done(res) => self.finished = Some(res),
             }
         }
@@ -774,6 +812,8 @@ pub fn start_with_input(
         source: source.to_path_buf(),
         started: Instant::now(),
         progress: 0.0,
+        phase: SepPhase::Separate,
+        download_pct: 0.0,
         last_line: String::new(),
         log_path,
         child: child_slot,
@@ -974,9 +1014,22 @@ fn emit_line(pending: &[u8], tx: &Sender<SepEvent>, log: &Option<Arc<Mutex<fs::F
         let _ = writeln!(f.lock().unwrap(), "{text}");
     }
     if let Some(p) = parse_percent(&text) {
-        let _ = tx.send(SepEvent::Progress(p));
+        if is_download_line(&text) {
+            let _ = tx.send(SepEvent::Download(p));
+        } else {
+            let _ = tx.send(SepEvent::Progress(p));
+        }
     }
     let _ = tx.send(SepEvent::Line(text));
+}
+
+/// tqdm also reports HuggingFace model downloads; those must not be shown as
+/// separation progress. They carry a transfer rate (B/s) or a weight file name.
+pub fn is_download_line(line: &str) -> bool {
+    line.contains("B/s")
+        || line.contains("safetensors")
+        || line.contains(".yaml")
+        || line.contains("huggingface")
 }
 
 /// Pull the last `NN%` out of a tqdm / progress line.
@@ -1107,6 +1160,82 @@ pub fn export_to(src: &Path, dest: &Path) -> Result<(), String> {
         .map_err(|e| format!("copy to {}: {e}", dest.display()))
 }
 
+/// One RBJ high-pass biquad (Butterworth Q) for the high-band blend.
+struct HighPass {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl HighPass {
+    fn new(sr: f32, f0: f32) -> Self {
+        let w = 2.0 * std::f32::consts::PI * f0.clamp(100.0, sr * 0.45) / sr;
+        let (sin_w, cos_w) = w.sin_cos();
+        let alpha = sin_w / (2.0 * 0.707_106_78);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: (1.0 + cos_w) / 2.0 / a0,
+            b1: -(1.0 + cos_w) / a0,
+            b2: (1.0 + cos_w) / 2.0 / a0,
+            a1: -2.0 * cos_w / a0,
+            a2: (1.0 - alpha) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+/// Build `vocals_hf.wav`: the vocal stem plus the original's content above
+/// `cutoff_hz`. Above the crossover this is essentially the original, so
+/// accompaniment high frequencies come back as well.
+pub fn make_vocals_hf(
+    source: &Path,
+    vocals_wav: &Path,
+    out: &Path,
+    cutoff_hz: f32,
+    amount: f32,
+) -> Result<(), String> {
+    let orig = crate::engine::decoder::decode_file(source, 44_100)
+        .map_err(|e| format!("decode {}: {e:#}", source.display()))?;
+    let voc = crate::engine::decoder::decode_file(vocals_wav, 44_100)
+        .map_err(|e| format!("decode {}: {e:#}", vocals_wav.display()))?;
+    let frames = orig.samples.len().min(voc.samples.len()) / 2;
+    if frames == 0 {
+        return Err("empty audio for the high-band mix".into());
+    }
+    let cutoff = cutoff_hz.clamp(1_500.0, 18_000.0);
+    let gain = amount.clamp(0.0, 2.0);
+    let mut hp_l = HighPass::new(44_100.0, cutoff);
+    let mut hp_r = HighPass::new(44_100.0, cutoff);
+    let mut mixed = Vec::with_capacity(frames * 2);
+    for frame in 0..frames {
+        let l = voc.samples[frame * 2] + gain * hp_l.process(orig.samples[frame * 2]);
+        let r = voc.samples[frame * 2 + 1] + gain * hp_r.process(orig.samples[frame * 2 + 1]);
+        mixed.push(l.clamp(-1.0, 1.0));
+        mixed.push(r.clamp(-1.0, 1.0));
+    }
+    write_wav_pcm16(out, &mixed, 44_100)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1189,6 +1318,29 @@ mod tests {
         assert_eq!(normalize_model("HTDEMUCS_FT"), "htdemucs_ft");
         assert_eq!(normalize_model("  "), "htdemucs");
         assert_eq!(normalize_model("my_custom_model"), "my_custom_model");
+    }
+
+    #[test]
+    fn highpass_rejects_dc() {
+        let mut hp = HighPass::new(44_100.0, 8_000.0);
+        let mut y = 0.0;
+        for _ in 0..4000 {
+            y = hp.process(1.0);
+        }
+        assert!(y.abs() < 0.02, "DC leaked through the high-pass: {y}");
+    }
+
+    #[test]
+    fn download_lines_are_not_separation_progress() {
+        assert!(super::is_download_line(
+            "f7e0c4bc.safetensors:  62%|######    | 52.4M/84.0M [04:49<03:36, 146kB/s]"
+        ));
+        assert!(super::is_download_line(
+            "htdemucs_ft.yaml: 100%|##########| 149/149 [00:00<00:00, 149kB/s]"
+        ));
+        assert!(!super::is_download_line(
+            "2%|##        | 5.85/374.4 [00:03<03:14, 1.90seconds/s]"
+        ));
     }
 
     #[test]

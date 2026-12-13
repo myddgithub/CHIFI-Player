@@ -5576,7 +5576,9 @@ impl eframe::App for HiFiApp {
                     } else {
                         device
                     };
-                    let seek_w = (ui.available_width() - 260.0).max(120.0);
+                    // Reserve a wide right-hand area for the output status:
+                    // device names plus rate/format used to clip at 260 px.
+                    let seek_w = (ui.available_width() - 520.0).max(120.0);
                     ui.scope(|ui| {
                         ui.set_width(seek_w);
                         let resp = ui.add(

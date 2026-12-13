@@ -87,6 +87,7 @@ pub fn list_sacd_tracks(iso: &Path) -> Result<Vec<SacdTrackInfo>> {
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "SACD".into())
         });
+    let album = crate::textfix::repair(&album);
 
     if toc.areas.is_empty() {
         return Err(anyhow!("SACD ISO has no audio area"));
@@ -120,6 +121,8 @@ pub fn list_sacd_tracks(iso: &Path) -> Result<Vec<SacdTrackInfo>> {
                 .clone()
                 .unwrap_or_else(|| format!("Track {}", t.number));
             let artist = t.text.performer.clone().unwrap_or_default();
+            let title = crate::textfix::repair(&title);
+            let artist = crate::textfix::repair(&artist);
             // SACD frames are 1/75 s.
             let duration_secs = t.duration_frames as f64 / 75.0;
             out.push(SacdTrackInfo {

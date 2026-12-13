@@ -19,6 +19,7 @@ mod network;
 mod persist;
 mod queue;
 mod separate;
+mod textfix;
 mod theme;
 #[cfg(target_os = "windows")]
 mod tray;

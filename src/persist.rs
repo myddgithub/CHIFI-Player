@@ -304,6 +304,25 @@ pub fn load() -> Option<AppState> {
         state.prefer_exclusive = true;
         state.exclusive_migrated = true;
     }
+    // Older imports stored SACD/CUE Chinese text decoded as Latin-1; repair it
+    // once per load (idempotent, and never touches real Unicode text).
+    let mut repaired = false;
+    for track in &mut state.library.tracks {
+        for field in [&mut track.title, &mut track.artist, &mut track.album] {
+            let fixed = crate::textfix::repair(field.as_str());
+            if fixed != *field {
+                *field = fixed;
+                repaired = true;
+            }
+        }
+    }
+    if repaired {
+        state.library.note_tracks_changed();
+        // Persist once so the repair is not redone on every launch.
+        if let Err(e) = save(&state) {
+            eprintln!("textfix: could not save repaired library: {e:#}");
+        }
+    }
     if let Some(session) = load_session() {
         apply_session(&mut state, session);
     }

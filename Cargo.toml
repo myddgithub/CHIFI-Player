@@ -1,6 +1,6 @@
 [package]
 name = "hifi_player"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "CHIFI Player (Windows WASAPI exclusive PCM / DoP, optional ASIO 1-bit + macOS CoreAudio shared)"
 license = "MIT"
@@ -23,6 +23,7 @@ winresource = "0.1.34"
 anyhow = "1"
 cpal = { version = "0.15", default-features = true }
 crossbeam-channel = "0.5"
+encoding_rs = "0.8"
 dsd2pcm = { version = "0.2.1", default-features = false }
 eframe = { version = "0.29", default-features = true, features = ["default_fonts", "glow"] }
 egui = "0.29"

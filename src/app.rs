@@ -29,7 +29,7 @@ enum RightTab {
     Help,
 }
 
-/// Pretrained models offered in the 音韵 tab (name, i18n tooltip key).
+/// Pretrained models offered in the 拾韵 tab (name, i18n tooltip key).
 const SEP_MODELS: &[(&str, &str)] = &[
     ("htdemucs", "sep_model_htdemucs_tip"),
     ("htdemucs_ft", "sep_model_htdemucs_ft_tip"),
@@ -91,7 +91,7 @@ pub struct HiFiApp {
     /// Pitch-plot floor (50–100 Hz) and ceiling (800–1600 Hz).
     f0_min_hz: f32,
     f0_max_hz: f32,
-    /// Pitch-extraction settings sent to the engine (音韵 tab).
+    /// Pitch-extraction settings sent to the engine (拾韵 tab).
     pitch_params: PitchParams,
     /// Vocal separation preferences and the running job (background Demucs).
     separator: SepSettings,
@@ -282,12 +282,12 @@ impl HiFiApp {
                         "Import folders to scan. SACD ISOs list both the stereo and multichannel areas; multichannel entries are labelled. Settings, library and session are stored under %APPDATA%\\HiFiPlayer.",
                     ),
                     (
-                        "Yinyun · vocal separation",
-                        "In the Yinyun tab press Separate this track; Demucs runs in the background (command and model are editable there; by default it uses the Demucs installed in the app data directory's venv — the exact path is shown at the bottom of the tab; macOS is CPU-only). When it finishes, switch between Mix / Vocals / Instrumental at the same position. Waveform, spectrogram and pitch follow the playing source, so the vocal view has no accompaniment. DSD (DFF/DSF/SACD ISO) is converted to 44.1 kHz PCM first and the tab shows a conversion note. Export vocals copies the result as '<name> - vocals.wav'; Open cache folder shows the cached stems (about two wavs per track). The tab shows whether CUDA is available; Demucs switches to the GPU automatically when it is, roughly an order of magnitude faster. The model can be changed on the same page (htdemucs / htdemucs_ft / mdx_extra …) and applies to the next run.",
+                        "Shiyun · vocal separation",
+                        "In the Shiyun tab press Separate this track; Demucs runs in the background (command and model are editable there; by default it uses the Demucs installed in the app data directory's venv — the exact path is shown at the bottom of the tab; macOS is CPU-only). When it finishes, switch between Mix / Vocals / Instrumental at the same position. Waveform, spectrogram and pitch follow the playing source, so the vocal view has no accompaniment. DSD (DFF/DSF/SACD ISO) is converted to 44.1 kHz PCM first and the tab shows a conversion note. Export vocals copies the result as '<name> - vocals.wav'; Open cache folder shows the cached stems (about two wavs per track). The tab shows whether CUDA is available; Demucs switches to the GPU automatically when it is, roughly an order of magnitude faster. The model can be changed on the same page (htdemucs / htdemucs_ft / mdx_extra …) and applies to the next run.",
                     ),
                     (
                         "Pitch extraction",
-                        "In Yinyun → Pitch extraction. The analysis window (20–60 ms) trades ornament tracking against stability; the voicing threshold decides where the curve breaks (raise it for breathy material); smoothing removes isolated octave jumps; the F0 range is both the search range and the plot axis. Male / Female / Bel canto / Opera presets configure all of it in one click and the matching preset stays highlighted. The top-left readout shows Hz, nearest note and cents at the playhead.",
+                        "In Shiyun → Pitch extraction. The analysis window (20–60 ms) trades ornament tracking against stability; the voicing threshold decides where the curve breaks (raise it for breathy material); smoothing removes isolated octave jumps; the F0 range is both the search range and the plot axis. Male / Female / Bel canto / Opera presets configure all of it in one click and the matching preset stays highlighted. The top-left readout shows Hz, nearest note and cents at the playhead. Smoothing is a 3-point median; the Hann window reduces frame edge effects and sharpens the autocorrelation peak; Fold octaves maps suspected x2 / /2 errors back into the right register; Context (3/5/7/9 frames) sets how wide the octave judgement looks; the jump limit (semitones) triggers correction outside the local median — lower removes jumps more aggressively, higher keeps fast portamento.",
                     ),
                 ]
             } else {
@@ -309,12 +309,12 @@ impl HiFiApp {
                         "导入文件夹即可扫描。SACD ISO 会同时列出立体声区与多声道区，多声道条目带标注。设置、曲库与会话保存在 %APPDATA%\\HiFiPlayer。",
                     ),
                     (
-                        "音韵 · 人声分离",
-                        "右侧「音韵」页。点「分离当前曲目」会在后台运行 Demucs；命令与模型可在同页修改，默认调用应用数据目录下 venv 里的 Demucs（具体路径显示在页面底部；macOS 仅能用 CPU）。完成后用「原曲 / 人声 / 伴奏」在同一时间点切换；波形、语图、音高都跟随当前播放源，所以人声视图没有伴奏。DSD（DFF/DSF/SACD ISO）会先转成 44.1 kHz PCM 再分离，转换期间显示「正在把 DSD 转成 PCM…」。「导出人声」把结果复制成「曲名 - vocals.wav」，「打开缓存目录」可查看或清理分离结果（每首约两份 wav）。页面底部显示 GPU 是否可用；检测到 CUDA 时 Demucs 会自动改用 GPU，速度约快一个数量级。模型可在同页切换（htdemucs / htdemucs_ft / mdx_extra 等），对下一次分离生效。",
+                        "拾韵 · 人声分离",
+                        "右侧「拾韵」页。点「分离当前曲目」会在后台运行 Demucs；命令与模型可在同页修改，默认调用应用数据目录下 venv 里的 Demucs（具体路径显示在页面底部；macOS 仅能用 CPU）。完成后用「原曲 / 人声 / 伴奏」在同一时间点切换；波形、语图、音高都跟随当前播放源，所以人声视图没有伴奏。DSD（DFF/DSF/SACD ISO）会先转成 44.1 kHz PCM 再分离，转换期间显示「正在把 DSD 转成 PCM…」。「导出人声」把结果复制成「曲名 - vocals.wav」，「打开缓存目录」可查看或清理分离结果（每首约两份 wav）。页面底部显示 GPU 是否可用；检测到 CUDA 时 Demucs 会自动改用 GPU，速度约快一个数量级。模型可在同页切换（htdemucs / htdemucs_ft / mdx_extra 等），对下一次分离生效。",
                     ),
                     (
                         "音高提取",
-                        "「音韵 → 音高提取」。分析窗 20–60 ms：越短越跟得上装饰音与滑音，越长越稳、适合低沉男声；浊音置信度决定曲线在哪里断开，气声多的录音可以调高；平滑去掉孤立的八度跳变；音高上下限同时作为搜索范围和纵轴范围。男声 / 女声 / 美声 / 戏曲四个预设一键配置，当前匹配的预设会高亮。音高图左上角实时显示播放头处的 Hz、最近音名与音分差。",
+                        "「拾韵 → 音高提取」。分析窗 20–60 ms：越短越跟得上装饰音与滑音，越长越稳、适合低沉男声；浊音置信度决定曲线在哪里断开，气声多的录音可以调高；平滑去掉孤立的八度跳变；音高上下限同时作为搜索范围和纵轴范围。男声 / 女声 / 美声 / 戏曲四个预设一键配置，当前匹配的预设会高亮。音高图左上角实时显示播放头处的 Hz、最近音名与音分差。平滑做 3 点中值滤波；Hann 窗减少帧边缘效应、让自相关峰更尖；八度折叠把 ×2 / ÷2 的疑似误判折回正确音区；判据帧（3/5/7/9）决定跳变比较的上下文宽度；跳变阈限（半音）在上下文中值外触发纠正，调小更积极去跳变，调大保留快速滑音。",
                     ),
                 ]
             };
@@ -376,11 +376,13 @@ impl HiFiApp {
         if !separator.cmd.contains("{model}") && separator.cmd.contains("-n htdemucs") {
             separator.cmd = separator.cmd.replace("-n htdemucs", "-n {model}");
         }
+        // Repair a truncated model name (e.g. "htdemuc") saved by an older build.
+        separator.model = separate::normalize_model(&separator.model);
         let mut pitch_params = saved.as_ref().map(|s| s.pitch).unwrap_or_default();
         pitch_params.f_min = f0_min_hz;
         pitch_params.f_max = f0_max_hz;
         engine.send(EngineCommand::SetPitch(pitch_params));
-        // One-shot CUDA probe for the Yinyun tab; torch import takes a few
+        // One-shot CUDA probe for the Shiyun tab; torch import takes a few
         // seconds, so it must never run on the UI thread.
         let (gpu_tx, gpu_rx) = mpsc::channel::<bool>();
         let sep_gpu_rx = match separate::venv_python() {
@@ -3443,6 +3445,12 @@ impl HiFiApp {
         if self.sep_job.is_some() || self.installer.is_some() {
             return;
         }
+        // Guard against a stale/truncated model name even before the first save.
+        let model = separate::normalize_model(&self.separator.model);
+        if model != self.separator.model {
+            self.separator.model = model;
+            self.mark_persist();
+        }
         if !separate::env_ready() {
             // No local Demucs yet: ask before downloading anything.
             self.install_dialog = true;
@@ -3886,32 +3894,35 @@ impl HiFiApp {
                 self.mark_persist();
             }
         });
-        ui.label(bright(&tr.t("viz_f0_min")).small());
-        let mut f0_min = self.f0_min_hz;
-        if ui
-            .add(
-                egui::Slider::new(&mut f0_min, 50.0..=100.0)
-                    .integer()
-                    .suffix(" Hz"),
-            )
-            .changed()
-        {
-            self.f0_min_hz = f0_min;
-            self.apply_pitch();
-        }
-        ui.label(bright(&tr.t("viz_f0_max")).small());
-        let mut f0_max = self.f0_max_hz;
-        if ui
-            .add(
-                egui::Slider::new(&mut f0_max, 500.0..=1600.0)
-                    .integer()
-                    .suffix(" Hz"),
-            )
-            .changed()
-        {
-            self.f0_max_hz = f0_max;
-            self.apply_pitch();
-        }
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() * 0.65).clamp(110.0, 280.0);
+            ui.label(bright(&tr.t("viz_f0_min")).small());
+            let mut f0_min = self.f0_min_hz;
+            if ui
+                .add(
+                    egui::Slider::new(&mut f0_min, 50.0..=100.0)
+                        .integer()
+                        .suffix(" Hz"),
+                )
+                .changed()
+            {
+                self.f0_min_hz = f0_min;
+                self.apply_pitch();
+            }
+            ui.label(bright(&tr.t("viz_f0_max")).small());
+            let mut f0_max = self.f0_max_hz;
+            if ui
+                .add(
+                    egui::Slider::new(&mut f0_max, 500.0..=1600.0)
+                        .integer()
+                        .suffix(" Hz"),
+                )
+                .changed()
+            {
+                self.f0_max_hz = f0_max;
+                self.apply_pitch();
+            }
+        });
 
         ui.separator();
         ui.label(bright(&tr.t("pitch_section")).strong());
@@ -3938,40 +3949,86 @@ impl HiFiApp {
                 }
             }
         });
-        ui.label(bright(&tr.t("pitch_window")).small())
-            .on_hover_text(tr.t("pitch_window_tip"));
-        let mut win_ms = self.pitch_params.window_ms;
-        if ui
-            .add(
-                egui::Slider::new(&mut win_ms, 20.0..=60.0)
-                    .integer()
-                    .suffix(" ms"),
-            )
-            .changed()
-        {
-            self.pitch_params.window_ms = win_ms;
-            self.apply_pitch();
-        }
-        ui.label(bright(&tr.t("pitch_conf")).small())
-            .on_hover_text(tr.t("pitch_conf_tip"));
-        let mut min_conf = self.pitch_params.min_conf;
-        if ui
-            .add(egui::Slider::new(&mut min_conf, 0.15..=0.60))
-            .changed()
-        {
-            self.pitch_params.min_conf = min_conf;
-            self.apply_pitch();
-        }
-        if ui
-            .checkbox(
-                &mut self.pitch_params.smooth,
-                bright(&tr.t("pitch_smooth")),
-            )
-            .on_hover_text(tr.t("pitch_smooth_tip"))
-            .changed()
-        {
-            self.apply_pitch();
-        }
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = (ui.available_width() * 0.65).clamp(110.0, 280.0);
+            ui.label(bright(&tr.t("pitch_window")).small())
+                .on_hover_text(tr.t("pitch_window_tip"));
+            let mut win_ms = self.pitch_params.window_ms;
+            if ui
+                .add(
+                    egui::Slider::new(&mut win_ms, 20.0..=60.0)
+                        .integer()
+                        .suffix(" ms"),
+                )
+                .changed()
+            {
+                self.pitch_params.window_ms = win_ms;
+                self.apply_pitch();
+            }
+            ui.label(bright(&tr.t("pitch_conf")).small())
+                .on_hover_text(tr.t("pitch_conf_tip"));
+            let mut min_conf = self.pitch_params.min_conf;
+            if ui
+                .add(egui::Slider::new(&mut min_conf, 0.15..=0.60).fixed_decimals(2))
+                .changed()
+            {
+                self.pitch_params.min_conf = min_conf;
+                self.apply_pitch();
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(
+                        &mut self.pitch_params.smooth,
+                        bright(&tr.t("pitch_smooth")),
+                    )
+                    .on_hover_text(tr.t("pitch_smooth_tip"))
+                    .changed()
+                {
+                    self.apply_pitch();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.pitch_params.fold_octaves,
+                        bright(&tr.t("pitch_fold")),
+                    )
+                    .on_hover_text(tr.t("pitch_fold_tip"))
+                    .changed()
+                {
+                    self.apply_pitch();
+                }
+                if ui
+                    .checkbox(&mut self.pitch_params.hann, bright(&tr.t("pitch_hann")))
+                    .on_hover_text(tr.t("pitch_hann_tip"))
+                    .changed()
+                {
+                    self.apply_pitch();
+                }
+            });
+            ui.label(bright(&tr.t("pitch_frames")).small())
+                .on_hover_text(tr.t("pitch_frames_tip"));
+            let mut frames = self.pitch_params.jump_frames as i32;
+            if ui
+                .add(egui::Slider::new(&mut frames, 1..=9).integer())
+                .changed()
+            {
+                self.pitch_params.jump_frames = frames.clamp(1, 9) as u8;
+                self.apply_pitch();
+            }
+            ui.label(bright(&tr.t("pitch_jump")).small())
+                .on_hover_text(tr.t("pitch_jump_tip"));
+            let mut jump = self.pitch_params.jump_semitones;
+            if ui
+                .add(
+                    egui::Slider::new(&mut jump, 2.0..=12.0)
+                        .step_by(0.5)
+                        .suffix(" st"),
+                )
+                .changed()
+            {
+                self.pitch_params.jump_semitones = jump;
+                self.apply_pitch();
+            }
+        });
     }
 
     fn draw_settings_panel(
@@ -5287,15 +5344,15 @@ impl eframe::App for HiFiApp {
                                 .stroke(stroke)
                             };
 
+                            if ui.add_sized([btn, btn], icon_btn("⏮")).clicked() {
+                                self.play_next(-1);
+                            }
                             if ui
                                 .add_sized([btn, btn], icon_btn("⏪"))
                                 .on_hover_text(tr.t("seek_back"))
                                 .clicked()
                             {
                                 self.seek_by(-10.0);
-                            }
-                            if ui.add_sized([btn, btn], icon_btn("⏮")).clicked() {
-                                self.play_next(-1);
                             }
                             let play_label = if snap.playing { "⏸" } else { "▶" };
                             if ui
@@ -5329,17 +5386,17 @@ impl eframe::App for HiFiApp {
                                 self.engine.send(EngineCommand::Stop);
                             }
                             if ui
-                                .add_sized([btn, btn], icon_btn("⏭"))
-                                .clicked()
-                            {
-                                self.play_next(1);
-                            }
-                            if ui
                                 .add_sized([btn, btn], icon_btn("⏩"))
                                 .on_hover_text(tr.t("seek_fwd"))
                                 .clicked()
                             {
                                 self.seek_by(10.0);
+                            }
+                            if ui
+                                .add_sized([btn, btn], icon_btn("⏭"))
+                                .clicked()
+                            {
+                                self.play_next(1);
                             }
                             let slow_r = ui
                                 .add_sized([btn, btn], text_btn(&tr.t("slow"), rate < 0.99))

@@ -26,6 +26,39 @@ pub const DEFAULT_CMD: &str =
     "python -m demucs.separate --two-stems=vocals -n {model} -o \"{out}\" \"{in}\"";
 pub const DEFAULT_MODEL: &str = "htdemucs";
 
+/// Models the UI offers. Used to repair a truncated/custom saved name.
+pub const KNOWN_MODELS: &[&str] = &[
+    "htdemucs",
+    "htdemucs_ft",
+    "htdemucs_6s",
+    "mdx_extra",
+    "mdx_extra_q",
+];
+
+/// Fix names like `htdemuc` (a truncated prefix from an older text field) by
+/// snapping to the shortest known model that starts with the given text.
+/// Unrelated custom names are kept so power users can still use other models.
+pub fn normalize_model(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_MODEL.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(exact) = KNOWN_MODELS.iter().find(|m| **m == lower) {
+        return (*exact).to_string();
+    }
+    let mut matches: Vec<&str> = KNOWN_MODELS
+        .iter()
+        .copied()
+        .filter(|m| m.starts_with(&lower))
+        .collect();
+    matches.sort_by_key(|m| m.len());
+    if let Some(first) = matches.first() {
+        return (*first).to_string();
+    }
+    trimmed.to_string()
+}
+
 /// Extensions we accept for cached / sidecar stems, best first.
 const AUDIO_EXTS: &[&str] = &["wav", "flac", "aiff", "mp3", "m4a", "aac"];
 
@@ -1148,6 +1181,14 @@ mod tests {
         assert!(out.contains("\"C:/music/a b.flac\""));
         assert!(out.contains("\"C:/cache x\""));
         assert!(out.contains("-n htdemucs"));
+    }
+
+    #[test]
+    fn model_names_are_repaired() {
+        assert_eq!(normalize_model("htdemuc"), "htdemucs");
+        assert_eq!(normalize_model("HTDEMUCS_FT"), "htdemucs_ft");
+        assert_eq!(normalize_model("  "), "htdemucs");
+        assert_eq!(normalize_model("my_custom_model"), "my_custom_model");
     }
 
     #[test]

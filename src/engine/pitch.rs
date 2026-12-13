@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Extraction settings shown in the "觅韵" tab. View range doubles as the
+/// Extraction settings shown in the "音韵" tab. View range doubles as the
 /// search range, which keeps soprano high notes from being read an octave low.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct PitchParams {
@@ -15,6 +15,33 @@ pub struct PitchParams {
     pub min_conf: f32,
     /// Median-filter isolated octave jumps.
     pub smooth: bool,
+    /// Largest allowed single-frame jump (semitones) before a frame is
+    /// corrected against the local median. Lower is more aggressive.
+    #[serde(default = "default_jump_semitones")]
+    pub jump_semitones: f32,
+    /// Fold near-octave errors (x2 / /2) instead of flattening them.
+    #[serde(default = "default_true_fold")]
+    pub fold_octaves: bool,
+    /// Hann-window the analysis frame before autocorrelation (fewer edge
+    /// effects, sharper peaks). Off = rectangular window.
+    #[serde(default = "default_true_fold")]
+    pub hann: bool,
+    /// Frames in the octave-jump context (odd, 3–9). Larger tolerates wider
+    /// ornaments but needs more context.
+    #[serde(default = "default_jump_frames")]
+    pub jump_frames: u8,
+}
+
+fn default_jump_frames() -> u8 {
+    5
+}
+
+fn default_jump_semitones() -> f32 {
+    6.0
+}
+
+fn default_true_fold() -> bool {
+    true
 }
 
 impl Default for PitchParams {
@@ -25,6 +52,10 @@ impl Default for PitchParams {
             window_ms: 30.0,
             min_conf: 0.25,
             smooth: true,
+            jump_semitones: default_jump_semitones(),
+            fold_octaves: true,
+            hann: true,
+            jump_frames: default_jump_frames(),
         }
     }
 }
@@ -83,12 +114,12 @@ pub fn contour_from_mono(
     for c in 0..cols {
         let start = (c * hop).min(mono.len().saturating_sub(win));
         let slice = &mono[start..start + win];
-        let (f0, c0) = estimate_f0(slice, sr, lag_min, lag_max, p.f_min, p.f_max);
+        let (f0, c0) = estimate_f0(slice, sr, lag_min, lag_max, p.f_min, p.f_max, p.hann);
         hz[c] = f0;
         conf[c] = c0;
     }
 
-    cleanup_contour(&mut hz, &mut conf, p.min_conf, p.smooth);
+    cleanup_contour(&mut hz, &mut conf, p.min_conf, p.smooth, p.jump_semitones, p.fold_octaves, p.f_min, p.f_max, p.jump_frames);
     PitchContour { cols, hz, conf }
 }
 
@@ -122,36 +153,130 @@ pub fn contour_from_stereo_overview(
             let f = start + i;
             mono[i] = (samples[f * 2] + samples[f * 2 + 1]) * 0.5;
         }
-        let (f0, c0) = estimate_f0(&mono, sr, lag_min, lag_max, p.f_min, p.f_max);
+        let (f0, c0) = estimate_f0(&mono, sr, lag_min, lag_max, p.f_min, p.f_max, p.hann);
         hz[c] = f0;
         conf[c] = c0;
     }
 
-    cleanup_contour(&mut hz, &mut conf, p.min_conf, p.smooth);
+    cleanup_contour(
+        &mut hz,
+        &mut conf,
+        p.min_conf,
+        p.smooth,
+        p.jump_semitones,
+        p.fold_octaves,
+        p.f_min,
+        p.f_max,
+        p.jump_frames,
+    );
     PitchContour { cols, hz, conf }
 }
 
-fn cleanup_contour(hz: &mut [f32], conf: &mut [f32], min_conf: f32, smooth: bool) {
-    let cols = hz.len();
-    for i in 1..cols.saturating_sub(1) {
+fn cleanup_contour(
+    hz: &mut [f32],
+    conf: &mut [f32],
+    min_conf: f32,
+    smooth: bool,
+    jump_semitones: f32,
+    fold_octaves: bool,
+    f_min: f32,
+    f_max: f32,
+    jump_frames: u8,
+) {
+    for i in 0..hz.len() {
         if conf[i] < min_conf {
+            hz[i] = 0.0;
+        }
+    }
+    if smooth {
+        median3(hz);
+    }
+    limit_jumps(
+        hz,
+        jump_semitones,
+        fold_octaves,
+        f_min,
+        f_max,
+        jump_frames,
+    );
+}
+
+/// 3-point median over voiced frames: removes single-frame noise without
+/// flattening vibrato (a wider filter would).
+fn median3(hz: &mut [f32]) {
+    let n = hz.len();
+    if n < 3 {
+        return;
+    }
+    let src = hz.to_vec();
+    for i in 1..n - 1 {
+        if src[i] <= 0.0 {
             hz[i] = 0.0;
             continue;
         }
-        if !smooth {
+        let mut v = [src[i - 1], src[i], src[i + 1]];
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // Only replace when both neighbours are voiced; otherwise keep the frame.
+        hz[i] = if v[0] > 0.0 { v[1] } else { src[i] };
+    }
+}
+
+/// Octave / fifth error guard. Compares each frame with the median of a
+/// `jump_frames`-wide context; a frame beyond `jump_semitones` is folded by an
+/// octave when that lands back inside the context, otherwise replaced by the
+/// median.
+fn limit_jumps(
+    hz: &mut [f32],
+    jump_semitones: f32,
+    fold_octaves: bool,
+    f_min: f32,
+    f_max: f32,
+    jump_frames: u8,
+) {
+    let n = hz.len();
+    if n < 3 {
+        return;
+    }
+    let limit = jump_semitones.max(0.5);
+    let frames = jump_frames.clamp(1, 9) as usize;
+    let half = frames / 2;
+    let src = hz.to_vec();
+    for i in 0..n {
+        if src[i] <= 0.0 {
+            hz[i] = 0.0;
             continue;
         }
-        let a = hz[i - 1];
-        let b = hz[i];
-        let c = hz[i + 1];
-        if a > 0.0 && c > 0.0 && b > 0.0 {
-            let mut v = [a, b, c];
-            v.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-            let med = v[1];
-            if (b - med).abs() / med.max(1.0) > 0.35 {
-                hz[i] = med;
+        let lo = i.saturating_sub(half);
+        let hi = (i + half).min(n - 1);
+        let mut vals: Vec<f32> = (lo..=hi)
+            .filter_map(|j| (src[j] > 0.0).then_some(src[j]))
+            .collect();
+        if vals.len() < 3 {
+            continue;
+        }
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med = vals[vals.len() / 2];
+        let ratio = (src[i] / med).max(med / src[i]);
+        if 12.0 * ratio.log2() <= limit {
+            continue;
+        }
+        let mut out = src[i];
+        if fold_octaves {
+            for cand in [src[i] * 2.0, src[i] * 0.5] {
+                if cand < f_min || cand > f_max {
+                    continue;
+                }
+                let r = (cand / med).max(med / cand);
+                if 12.0 * r.log2() <= limit {
+                    out = cand;
+                    break;
+                }
             }
         }
+        if out == src[i] {
+            out = med;
+        }
+        hz[i] = out;
     }
 }
 
@@ -162,6 +287,7 @@ fn estimate_f0(
     lag_max: usize,
     f_min: f32,
     f_max: f32,
+    hann: bool,
 ) -> (f32, f32) {
     let n = win.len();
     if n < lag_max + 8 {
@@ -177,11 +303,18 @@ fn estimate_f0(
         return (0.0, 0.0);
     }
 
-    // Mean-remove.
+    // Mean-remove; optionally apply a Hann window (fewer edge effects and a
+    // cleaner autocorrelation peak than a rectangular window).
     let mean = win.iter().sum::<f32>() / n as f32;
+    let denom = (n.saturating_sub(1)).max(1) as f32;
     let mut x = vec![0.0f32; n];
     for (i, &s) in win.iter().enumerate() {
-        x[i] = s - mean;
+        let w = if hann {
+            0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / denom).cos()
+        } else {
+            1.0
+        };
+        x[i] = (s - mean) * w;
     }
 
     let mut r0 = 0.0f32;
@@ -304,6 +437,28 @@ mod tests {
             (hit - target).abs() / target < 0.06,
             "expected ~{target} Hz, got {hit}"
         );
+    }
+
+    #[test]
+    fn jump_limiter_catches_octave_errors() {
+        let mut hz = vec![220.0, 220.0, 440.0, 220.0, 220.0];
+        super::limit_jumps(&mut hz, 6.0, true, 50.0, 1600.0, 5);
+        assert_eq!(hz[2], 220.0, "12 st spike should be corrected at a 6 st limit");
+
+        let mut hz2 = vec![220.0, 220.0, 440.0, 220.0, 220.0];
+        super::limit_jumps(&mut hz2, 12.0, true, 50.0, 1600.0, 5);
+        assert_eq!(hz2[2], 440.0, "a 12 st limit must keep a 12 st jump");
+
+        let mut hz3 = vec![220.0, 220.0, 440.0, 220.0, 220.0];
+        super::limit_jumps(&mut hz3, 6.0, false, 50.0, 1600.0, 5);
+        assert_eq!(hz3[2], 220.0, "without folding the outlier falls back to the median");
+    }
+
+    #[test]
+    fn smoothing_removes_single_frame_noise() {
+        let mut hz = vec![220.0, 220.0, 880.0, 220.0, 220.0];
+        super::median3(&mut hz);
+        assert_eq!(hz[2], 220.0);
     }
 
     #[test]

@@ -8,6 +8,10 @@
  * Does not call ASIOInit until hifi_asio_dsd_open / probe. The default
  * player build links the stub instead of this file.
  */
+// Windows headers define min/max macros which break std::min/std::max under MSVC.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "asio_dsd_shim.h"
 
 #include <algorithm>
@@ -136,7 +140,14 @@ static void note_max(std::atomic<long>& target, long us) {
   }
 }
 
-static inline int popcount8(uint8_t v) { return __builtin_popcount(static_cast<unsigned>(v)); }
+// Portable SWAR popcount (MinGW has __builtin_popcount, MSVC does not).
+static inline int popcount8(uint8_t v) {
+  unsigned x = static_cast<unsigned>(v);
+  x = x - ((x >> 1) & 0x55555555u);
+  x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+  x = (x + (x >> 4)) & 0x0F0F0F0Fu;
+  return static_cast<int>((x * 0x01010101u) >> 24);
+}
 
 static void write_outputs(Session* s, long index, bool consume) {
   if (!s || index < 0 || index > 1 || s->buffer_bytes <= 0 || !is_dsd_type(s->sample_type)) {
@@ -743,7 +754,7 @@ extern "C" size_t hifi_asio_dsd_ahead(void* handle) {
   }
   auto* s = static_cast<Session*>(handle);
   std::lock_guard<std::mutex> lock(s->mu);
-  const size_t n = std::min(s->ch[0].size(), s->ch[1].size());
+  const size_t n = (std::min)(s->ch[0].size(), s->ch[1].size());
   if (s->cursor >= n) {
     return 0;
   }

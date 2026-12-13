@@ -7,3 +7,5 @@
 /dist/
 *.bak
 
+
+/target-msvc/

@@ -64,6 +64,9 @@ fn main() {
             real.include(&host_pc);
         }
         real.warnings(false);
+        // MSVC on a zh-CN system reads UTF-8 source as GBK, which can swallow
+        // the closing quote of Chinese string literals. Force UTF-8 sources.
+        real.flag_if_supported("/utf-8");
         // SDK host sources use the ANSI registry API.
         real.flag("-UUNICODE");
         real.flag("-U_UNICODE");

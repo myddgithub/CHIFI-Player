@@ -51,6 +51,9 @@ pub struct Track {
     /// Metadata probe has inspected ReplayGain tags for this track.
     #[serde(default)]
     pub rg_probed: bool,
+    /// Embedded title/artist/album tags have been checked once.
+    #[serde(default)]
+    pub tags_probed: bool,
 }
 
 impl Track {
@@ -86,6 +89,7 @@ impl Track {
             rg_track_peak: None,
             rg_album_peak: None,
             rg_probed: false,
+            tags_probed: false,
         }
     }
 
@@ -153,8 +157,12 @@ impl Track {
 }
 
 fn split_artist_title(file_name: &str) -> (String, String) {
+    // A leading track number is not an artist: "01 - Wildfire" must not become
+    // artist "01". Embedded tags are preferred when present; this is the
+    // filename fallback for untagged files.
+    let cleaned = strip_track_prefix(file_name.trim());
     for sep in [" - ", " – ", " — ", "-", "－"] {
-        if let Some((a, t)) = file_name.split_once(sep) {
+        if let Some((a, t)) = cleaned.split_once(sep) {
             let a = a.trim();
             let t = t.trim();
             if !a.is_empty() && !t.is_empty() {
@@ -162,7 +170,47 @@ fn split_artist_title(file_name: &str) -> (String, String) {
             }
         }
     }
-    (String::new(), file_name.to_string())
+    (String::new(), cleaned.trim().to_string())
+}
+
+/// Drop a leading track index such as `01 - `, `1. `, `01、` or `01 `.
+/// Only strips when the number is followed by punctuation or (for a
+/// zero-padded number) whitespace, so titles like `7 Years` / `24K Magic`
+/// keep their leading number. Returns the original string when unsure.
+fn strip_track_prefix(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    let mut digits_end = 0;
+    while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+        digits_end += 1;
+    }
+    if digits_end == 0 || digits_end >= bytes.len() {
+        return name;
+    }
+    let digits = &name[..digits_end];
+    let zero_padded = digits.len() > 1 && digits.starts_with('0');
+    let mut start = digits_end;
+    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    if start >= bytes.len() {
+        return name;
+    }
+    let first = name[start..].chars().next().unwrap();
+    let punctuation = matches!(first, '.' | ')' | ']' | '_' | '-' | '–' | '—' | '－' | '、');
+    if punctuation {
+        start += first.len_utf8();
+        while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+            start += 1;
+        }
+        if start >= bytes.len() {
+            return name;
+        }
+        return &name[start..];
+    }
+    if start > digits_end && zero_padded {
+        return &name[start..];
+    }
+    name
 }
 
 fn os_to_string(s: Option<&OsStr>) -> String {
@@ -335,6 +383,7 @@ impl Library {
                 rg_track_peak: None,
                 rg_album_peak: None,
                 rg_probed: true,
+                tags_probed: true,
             });
             new_idxs.push(self.tracks.len() - 1);
             n += 1;
@@ -647,6 +696,14 @@ fn track_ord(a: &Track, b: &Track) -> std::cmp::Ordering {
             (Some(x), Some(y)) => x.cmp(&y),
             _ => std::cmp::Ordering::Equal,
         })
+        // Within a folder, keep the album's filename track order. Embedded
+        // tags are applied later asynchronously; sorting by artist/title would
+        // scramble a compilation or an album whose titles are arbitrary.
+        .then_with(|| {
+            let af = a.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            let bf = b.path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            natural_cmp(af, bf)
+        })
         .then_with(|| natural_cmp(&a.artist, &b.artist))
         .then_with(|| natural_cmp(&a.title, &b.title))
         .then_with(|| a.path.cmp(&b.path))
@@ -808,5 +865,44 @@ mod tests {
         // Track 10 must sort after track 2, and stereo before multichannel.
         assert!(sacd_pos(Path::new("X.iso|SACD|0|2")) < sacd_pos(Path::new("X.iso|SACD|0|10")));
         assert!(sacd_pos(Path::new("X.iso|SACD|0|10")) < sacd_pos(Path::new("X.iso|SACD|1|1")));
+    }
+
+    #[test]
+    fn filename_track_prefix_is_not_an_artist() {
+        assert_eq!(split_artist_title("01 - Wildfire"), ("".into(), "Wildfire".into()));
+        assert_eq!(split_artist_title("1-Paper Airplane"), ("".into(), "Paper Airplane".into()));
+        assert_eq!(split_artist_title("05-Soldiers"), ("".into(), "Soldiers".into()));
+        assert_eq!(split_artist_title("01. Song Title"), ("".into(), "Song Title".into()));
+        assert_eq!(split_artist_title("7 Years"), ("".into(), "7 Years".into()));
+        assert_eq!(split_artist_title("24K Magic"), ("".into(), "24K Magic".into()));
+    }
+
+    #[test]
+    fn artist_title_filename_separator_still_works() {
+        assert_eq!(
+            split_artist_title("John Mayer - Wildfire"),
+            ("John Mayer".into(), "Wildfire".into())
+        );
+        assert_eq!(
+            split_artist_title("01 - John Mayer - Wildfire"),
+            ("John Mayer".into(), "Wildfire".into())
+        );
+    }
+
+    #[test]
+    fn sort_keeps_filename_order_after_tag_titles_arrive() {
+        let mut a = Track::from_path(PathBuf::from("D:/a/01 - Zeta.flac"));
+        a.title = "Zeta".into();
+        a.artist = "Same Artist".into();
+        a.folder = "D:/a".into();
+        let mut b = Track::from_path(PathBuf::from("D:/a/02 - Alpha.flac"));
+        b.title = "Alpha".into();
+        b.artist = "Same Artist".into();
+        b.folder = "D:/a".into();
+        let mut lib = Library::default();
+        lib.tracks = vec![b, a];
+        lib.sort_tracks();
+        assert_eq!(lib.tracks[0].title, "Zeta");
+        assert_eq!(lib.tracks[1].title, "Alpha");
     }
 }

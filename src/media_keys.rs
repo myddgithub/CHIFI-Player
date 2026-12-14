@@ -105,9 +105,26 @@ mod imp {
             let title_key = format!("{title}|{artist}|{album}");
             if title_key != self.last_title {
                 self.last_title = title_key;
-                let cover_url = cover.and_then(|p| {
-                    let abs = p.canonicalize().ok().unwrap_or_else(|| p.to_path_buf());
-                    Some(format!("file://{}", abs.to_string_lossy().replace('\\', "/")))
+                // This runs on the UI thread whenever the title changes (every
+                // CUE track). Souvlaki's Windows backend calls
+                // GetFileFromPathAsync(...).get() synchronously for file://
+                // artwork, so handing it a cover on a network/removable share
+                // freezes the window while audio keeps playing. Drop artwork
+                // for remote paths instead of stalling.
+                #[cfg(target_os = "windows")]
+                let cover = match cover {
+                    Some(p) if !is_remote_path(p) => Some(p),
+                    _ => None,
+                };
+                let cover_url = cover.map(|p| {
+                    let abs = if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        std::env::current_dir()
+                            .map(|d| d.join(p))
+                            .unwrap_or_else(|_| p.to_path_buf())
+                    };
+                    format!("file://{}", abs.to_string_lossy().replace('\\', "/"))
                 });
                 let cover_ref = cover_url.as_deref();
                 let _ = controls.set_metadata(MediaMetadata {
@@ -139,6 +156,25 @@ mod imp {
                 let _ = controls.set_playback(playback);
             }
         }
+    }
+
+    /// True for UNC paths and mapped network drives. Uses only the drive letter
+    /// (GetDriveTypeW), not a stat on the share itself.
+    #[cfg(target_os = "windows")]
+    fn is_remote_path(path: &std::path::Path) -> bool {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+        let s = path.to_string_lossy();
+        if s.starts_with(r"\\") {
+            return true;
+        }
+        let b = s.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            let root = [b[0] as u16, b':' as u16, b'\\' as u16, 0];
+            // DRIVE_REMOTE = 4.
+            return unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == 4;
+        }
+        false
     }
 
     fn map_event(event: MediaControlEvent) -> Option<MediaCmd> {

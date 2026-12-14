@@ -8,10 +8,11 @@ use symphonia::core::audio::{AudioBufferRef, Signal};
 use symphonia::core::codecs::{Decoder, DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::formats::FormatReader;
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{MetadataOptions, StandardTagKey, Value};
 use symphonia::core::probe::Hint;
+use symphonia::core::units::TimeBase;
 
 pub struct DecodedTrack {
     pub sample_rate: u32,
@@ -22,13 +23,19 @@ pub struct DecodedTrack {
     pub duration_secs: f64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ProbeInfo {
     pub duration_secs: f64,
     pub sample_rate: u32,
     pub channels: u8,
     /// Bits per sample when known (1 = DSD, 16/24/32 = PCM). 0 = unknown.
     pub bit_depth: u8,
+    /// Embedded title / artist / album / genre when the file has tags.
+    /// Empty means "not present"; callers keep their filename-derived fallback.
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub genre: String,
     /// ReplayGain track gain in dB (None = tag absent).
     pub rg_track_gain_db: Option<f32>,
     pub rg_album_gain_db: Option<f32>,
@@ -36,6 +43,8 @@ pub struct ProbeInfo {
     pub rg_album_peak: Option<f32>,
     /// True once metadata was inspected (even if no RG tags).
     pub rg_probed: bool,
+    /// True when the embedded title/artist/album tags were parsed.
+    pub tags_probed: bool,
 }
 
 /// Fold an arbitrary channel layout down to stereo.
@@ -200,6 +209,33 @@ pub fn decode_pcm_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
     })
 }
 
+/// Turn already-decoded stereo planar samples into the final interleaved track.
+/// Used by DSD→PCM when the optional WAV cache cannot be written.
+pub fn decode_stereo_planes(
+    left: &[f32],
+    right: &[f32],
+    src_sr: u32,
+    target_sr: u32,
+) -> Result<DecodedTrack> {
+    let (left, right, out_sr) = if src_sr != target_sr {
+        resample_stereo(left, right, src_sr, target_sr)?
+    } else {
+        (left.to_vec(), right.to_vec(), src_sr)
+    };
+    let n = left.len().min(right.len());
+    let mut interleaved = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        interleaved.push(left[i]);
+        interleaved.push(right[i]);
+    }
+    Ok(DecodedTrack {
+        sample_rate: out_sr,
+        channels: 2,
+        duration_secs: n as f64 / out_sr.max(1) as f64,
+        samples: interleaved,
+    })
+}
+
 fn append_buffer(ch_bufs: &mut [Vec<f32>], buf: &AudioBufferRef<'_>) {
     match buf {
         AudioBufferRef::F32(b) => copy_planes(ch_bufs, b),
@@ -283,7 +319,9 @@ pub struct PcmStream {
     format: Box<dyn FormatReader>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
+    src_sr: u32,
     dst_sr: u32,
+    time_base: Option<TimeBase>,
     channels: usize,
     resampler: Option<FftFixedIn<f32>>,
     pend_l: Vec<f32>,
@@ -331,6 +369,7 @@ impl PcmStream {
             .sample_rate
             .ok_or_else(|| anyhow!("missing sample rate"))?;
         let dst_sr = if target_sr == 0 { src_sr } else { target_sr };
+        let time_base = track.codec_params.time_base;
         let channels = track
             .codec_params
             .channels
@@ -352,7 +391,9 @@ impl PcmStream {
             format,
             decoder,
             track_id: track.id,
+            src_sr,
             dst_sr,
+            time_base,
             channels,
             resampler,
             pend_l: Vec::new(),
@@ -376,6 +417,67 @@ impl PcmStream {
 
     pub fn is_eof(&self) -> bool {
         self.eof_out
+    }
+
+    /// Seek the source stream and discard any small pre-roll so the next
+    /// `pull()` starts at the requested time. Returns the actual seek time.
+    /// This is what makes CUE/next-track jumps fast instead of decoding and
+    /// playing every intervening sample.
+    pub fn seek(&mut self, secs: f64) -> Result<f64> {
+        let secs = secs.max(0.0);
+        let time = symphonia::core::units::Time::new(secs.trunc() as u64, secs.fract());
+        let seeked = self.format.seek(
+            SeekMode::Accurate,
+            SeekTo::Time {
+                time,
+                track_id: Some(self.track_id),
+            },
+        )?;
+        self.decoder.reset();
+        self.pend_l.clear();
+        self.pend_r.clear();
+        self.res_pend.clear();
+        self.error = None;
+        self.io_retries = 0;
+        self.eof_src = false;
+        self.eof_out = false;
+        if self.resampler.is_some() {
+            self.resampler = Some(
+                FftFixedIn::<f32>::new(
+                    self.src_sr as usize,
+                    self.dst_sr as usize,
+                    1024,
+                    2,
+                    2,
+                )
+                .context("resample after seek")?,
+            );
+        }
+        let actual_secs = if let Some(tb) = self.time_base {
+            let t = tb.calc_time(seeked.actual_ts);
+            t.seconds as f64 + t.frac
+        } else {
+            seeked.actual_ts as f64 / self.src_sr.max(1) as f64
+        };
+        // Accurate seeks may land slightly before the requested point. Drop
+        // that pre-roll here so the audible start is exact.
+        let mut pos_secs = actual_secs;
+        let mut skip =
+            ((secs - actual_secs).max(0.0) * self.dst_sr as f64).round() as usize;
+        while skip > 0 {
+            let take = skip.min(8192);
+            let chunk = self.pull(take)?;
+            if chunk.is_empty() {
+                break;
+            }
+            let consumed = chunk.len() / 2;
+            if consumed == 0 {
+                break;
+            }
+            pos_secs += consumed as f64 / self.dst_sr as f64;
+            skip = skip.saturating_sub(consumed);
+        }
+        Ok(pos_secs)
     }
 
     /// Interleaved stereo, at most `max_frames` frames. Empty means EOF.
@@ -628,14 +730,14 @@ pub fn probe_info(path: &Path) -> Option<ProbeInfo> {
     let mut rg = RgScratch::default();
     if let Some(meta) = probed.metadata.get() {
         if let Some(rev) = meta.current() {
-            ingest_rg_tags(rev.tags(), &mut rg);
+            ingest_tags(rev.tags(), &mut rg);
         }
     }
     {
         let mut md = probed.format.metadata();
         let _ = md.skip_to_latest();
         if let Some(rev) = md.current() {
-            ingest_rg_tags(rev.tags(), &mut rg);
+            ingest_tags(rev.tags(), &mut rg);
         }
     }
     let track = probed
@@ -670,11 +772,16 @@ pub fn probe_info(path: &Path) -> Option<ProbeInfo> {
         sample_rate: sr_u32,
         channels,
         bit_depth,
+        title: rg.title.clone(),
+        artist: rg.artist(),
+        album: rg.album.clone(),
+        genre: rg.genre.clone(),
         rg_track_gain_db: rg.track_gain,
         rg_album_gain_db: rg.album_gain,
         rg_track_peak: rg.track_peak,
         rg_album_peak: rg.album_peak,
         rg_probed: true,
+        tags_probed: true,
     })
 }
 
@@ -684,6 +791,12 @@ struct RgScratch {
     album_gain: Option<f32>,
     track_peak: Option<f32>,
     album_peak: Option<f32>,
+    title: String,
+    artist: String,
+    album_artist: String,
+    performer: String,
+    album: String,
+    genre: String,
 }
 
 impl RgScratch {
@@ -692,12 +805,55 @@ impl RgScratch {
             || self.album_gain.is_some()
             || self.track_peak.is_some()
             || self.album_peak.is_some()
+            || !self.title.is_empty()
+            || !self.artist.is_empty()
+            || !self.album.is_empty()
+    }
+
+    fn artist(&self) -> String {
+        if !self.artist.is_empty() {
+            self.artist.clone()
+        } else if !self.album_artist.is_empty() {
+            self.album_artist.clone()
+        } else {
+            self.performer.clone()
+        }
     }
 }
 
-fn ingest_rg_tags(tags: &[symphonia::core::meta::Tag], rg: &mut RgScratch) {
+fn set_tag(slot: &mut String, value: &Value) {
+    if !slot.is_empty() {
+        return;
+    }
+    let text = match value {
+        Value::String(s) => s.trim().to_string(),
+        Value::SignedInt(n) => n.to_string(),
+        Value::UnsignedInt(n) => n.to_string(),
+        Value::Float(n) => n.to_string(),
+        _ => return,
+    };
+    // A tag with only replacement characters / question marks is worse than the
+    // filename fallback (bad legacy encodings). Leave the slot empty instead.
+    if text.is_empty()
+        || text.contains('\u{fffd}')
+        || text.chars().all(|c| c == '?' || c.is_whitespace())
+    {
+        return;
+    }
+    *slot = text;
+}
+
+fn ingest_tags(tags: &[symphonia::core::meta::Tag], rg: &mut RgScratch) {
     for tag in tags {
         match tag.std_key {
+            Some(StandardTagKey::TrackTitle) => set_tag(&mut rg.title, &tag.value),
+            Some(StandardTagKey::Artist) => set_tag(&mut rg.artist, &tag.value),
+            Some(StandardTagKey::AlbumArtist) => {
+                set_tag(&mut rg.album_artist, &tag.value)
+            }
+            Some(StandardTagKey::Performer) => set_tag(&mut rg.performer, &tag.value),
+            Some(StandardTagKey::Album) => set_tag(&mut rg.album, &tag.value),
+            Some(StandardTagKey::Genre) => set_tag(&mut rg.genre, &tag.value),
             Some(StandardTagKey::ReplayGainTrackGain) => {
                 rg.track_gain = parse_rg_number(&tag.value);
             }
@@ -720,6 +876,18 @@ fn ingest_rg_tags(tags: &[symphonia::core::meta::Tag], rg: &mut RgScratch) {
                     rg.track_peak = parse_rg_number(&tag.value);
                 } else if key.contains("replaygain_album_peak") {
                     rg.album_peak = parse_rg_number(&tag.value);
+                } else if key == "title" {
+                    set_tag(&mut rg.title, &tag.value);
+                } else if key == "artist" {
+                    set_tag(&mut rg.artist, &tag.value);
+                } else if key == "albumartist" || key == "album_artist" || key == "album artist" {
+                    set_tag(&mut rg.album_artist, &tag.value);
+                } else if key == "performer" {
+                    set_tag(&mut rg.performer, &tag.value);
+                } else if key == "album" {
+                    set_tag(&mut rg.album, &tag.value);
+                } else if key == "genre" {
+                    set_tag(&mut rg.genre, &tag.value);
                 }
             }
         }
@@ -759,8 +927,11 @@ fn probe_dsd_info(path: &Path) -> Option<ProbeInfo> {
     let mut f = File::open(path).ok()?;
     let mut magic = [0u8; 4];
     f.read_exact(&mut magic).ok()?;
+    if &magic == b"FRM8" {
+        return probe_dff_info(path);
+    }
     if &magic != b"DSD " {
-        return None; // DFF etc. filled after play
+        return None;
     }
     f.seek(SeekFrom::Start(56)).ok()?;
     let mut buf = [0u8; 16];
@@ -773,20 +944,182 @@ fn probe_dsd_info(path: &Path) -> Option<ProbeInfo> {
     }
     let secs = sample_count / sample_rate;
     if secs.is_finite() && secs > 0.0 {
+        // DSF stores an ID3v2 chunk at the file offset in the DSD header.
+        let tags = read_dsf_id3_tags(path);
+        let artist = tags.artist();
         Some(ProbeInfo {
             duration_secs: secs,
             sample_rate: sample_rate_u32,
             channels: 2,
             bit_depth: 1, // DSD 1-bit
-            rg_track_gain_db: None,
-            rg_album_gain_db: None,
-            rg_track_peak: None,
-            rg_album_peak: None,
-            rg_probed: true, // DSD typically has no RG tags
+            title: tags.title,
+            artist,
+            album: tags.album,
+            genre: tags.genre,
+            rg_track_gain_db: tags.track_gain,
+            rg_album_gain_db: tags.album_gain,
+            rg_track_peak: tags.track_peak,
+            rg_album_peak: tags.album_peak,
+            rg_probed: true,
+            tags_probed: true,
         })
     } else {
         None
     }
+}
+
+/// Parse the ID3v2 metadata chunk a DSF file points to (offset @ byte 20).
+fn read_dsf_id3_tags(path: &Path) -> RgScratch {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut tags = RgScratch::default();
+    let Ok(mut f) = File::open(path) else {
+        return tags;
+    };
+    let mut header = [0u8; 28];
+    if f.read_exact(&mut header).is_err() || &header[0..4] != b"DSD " {
+        return tags;
+    }
+    let meta_ptr = u64::from_le_bytes(header[20..28].try_into().unwrap());
+    if meta_ptr == 0 {
+        return tags;
+    }
+    if f.seek(SeekFrom::Start(meta_ptr)).is_err() {
+        return tags;
+    }
+    let mut id3_header = [0u8; 10];
+    if f.read_exact(&mut id3_header).is_err() || &id3_header[0..3] != b"ID3" {
+        return tags;
+    }
+    let size = ((id3_header[6] as usize & 0x7f) << 21)
+        | ((id3_header[7] as usize & 0x7f) << 14)
+        | ((id3_header[8] as usize & 0x7f) << 7)
+        | (id3_header[9] as usize & 0x7f);
+    // Cover art can live in the tag; cap the read so a malformed size cannot
+    // allocate an unbounded buffer.
+    if size == 0 || size > 32 * 1024 * 1024 {
+        return tags;
+    }
+    if f.seek(SeekFrom::Start(meta_ptr)).is_err() {
+        return tags;
+    }
+    let mut raw = vec![0u8; 10 + size];
+    if f.read_exact(&mut raw).is_err() {
+        return tags;
+    }
+    let cursor = std::io::Cursor::new(raw);
+    let mut stream = MediaSourceStream::new(Box::new(cursor), Default::default());
+    let mut builder = symphonia::core::meta::MetadataBuilder::new();
+    if symphonia_metadata::id3v2::read_id3v2(&mut stream, &mut builder).is_ok() {
+        let revision = builder.metadata();
+        ingest_tags(revision.tags(), &mut tags);
+    }
+    tags
+}
+
+/// DSDIFF (`.dff`) header probe: duration (uncompressed DSD only), rate, channel
+/// count and the optional top-level `ID3 ` chunk used by many tagging tools.
+fn probe_dff_info(path: &Path) -> Option<ProbeInfo> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path).ok()?;
+    let mut head = [0u8; 16];
+    f.read_exact(&mut head).ok()?;
+    if &head[0..4] != b"FRM8" || &head[12..16] != b"DSD " {
+        return None;
+    }
+    let form_size = u64::from_be_bytes(head[4..12].try_into().ok()?);
+    let form_end = 12u64.saturating_add(form_size);
+    let mut pos: u64 = 16;
+    let mut rate: Option<u32> = None;
+    let mut channels: Option<u8> = None;
+    let mut compression: Option<[u8; 4]> = None;
+    let mut data_len: u64 = 0;
+    let mut tags = RgScratch::default();
+    while pos + 12 <= form_end {
+        if f.seek(SeekFrom::Start(pos)).is_err() {
+            break;
+        }
+        let mut chunk = [0u8; 12];
+        if f.read_exact(&mut chunk).is_err() {
+            break;
+        }
+        let id = &chunk[0..4];
+        let size = u64::from_be_bytes(chunk[4..12].try_into().ok()?);
+        if size > form_end.saturating_sub(pos).saturating_sub(12) {
+            break;
+        }
+        if id == b"PROP" && size <= 1 << 20 {
+            let mut body = vec![0u8; size as usize];
+            if f.read_exact(&mut body).is_err() {
+                break;
+            }
+            if body.len() >= 4 && &body[0..4] == b"SND " {
+                let mut ip = 4usize;
+                while ip + 12 <= body.len() {
+                    let iid = &body[ip..ip + 4];
+                    let isz = u64::from_be_bytes(body[ip + 4..ip + 12].try_into().ok()?)
+                        as usize;
+                    let start = ip + 12;
+                    let end = start.saturating_add(isz).min(body.len());
+                    if end <= start {
+                        break;
+                    }
+                    let data = &body[start..end];
+                    if iid == b"FS  " && data.len() >= 4 {
+                        rate = Some(u32::from_be_bytes(data[0..4].try_into().ok()?));
+                    } else if iid == b"CHNL" && data.len() >= 2 {
+                        channels = Some(u16::from_be_bytes(data[0..2].try_into().ok()?) as u8);
+                    } else if iid == b"CMPR" && data.len() >= 4 {
+                        compression = Some(data[0..4].try_into().ok()?);
+                    }
+                    ip = end.saturating_add(isz & 1);
+                }
+            }
+        } else if id == b"DSD " {
+            data_len = size;
+        } else if id == b"ID3 " && size > 10 && size <= 32 * 1024 * 1024 {
+            let mut raw = vec![0u8; size as usize];
+            if f.read_exact(&mut raw).is_ok() {
+                let cursor = std::io::Cursor::new(raw);
+                let mut stream = MediaSourceStream::new(Box::new(cursor), Default::default());
+                let mut builder = symphonia::core::meta::MetadataBuilder::new();
+                if symphonia_metadata::id3v2::read_id3v2(&mut stream, &mut builder).is_ok() {
+                    let revision = builder.metadata();
+                    ingest_tags(revision.tags(), &mut tags);
+                }
+            }
+        }
+        pos = pos
+            .saturating_add(12)
+            .saturating_add(size)
+            .saturating_add(size & 1);
+    }
+    let rate = rate?;
+    if rate == 0 {
+        return None;
+    }
+    let channels = channels.unwrap_or(2).max(1);
+    let seconds = if compression.unwrap_or(*b"DSD ") == *b"DSD " && data_len > 0 {
+        (data_len as f64 / channels as f64) * 8.0 / rate as f64
+    } else {
+        0.0
+    };
+    let artist = tags.artist();
+    Some(ProbeInfo {
+        duration_secs: seconds,
+        sample_rate: rate,
+        channels,
+        bit_depth: 1,
+        title: tags.title,
+        artist,
+        album: tags.album,
+        genre: tags.genre,
+        rg_track_gain_db: tags.track_gain,
+        rg_album_gain_db: tags.album_gain,
+        rg_track_peak: tags.track_peak,
+        rg_album_peak: tags.album_peak,
+        rg_probed: true,
+        tags_probed: true,
+    })
 }
 
 #[cfg(test)]
@@ -825,6 +1158,80 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn stream_seek_lands_at_the_requested_sample() {
+        let dir = std::env::temp_dir().join(format!(
+            "chifi-seek-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seek.wav");
+        write_tone_wav(&path, 8_000, 32_000);
+        let full = decode_file(&path, 8_000).expect("full decode");
+        let mut stream = PcmStream::open(&path, 8_000).expect("stream");
+        let actual = stream.seek(1.5).expect("seek");
+        assert!((actual - 1.5).abs() < 0.05, "actual={actual}");
+        let mut got = Vec::new();
+        while got.len() < 128 {
+            let chunk = stream.pull(32).expect("pull after seek");
+            if chunk.is_empty() {
+                break;
+            }
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got.len(), 128);
+        let expected = &full.samples[12_000 * 2..12_000 * 2 + 128];
+        for (a, b) in got.iter().zip(expected) {
+            assert!((a - b).abs() < 1e-3, "seek sample mismatch: {a} vs {b}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_seek_with_resampler_produces_audio() {
+        let dir = std::env::temp_dir().join(format!(
+            "chifi-seek-resample-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seek-resample.wav");
+        write_tone_wav(&path, 44_100, 44_100 * 3);
+        let mut stream = PcmStream::open(&path, 48_000).expect("stream");
+        let actual = stream.seek(1.0).expect("seek with resampler");
+        assert!((actual - 1.0).abs() < 0.1, "actual={actual}");
+        let got = stream.pull(256).expect("pull after resampled seek");
+        assert_eq!(got.len(), 512);
+        let rms = (got.iter().map(|v| v * v).sum::<f32>() / got.len() as f32).sqrt();
+        assert!(rms > 0.01, "silence after resampled seek: rms={rms}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_flac_seek_smoke() {
+        let Ok(p) = std::env::var("CHIFI_FLAC_SEEK_TEST") else {
+            return;
+        };
+        let mut stream = PcmStream::open(std::path::Path::new(&p), 48_000).expect("open");
+        let started = std::time::Instant::now();
+        let actual = stream.seek(700.0).expect("FLAC seek");
+        let chunk = stream.pull(2048).expect("pull after FLAC seek");
+        eprintln!(
+            "FLAC seek -> {actual:.2}s in {:.2}s, {} samples",
+            started.elapsed().as_secs_f64(),
+            chunk.len()
+        );
+        assert!(!chunk.is_empty());
+    }
+
     fn write_tone_wav(path: &std::path::Path, sr: u32, frames: u32) {
         let mut body = Vec::with_capacity(frames as usize * 4);
         for i in 0..frames {
@@ -848,6 +1255,133 @@ mod tests {
         wav.extend_from_slice(&data_len.to_le_bytes());
         wav.extend_from_slice(&body);
         std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn dsf_id3_tags_replace_filename_fallback() {
+        fn text_frame(id: &[u8; 4], text: &str) -> Vec<u8> {
+            let mut body = vec![0u8]; // ISO-8859-1
+            body.extend_from_slice(text.as_bytes());
+            body.push(0);
+            let mut frame = Vec::new();
+            frame.extend_from_slice(id);
+            frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&[0, 0]);
+            frame.extend_from_slice(&body);
+            frame
+        }
+        let mut frames = Vec::new();
+        frames.extend(text_frame(b"TIT2", "Satin Doll"));
+        frames.extend(text_frame(b"TPE1", "Dewey Redman"));
+        frames.extend(text_frame(b"TALB", "Venus Sampler"));
+        let size = frames.len();
+        let mut id3 = vec![b'I', b'D', b'3', 3, 0, 0];
+        id3.extend_from_slice(&[
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]);
+        id3.extend_from_slice(&frames);
+
+        let mut dsf = Vec::new();
+        let meta_ptr = 28u64;
+        dsf.extend_from_slice(b"DSD ");
+        dsf.extend_from_slice(&28u64.to_le_bytes());
+        dsf.extend_from_slice(&(meta_ptr + id3.len() as u64).to_le_bytes());
+        dsf.extend_from_slice(&meta_ptr.to_le_bytes());
+        dsf.extend_from_slice(&id3);
+
+        let dir = std::env::temp_dir().join(format!(
+            "chifi-dsf-id3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tag-test.dsf");
+        std::fs::write(&path, &dsf).unwrap();
+        let tags = read_dsf_id3_tags(&path);
+        assert_eq!(tags.title, "Satin Doll");
+        assert_eq!(tags.artist(), "Dewey Redman");
+        assert_eq!(tags.album, "Venus Sampler");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dff_id3_tags_and_uncompressed_duration() {
+        fn push_chunk(out: &mut Vec<u8>, id: &[u8; 4], body: &[u8]) {
+            out.extend_from_slice(id);
+            out.extend_from_slice(&(body.len() as u64).to_be_bytes());
+            out.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                out.push(0);
+            }
+        }
+        fn text_frame(id: &[u8; 4], text: &str) -> Vec<u8> {
+            let mut body = vec![0u8];
+            body.extend_from_slice(text.as_bytes());
+            body.push(0);
+            let mut frame = Vec::new();
+            frame.extend_from_slice(id);
+            frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&[0, 0]);
+            frame.extend_from_slice(&body);
+            frame
+        }
+        let mut frames = Vec::new();
+        frames.extend(text_frame(b"TIT2", "Satin Doll"));
+        frames.extend(text_frame(b"TPE1", "Dewey Redman"));
+        let mut id3 = vec![b'I', b'D', b'3', 3, 0, 0];
+        id3.extend_from_slice(&[
+            ((frames.len() >> 21) & 0x7f) as u8,
+            ((frames.len() >> 14) & 0x7f) as u8,
+            ((frames.len() >> 7) & 0x7f) as u8,
+            (frames.len() & 0x7f) as u8,
+        ]);
+        id3.extend_from_slice(&frames);
+
+        let mut prop_body = b"SND ".to_vec();
+        push_chunk(&mut prop_body, b"FS  ", &2_822_400u32.to_be_bytes());
+        push_chunk(
+            &mut prop_body,
+            b"CHNL",
+            &[0x00, 0x02, b'S', b'L', b'F', b'T', b'S', b'R', b'G', b'T'],
+        );
+        push_chunk(&mut prop_body, b"CMPR", b"DSD \x0enot compressed");
+        let mut dff = Vec::new();
+        dff.extend_from_slice(b"FRM8");
+        dff.extend_from_slice(&0u64.to_be_bytes());
+        dff.extend_from_slice(b"DSD ");
+        push_chunk(&mut dff, b"FVER", &[0x01, 0x05, 0x00, 0x00]);
+        push_chunk(&mut dff, b"PROP", &prop_body);
+        push_chunk(&mut dff, b"DSD ", &[0u8; 8]);
+        push_chunk(&mut dff, b"ID3 ", &id3);
+        let form_size = (dff.len() - 12) as u64;
+        dff[4..12].copy_from_slice(&form_size.to_be_bytes());
+
+        let dir = std::env::temp_dir().join(format!(
+            "chifi-dff-id3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tag-test.dff");
+        std::fs::write(&path, &dff).unwrap();
+        let info = probe_dsd_info(&path).expect("dff probe");
+        assert_eq!(info.title, "Satin Doll");
+        assert_eq!(info.artist, "Dewey Redman");
+        assert_eq!(info.sample_rate, 2_822_400);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.bit_depth, 1);
+        let expected = (8.0 / 2.0) * 8.0 / 2_822_400.0;
+        assert!((info.duration_secs - expected).abs() < 1e-12);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

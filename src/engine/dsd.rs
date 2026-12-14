@@ -13,7 +13,8 @@ use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Serialize DSD→WAV converts so a background prime and LoadAndPlay cannot
 /// race-write the same mid cache file.
@@ -140,7 +141,65 @@ pub fn list_sacd_tracks(iso: &Path) -> Result<Vec<SacdTrackInfo>> {
 }
 
 fn cache_root() -> PathBuf {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(select_cache_root).clone()
+}
+
+/// The temp dir is normally ideal, but some launchers/sandboxes make it
+/// read-only for the player process. Test actual writes and fall back to the
+/// app data directory, then next to the executable (inside the project when
+/// running from a sandboxed local build), then the working directory.
+fn select_cache_root() -> PathBuf {
+    let mut candidates = Vec::new();
+    candidates.push(std::env::temp_dir().join("hifi_player_dsd_pcm"));
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        candidates.push(PathBuf::from(appdata).join("HiFiPlayer").join("dsd_pcm"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("HiFiPlayer").join("dsd_pcm"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("hifi_player_dsd_pcm"));
+        }
+    }
+    if let Ok(dir) = std::env::current_dir() {
+        candidates.push(dir.join("hifi_player_dsd_pcm"));
+    }
+    for dir in &candidates {
+        if cache_dir_writable(dir) {
+            return dir.clone();
+        }
+    }
+    // Keep the original location as the diagnostic fallback.
     std::env::temp_dir().join("hifi_player_dsd_pcm")
+}
+
+fn cache_dir_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!(
+        ".write-check-{}-{}",
+        std::process::id(),
+        stamp
+    ));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 fn path_key(path: &Path) -> u64 {
@@ -365,8 +424,40 @@ fn decode_sacd_track(
     }
 
     let pcm_sr = 88_200u32;
-    write_wav_f32_stereo(&wav, pcm_sr, &left, &right)?;
-    decoder::decode_pcm_file(&wav, target_sr)
+    // The cache is only an optimization: this decoded stereo PCM is already in
+    // memory. If the cache directory is not writable (sandbox / full disk),
+    // continue in memory instead of failing playback with "拒绝访问".
+    if let Err(e) = write_wav_f32_stereo(&wav, pcm_sr, &left, &right) {
+        crate::engine::log_line(&format!(
+            "DSD PCM cache write failed: {e:#}; continuing in memory"
+        ));
+        return decoder::decode_stereo_planes(&left, &right, pcm_sr, target_sr);
+    }
+    match decoder::decode_pcm_file(&wav, target_sr) {
+        Ok(track) => Ok(track),
+        Err(e) => {
+            crate::engine::log_line(&format!(
+                "DSD PCM cache read failed: {e:#}; using memory"
+            ));
+            decoder::decode_stereo_planes(&left, &right, pcm_sr, target_sr)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn decode_real_dsd_smoke() {
+        let Ok(path) = std::env::var("CHIFI_DSD_DECODE_TEST") else {
+            return;
+        };
+        let decoded = decode_dsd_or_sacd(Path::new(&path), 48_000).expect("DSD decode");
+        assert_eq!(decoded.sample_rate, 48_000);
+        assert!(decoded.samples.len() > 1_000);
+    }
 }
 
 fn s24_sample(b: &[u8]) -> f32 {

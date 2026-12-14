@@ -14,6 +14,8 @@ pub struct CueTrack {
     pub start_secs: f64,
     /// Start of the next track on the same file. `None` plays through to the file end.
     pub end_secs: Option<f64>,
+    /// Per-cue-track favorite rating (0–5). Not a library row.
+    pub rating: u8,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,6 +25,13 @@ pub struct CueSheet {
     pub performer: String,
     pub tracks: Vec<CueTrack>,
     pub missing: usize,
+    /// Path of the loaded `.cue`; used as the stable key for cue ratings.
+    pub path: Option<PathBuf>,
+}
+
+/// Stable per-track key for the cue-rating map in AppState.
+pub fn rating_key(cue_path: &Path, track: &CueTrack) -> String {
+    format!("{}#{}", m3u::path_key(cue_path), track.number)
 }
 
 pub fn is_cue(path: &Path) -> bool {
@@ -48,8 +57,51 @@ pub fn load(path: &Path) -> Result<CueSheet, String> {
     if sheet.album.is_empty() {
         sheet.album = sheet.name.clone();
     }
+    sheet.path = Some(path.to_path_buf());
     sheet.missing = sheet.tracks.iter().filter(|t| !t.audio.is_file()).count();
     Ok(sheet)
+}
+
+/// Find a `.cue` beside `audio` that splits this single audio file into
+/// several tracks (an image + CUE album). Cues that only reference one track
+/// of an already-split album are ignored. A cue with the same file stem wins.
+pub fn find_for_audio(audio: &Path) -> Option<PathBuf> {
+    let dir = audio.parent()?;
+    let audio_stem = audio
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase());
+    let mut cues: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_cue(path))
+        .collect();
+    cues.sort();
+    let mut fallback = None;
+    for path in cues {
+        let Ok(sheet) = load(&path) else {
+            continue;
+        };
+        let split_count = sheet
+            .tracks
+            .iter()
+            .filter(|track| m3u::same_path(&track.audio, audio))
+            .count();
+        if split_count < 2 {
+            continue;
+        }
+        let same_stem = audio_stem.as_deref().is_some_and(|stem| {
+            path.file_stem()
+                .is_some_and(|cue_stem| cue_stem.to_string_lossy().eq_ignore_ascii_case(stem))
+        });
+        if same_stem {
+            return Some(path);
+        }
+        if fallback.is_none() {
+            fallback = Some(path);
+        }
+    }
+    fallback
 }
 
 pub fn parse(text: &str, base_dir: &Path) -> CueSheet {
@@ -176,6 +228,7 @@ pub fn parse(text: &str, base_dir: &Path) -> CueSheet {
             performer,
             start_secs: start,
             end_secs: end,
+            rating: 0,
         });
     }
 
@@ -185,6 +238,7 @@ pub fn parse(text: &str, base_dir: &Path) -> CueSheet {
         performer: album_performer,
         tracks,
         missing: 0,
+        path: None,
     }
 }
 
@@ -337,5 +391,63 @@ FILE "b.wav" WAVE
     #[test]
     fn frames_are_seventy_five_per_second() {
         assert!((parse_cue_time("01:02:03").unwrap() - (62.0 + 3.0 / 75.0)).abs() < 1e-9);
+    }
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "chifi-cue-{}-{}-{}",
+            std::process::id(),
+            name,
+            stamp
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn finds_sidecar_cue_for_single_image() {
+        let dir = scratch_dir("image");
+        let image = dir.join("album.flac");
+        std::fs::write(&image, b"x").unwrap();
+        std::fs::write(
+            dir.join("album.cue"),
+            "FILE \"album.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 03:00:00\n",
+        )
+        .unwrap();
+        assert_eq!(find_for_audio(&image), Some(dir.join("album.cue")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn ignores_cue_that_already_lists_separate_tracks() {
+        let dir = scratch_dir("split");
+        let first = dir.join("01.flac");
+        let second = dir.join("02.flac");
+        std::fs::write(&first, b"x").unwrap();
+        std::fs::write(&second, b"x").unwrap();
+        std::fs::write(
+            dir.join("album.cue"),
+            "FILE \"01.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\nFILE \"02.flac\" WAVE\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n",
+        )
+        .unwrap();
+        assert_eq!(find_for_audio(&first), None);
+        assert_eq!(find_for_audio(&second), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn prefers_cue_with_the_same_stem() {
+        let dir = scratch_dir("stem");
+        let image = dir.join("disc.flac");
+        std::fs::write(&image, b"x").unwrap();
+        let body = "FILE \"disc.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 03:00:00\n";
+        std::fs::write(dir.join("aaa.cue"), body).unwrap();
+        std::fs::write(dir.join("disc.cue"), body).unwrap();
+        assert_eq!(find_for_audio(&image), Some(dir.join("disc.cue")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

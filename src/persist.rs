@@ -50,6 +50,9 @@ pub struct AppState {
     /// Positive = lyrics earlier (向前); negative = lyrics later (向后).
     #[serde(default)]
     pub lyrics_offsets: HashMap<String, f64>,
+    /// CUE-track favorite ratings, keyed by `cue::rating_key(path, track)`.
+    #[serde(default)]
+    pub cue_ratings: HashMap<String, u8>,
     /// PCM tries WASAPI exclusive on the selected device, at the file's own rate.
     /// Missing in old libraries.
     #[serde(default)]
@@ -482,6 +485,7 @@ mod tests {
             dsd_mode: crate::engine::dsd_out::DsdModePersist::default(),
             output_device: String::new(),
             lyrics_offsets: HashMap::new(),
+            cue_ratings: HashMap::new(),
             prefer_exclusive: false,
             exclusive_migrated: true,
             direct: false,
@@ -520,6 +524,7 @@ mod tests {
             dsd_mode: crate::engine::dsd_out::DsdModePersist::default(),
             output_device: String::new(),
             lyrics_offsets: HashMap::new(),
+            cue_ratings: HashMap::new(),
             prefer_exclusive: true,
             exclusive_migrated: true,
             direct: false,

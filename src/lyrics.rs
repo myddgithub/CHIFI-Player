@@ -54,6 +54,12 @@ pub enum LyricsMsg {
         track_key: String,
         message: String,
     },
+    /// Result of the background sidecar `.lrc` check. `None` means no local
+    /// file: the caller may then fall through to the network providers.
+    LocalChecked {
+        track_key: String,
+        doc: Option<LyricsDoc>,
+    },
 }
 
 /// Stable key for matching async results to the current track.

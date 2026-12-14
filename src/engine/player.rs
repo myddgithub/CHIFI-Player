@@ -1254,9 +1254,61 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         b.finished = false;
                         b.rate_frac = 0.0;
                         b.stretch.reset();
+                        let idx_rel = target_frames.saturating_sub(b.base_frames) * 2;
+                        let in_buffer =
+                            target_frames >= b.base_frames && idx_rel + 1 < b.samples.len();
+                        if !in_buffer && (current_decode.is_some() || current_path.is_some()) {
+                            // A CUE "next" is a seek inside one large image. The old
+                            // path decoded (and audibly played) every sample up to
+                            // the target, which looked like fast-forwarding. Ask the
+                            // demuxer/decoder to jump, then start a fresh buffer at
+                            // the target. Keep the lock-free seek off the audio
+                            // callback's buffer.
+                            let was_playing = b.playing;
+                            drop(b);
+                            let mut sought = false;
+                            if let Some(stream) = current_decode.as_mut() {
+                                match stream.seek(secs) {
+                                    Ok(_) => sought = true,
+                                    Err(e) => elog(&format!("stream seek failed: {e:#}")),
+                                }
+                            }
+                            if !sought {
+                                if let Some(p) = current_path.clone() {
+                                    match decoder::PcmStream::open(&p, target_sr) {
+                                        Ok(mut st) => match st.seek(secs) {
+                                            Ok(_) => {
+                                                current_decode = Some(st);
+                                                sought = true;
+                                            }
+                                            Err(e) => {
+                                                elog(&format!("seek reopen failed: {e:#}"))
+                                            }
+                                        },
+                                        Err(e) => elog(&format!("seek reopen: {e:#}")),
+                                    }
+                                }
+                            }
+                            if sought {
+                                let mut b = buffer.lock();
+                                b.samples.clear();
+                                b.base_frames = target_frames;
+                                b.cursor = 0;
+                                b.input_done = false;
+                                b.finished = false;
+                                b.playing = was_playing;
+                                b.rate_frac = 0.0;
+                                b.stretch.reset();
+                                seek_need = None;
+                                page_shown = None;
+                                page_complete = false;
+                                continue;
+                            }
+                            b = buffer.lock();
+                        }
                         if target_frames < b.base_frames {
-                            // The target is older than the retained window: reopen
-                            // the stream and skip ahead without keeping the audio.
+                            // Fallback for formats without seek support: reopen the
+                            // stream and skip ahead without keeping the audio.
                             drop(b);
                             let mut reopened = false;
                             if let Some(p) = current_path.clone() {

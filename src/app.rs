@@ -83,6 +83,8 @@ pub struct HiFiApp {
     cue_index: Option<usize>,
     /// After LoadAndPlay, seek here once the file has a duration. Does not pause.
     cue_seek: Option<(PathBuf, f64)>,
+    /// Per-cue-track favorite ratings persisted in AppState.
+    cue_ratings: HashMap<String, u8>,
     /// When false, hide lyrics panel so wave/VU can expand.
     show_lyrics: bool,
     /// Help window with usage and the detailed settings explanation.
@@ -112,6 +114,8 @@ pub struct HiFiApp {
     hf_mix_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     /// Stems known for `sep_base`.
     sep_stems: Option<StemSet>,
+    /// Background sidecar/cache stem lookup for the current track.
+    stem_probe_rx: Option<mpsc::Receiver<(PathBuf, Option<StemSet>)>>,
     /// Original track the cached `sep_stems` were produced from.
     sep_base: Option<PathBuf>,
     /// Which source is playing right now (original mix / vocals / instrumental).
@@ -178,6 +182,9 @@ pub struct HiFiApp {
     app_logo: Option<egui::TextureHandle>,
     /// Tracks (audio paths) already probed with no art found.
     cover_miss: HashSet<PathBuf>,
+    /// Cover paths already handed to the UI. Avoids repeated network-share
+    /// stats (a stalled share used to freeze the window).
+    cover_checked: HashSet<PathBuf>,
     /// Image paths that failed to decode.
     cover_decode_miss: HashSet<PathBuf>,
     cover_resolve_inflight: HashSet<PathBuf>,
@@ -440,6 +447,7 @@ impl HiFiApp {
             last_position_secs,
             mut dsd_mode,
             lyrics_offsets,
+            cue_ratings,
         ) = match saved {
             Some(s) => (
                 s.library,
@@ -461,6 +469,7 @@ impl HiFiApp {
                 s.last_position_secs.max(0.0),
                 crate::engine::dsd_out::DsdOutputMode::from(s.dsd_mode),
                 s.lyrics_offsets,
+                s.cue_ratings,
             ),
             None => (
                 Library::default(),
@@ -472,6 +481,7 @@ impl HiFiApp {
                 None,
                 0.0,
                 crate::engine::dsd_out::DsdOutputMode::Pcm,
+                HashMap::new(),
                 HashMap::new(),
             ),
         };
@@ -589,7 +599,7 @@ impl HiFiApp {
             }
         }
 
-        Self {
+        let mut app = Self {
             engine,
             library,
             dsp,
@@ -611,6 +621,7 @@ impl HiFiApp {
             cue: None,
             cue_index: None,
             cue_seek: None,
+            cue_ratings,
             show_lyrics,
             viz_mode,
             f0_min_hz,
@@ -628,6 +639,7 @@ impl HiFiApp {
             pending_separate: false,
             hf_mix_rx: None,
             sep_stems: None,
+            stem_probe_rx: None,
             sep_base: None,
             stem_view: StemKind::Original,
             lyrics_font_size,
@@ -666,6 +678,7 @@ impl HiFiApp {
             cover_textures: HashMap::new(),
             app_logo: None,
             cover_miss: HashSet::new(),
+            cover_checked: HashSet::new(),
             cover_decode_miss: HashSet::new(),
             cover_resolve_inflight: HashSet::new(),
             cover_decode_inflight: HashSet::new(),
@@ -715,7 +728,14 @@ impl HiFiApp {
             tray,
             #[cfg(target_os = "windows")]
             tray_quit: false,
+        };
+        // Startup resumes the last track's folder directly (without going
+        // through reveal_library_folder). Give single-image CUE albums the same
+        // automatic split view in that case.
+        if let LibFilter::Folder(folder) = app.lib_filter.clone() {
+            app.auto_open_cue_for_folder(&folder);
         }
+        app
     }
 
     fn mark_persist(&mut self) {
@@ -818,6 +838,7 @@ impl HiFiApp {
             dsd_mode: self.dsd_mode.into(),
             output_device: self.output_device.clone(),
             lyrics_offsets: self.lyrics_offsets.clone(),
+            cue_ratings: self.cue_ratings.clone(),
             prefer_exclusive: self.prefer_exclusive,
             direct: self.direct,
             exclusive_migrated: true,
@@ -910,7 +931,33 @@ impl HiFiApp {
         }
         #[cfg(windows)]
         {
-            let _ = std::process::Command::new("explorer").arg(path).spawn();
+            // ShellExecute is the normal Windows "open folder" path. Spawning
+            // explorer.exe directly can silently fail for unusual shell
+            // configurations (and for some Unicode/UNC paths).
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let operation = "open\0".encode_utf16().collect::<Vec<u16>>();
+            let result = unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR(operation.as_ptr()),
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                )
+            };
+            if result.0 as isize <= 32 {
+                // Last resort for unusual shell configurations.
+                let _ = std::process::Command::new("explorer").arg(path).spawn();
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -1236,10 +1283,34 @@ impl HiFiApp {
 
     fn poll_duration_probes(&mut self) {
         let mut reapply_rg_idx: Option<usize> = None;
+        let mut list_dirty = false;
         while let Ok((idx, info)) = self.duration_probe_rx.try_recv() {
             self.duration_probe_inflight.remove(&idx);
             if let Some(t) = self.library.tracks.get_mut(idx) {
                 let mut changed = false;
+                // Embedded tags beat the filename heuristic. Empty fields leave
+                // the existing filename-derived fallback untouched. Apply once;
+                // old library entries have tags_probed=false (serde default).
+                if info.tags_probed && !t.tags_probed {
+                    if !info.title.is_empty() && info.title != t.title {
+                        t.title = info.title.clone();
+                        list_dirty = true;
+                    }
+                    if !info.artist.is_empty() && info.artist != t.artist {
+                        t.artist = info.artist.clone();
+                        list_dirty = true;
+                    }
+                    if !info.album.is_empty() && info.album != t.album {
+                        t.album = info.album.clone();
+                        list_dirty = true;
+                    }
+                    if !info.genre.is_empty() && info.genre != t.genre {
+                        t.genre = info.genre.clone();
+                        list_dirty = true;
+                    }
+                    t.tags_probed = true;
+                    changed = true;
+                }
                 if info.duration_secs > 0.05 && t.duration_secs <= 0.05 {
                     t.duration_secs = info.duration_secs;
                     changed = true;
@@ -1277,6 +1348,9 @@ impl HiFiApp {
                 self.apply_replaygain_for_track(&t);
             }
         }
+        if list_dirty {
+            self.invalidate_list_view();
+        }
     }
 
     /// Probe a few visible tracks that still lack duration / ReplayGain (non-blocking).
@@ -1300,8 +1374,14 @@ impl HiFiApp {
             let Some(t) = self.library.tracks.get(idx) else {
                 continue;
             };
-            // Probe when duration, bit-depth, or ReplayGain still unknown.
-            if t.duration_secs > 0.05 && t.bit_depth > 0 && t.rg_probed {
+            // Probe when duration, bit-depth, ReplayGain, or embedded tags are
+            // still unknown. SACD rows already carry their metadata from the ISO.
+            let sacd = t.path.to_string_lossy().contains("|SACD|");
+            if t.duration_secs > 0.05
+                && t.bit_depth > 0
+                && t.rg_probed
+                && (t.tags_probed || sacd)
+            {
                 continue;
             }
             let path = t.path.clone();
@@ -1352,6 +1432,14 @@ impl HiFiApp {
     }
 
     fn play_index(&mut self, idx: usize) {
+        // A single-file album may ship a sidecar .cue instead of per-track
+        // files. Treat that image as the CUE playlist, not one long track.
+        if let Some(t) = self.library.tracks.get(idx).cloned() {
+            if let Some(cue_idx) = self.auto_open_cue_for_audio(&t.path) {
+                self.play_cue(cue_idx);
+                return;
+            }
+        }
         self.cue_index = None;
         self.cue_seek = None;
         self.stem_view = StemKind::Original;
@@ -1521,10 +1609,19 @@ impl HiFiApp {
             return;
         };
         match cue::load(path) {
-            Ok(sheet) => {
+            Ok(mut sheet) => {
                 let name = sheet.name.clone();
                 let n = sheet.tracks.len();
                 let missing = sheet.missing;
+                if let Some(cue_path) = sheet.path.clone() {
+                    for track in &mut sheet.tracks {
+                        if let Some(&rating) =
+                            self.cue_ratings.get(&cue::rating_key(&cue_path, track))
+                        {
+                            track.rating = rating.min(5);
+                        }
+                    }
+                }
                 let audio: Vec<PathBuf> = sheet
                     .tracks
                     .iter()
@@ -1553,6 +1650,80 @@ impl HiFiApp {
         }
     }
 
+    /// Automatically open a same-directory CUE when `audio` is a single-file
+    /// image that the sheet splits into several tracks. Returns the cue track
+    /// index that contains the start of that audio file.
+    fn auto_open_cue_for_audio(&mut self, audio: &Path) -> Option<usize> {
+        if matches!(
+            self.lib_filter,
+            LibFilter::Cue { .. } | LibFilter::Playlist { .. }
+        ) {
+            return None;
+        }
+        let cue_path = cue::find_for_audio(audio)?;
+        let sheet = cue::load(&cue_path).ok()?;
+        let index = cue::track_at(&sheet.tracks, audio, 0.0).or_else(|| {
+            sheet
+                .tracks
+                .iter()
+                .position(|track| m3u::same_path(&track.audio, audio))
+        })?;
+        self.open_cue_files(&[cue_path]);
+        if !matches!(self.lib_filter, LibFilter::Cue { .. }) {
+            return None;
+        }
+        self.cue_index = Some(index);
+        Some(index)
+    }
+
+    /// When a folder holds one unsplit image and a matching CUE, show the CUE
+    /// tracks instead of the single audio file. Folders that already contain
+    /// per-track audio are left alone.
+    fn auto_open_cue_for_folder(&mut self, folder: &Path) -> bool {
+        if !matches!(self.lib_filter, LibFilter::Folder(_)) {
+            return false;
+        }
+        let mut direct: Vec<PathBuf> = self
+            .library
+            .tracks
+            .iter()
+            .filter(|track| m3u::same_path(Path::new(&track.folder), folder))
+            .map(|track| track.path.clone())
+            .collect();
+        direct.sort();
+        direct.dedup_by(|a, b| m3u::same_path(a, b));
+        if direct.len() != 1 || !direct[0].is_file() {
+            return false;
+        }
+        self.auto_open_cue_for_audio(&direct[0]).is_some()
+    }
+
+    /// Play / resume in CUE mode using the highlighted cue track. Returns false
+    /// when no CUE playlist is active so callers can use their normal path.
+    fn cue_play_or_resume(&mut self) -> bool {
+        if !matches!(self.lib_filter, LibFilter::Cue { .. }) || self.cue.is_none() {
+            return false;
+        }
+        let snap = self.engine.snapshot();
+        let index = self.cue_index.unwrap_or(0);
+        let cue_audio = self
+            .cue
+            .as_ref()
+            .and_then(|sheet| sheet.tracks.get(index))
+            .map(|track| track.audio.clone());
+        let on_this_audio = snap
+            .path
+            .as_ref()
+            .zip(cue_audio.as_ref())
+            .is_some_and(|(playing, audio)| m3u::same_path(playing, audio));
+        if on_this_audio && !snap.finished {
+            self.engine.send(EngineCommand::Resume);
+        } else {
+            self.play_cue(index);
+        }
+        true
+    }
+
     fn paint_cue_playlist(&mut self, ui: &mut egui::Ui) {
         let tr = self.tr();
         let Some(sheet) = self.cue.clone() else {
@@ -1564,40 +1735,310 @@ impl HiFiApp {
                 .color(theme::TEXT())
                 .small(),
         );
+        // Same row shape as the normal playlist:
+        // # | title | artist | favorites | duration.
+        let num_w = 32.0_f32;
+        let star_w = 92.0_f32;
+        let dur_w = 48.0_f32;
+        let gap = 6.0_f32;
+        let header_h = 18.0_f32;
+        let row_h = 26.0_f32;
+        let unknown_artist = tr.t("unknown_artist");
+        let title_hdr = tr.t("title");
+        let artist_hdr = tr.t("artist");
+        let rating_hdr = tr.t("rating");
+        let duration_hdr = tr.t("duration");
+        let rate_hint = tr.t("rate_album_hint");
+        let album_fav_add = tr.t("album_fav_add");
+        let col_widths = |total: f32| -> (f32, f32) {
+            let fixed = num_w + star_w + dur_w + gap * 4.0;
+            let rest = (total - fixed).max(0.0);
+            let artist_w = (rest * 0.28).clamp(0.0, 110.0).min(rest * 0.45);
+            let title_w = (rest - artist_w).max(0.0);
+            (title_w, artist_w)
+        };
+        let paint_left = |ui: &mut egui::Ui,
+                          rect: egui::Rect,
+                          text: &str,
+                          color: egui::Color32,
+                          size: f32,
+                          mono: bool| {
+            let font = if mono {
+                egui::FontId::monospace(size)
+            } else {
+                egui::FontId::proportional(size)
+            };
+            ui.painter().with_clip_rect(rect).text(
+                egui::pos2(rect.left() + 2.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                text,
+                font,
+                color,
+            );
+        };
+
+        let (header_rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), header_h),
+            egui::Sense::hover(),
+        );
+        let (title_w, artist_w) = col_widths(header_rect.width());
+        let cells = [
+            (num_w, "#"),
+            (title_w, title_hdr.as_str()),
+            (artist_w, artist_hdr.as_str()),
+            (star_w, rating_hdr.as_str()),
+            (dur_w, duration_hdr.as_str()),
+        ];
+        let mut x = header_rect.left();
+        for (i, (w, label)) in cells.iter().enumerate() {
+            let cell = egui::Rect::from_min_size(
+                egui::pos2(x, header_rect.top()),
+                egui::vec2(*w, header_rect.height()),
+            );
+            let right = i == cells.len() - 1;
+            let pos = if right {
+                egui::pos2(cell.right() - 2.0, cell.center().y)
+            } else {
+                egui::pos2(cell.left() + 2.0, cell.center().y)
+            };
+            ui.painter().with_clip_rect(cell).text(
+                pos,
+                if right {
+                    egui::Align2::RIGHT_CENTER
+                } else {
+                    egui::Align2::LEFT_CENTER
+                },
+                *label,
+                egui::FontId::proportional(12.0),
+                theme::TEXT(),
+            );
+            x += *w;
+            if i + 1 < cells.len() {
+                ui.painter().vline(
+                    x + gap * 0.5,
+                    header_rect.y_range(),
+                    egui::Stroke::new(1.0_f32, theme::BORDER()),
+                );
+                x += gap;
+            }
+        }
+        ui.separator();
+
         let mut play: Option<usize> = None;
+        let mut rating_set: Option<(usize, u8)> = None;
+        let mut sheet_rating_set: Option<u8> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (i, track) in sheet.tracks.iter().enumerate() {
-                    let dur = match track.end_secs {
+            .show_rows(ui, row_h, sheet.tracks.len(), |ui, range| {
+                for i in range {
+                    let track = &sheet.tracks[i];
+                    let title = track.title.clone();
+                    let artist = if track.performer.trim().is_empty() {
+                        if sheet.performer.trim().is_empty() {
+                            unknown_artist.clone()
+                        } else {
+                            sheet.performer.clone()
+                        }
+                    } else {
+                        track.performer.clone()
+                    };
+                    let dur_txt = match track.end_secs {
                         Some(end) => format_time((end - track.start_secs).max(0.0)),
                         None => "—:—".into(),
                     };
-                    let label = format!("{:02}  {}    {dur}", track.number, track.title);
                     let selected = self.cue_index == Some(i);
-                    if ui
-                        .selectable_label(
-                            selected,
-                            egui::RichText::new(label).color(theme::TEXT_BRIGHT()),
-                        )
-                        .on_hover_text(format!(
-                            "{}\n{}",
-                            if track.performer.is_empty() {
-                                sheet.performer.clone()
+                    let row_id = ui.id().with(("cue_row", i));
+                    let (row_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), row_h),
+                        egui::Sense::hover(),
+                    );
+                    let row_resp = ui.interact(row_rect, row_id, egui::Sense::click());
+                    if selected || row_resp.hovered() {
+                        ui.painter().rect_filled(
+                            row_rect,
+                            0.0,
+                            if selected {
+                                theme::palette().bg_selected
                             } else {
-                                track.performer.clone()
+                                theme::BG_RAISED()
                             },
-                            track.audio.display()
-                        ))
-                        .clicked()
-                    {
+                        );
+                    }
+                    let (title_w, artist_w) = col_widths(row_rect.width());
+                    let mut x = row_rect.left();
+                    let cell = |x0: f32, w: f32| {
+                        egui::Rect::from_min_size(
+                            egui::pos2(x0, row_rect.top()),
+                            egui::vec2(w, row_h),
+                        )
+                    };
+                    let num_rect = cell(x, num_w);
+                    paint_left(
+                        ui,
+                        num_rect,
+                        &format!("{:>3}", i + 1),
+                        theme::TEXT_DIM(),
+                        11.0,
+                        true,
+                    );
+                    x += num_w + gap;
+                    ui.painter().vline(
+                        x - gap * 0.5,
+                        row_rect.y_range(),
+                        egui::Stroke::new(1.0_f32, theme::BORDER()),
+                    );
+                    let title_rect = cell(x, title_w);
+                    paint_left(ui, title_rect, &title, theme::TEXT_BRIGHT(), 13.0, false);
+                    x += title_w + gap;
+                    ui.painter().vline(
+                        x - gap * 0.5,
+                        row_rect.y_range(),
+                        egui::Stroke::new(1.0_f32, theme::BORDER()),
+                    );
+                    let artist_rect = cell(x, artist_w);
+                    paint_left(ui, artist_rect, &artist, theme::TEXT(), 12.0, false);
+                    x += artist_w + gap;
+                    ui.painter().vline(
+                        x - gap * 0.5,
+                        row_rect.y_range(),
+                        egui::Stroke::new(1.0_f32, theme::BORDER()),
+                    );
+                    let rating = track.rating.min(5);
+                    let star_rect = cell(x, star_w);
+                    let mut star_clicked = false;
+                    ui.allocate_new_ui(
+                        egui::UiBuilder::new()
+                            .max_rect(star_rect)
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.set_width(star_w);
+                            ui.spacing_mut().item_spacing.x = 1.0;
+                            for s in 1u8..=5 {
+                                let filled = rating >= s;
+                                let glyph = if filled { "★" } else { "☆" };
+                                let color = if filled {
+                                    theme::ACCENT()
+                                } else {
+                                    theme::TEXT_DIM()
+                                };
+                                let r = ui
+                                    .add(
+                                        egui::Label::new(
+                                            egui::RichText::new(glyph).color(color).size(13.0),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text(&rate_hint);
+                                if r.clicked() {
+                                    star_clicked = true;
+                                    let next = if rating == s { 0 } else { s };
+                                    rating_set = Some((i, next));
+                                }
+                                if r.secondary_clicked() {
+                                    star_clicked = true;
+                                    sheet_rating_set = Some(s);
+                                }
+                            }
+                            let alb = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new("Ⓐ")
+                                            .color(theme::TEXT_DIM())
+                                            .size(12.0),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text(&album_fav_add);
+                            if alb.clicked() {
+                                star_clicked = true;
+                                sheet_rating_set = Some(5);
+                            }
+                            if alb.secondary_clicked() {
+                                star_clicked = true;
+                                sheet_rating_set = Some(0);
+                            }
+                        },
+                    );
+                    x += star_w + gap;
+                    ui.painter().vline(
+                        x - gap * 0.5,
+                        row_rect.y_range(),
+                        egui::Stroke::new(1.0_f32, theme::BORDER()),
+                    );
+                    ui.painter().text(
+                        egui::pos2(
+                            cell(x, dur_w).right() - 2.0,
+                            row_rect.center().y,
+                        ),
+                        egui::Align2::RIGHT_CENTER,
+                        dur_txt,
+                        egui::FontId::monospace(11.0),
+                        theme::TEXT_DIM(),
+                    );
+                    let click_on_stars = row_resp
+                        .interact_pointer_pos()
+                        .map(|p| star_rect.contains(p))
+                        .unwrap_or(false);
+                    if row_resp.clicked() && !star_clicked && !click_on_stars {
                         play = Some(i);
+                    }
+                    if row_resp.hovered() || row_resp.contains_pointer() {
+                        if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                            if title_rect.contains(pos)
+                                && text_wider_than(ui, &title, 13.0, title_w - 4.0)
+                            {
+                                row_resp.show_tooltip_text(&title);
+                            } else if artist_rect.contains(pos)
+                                && text_wider_than(ui, &artist, 12.0, artist_w - 4.0)
+                            {
+                                row_resp.show_tooltip_text(&artist);
+                            }
+                        }
                     }
                 }
             });
         if let Some(i) = play {
             self.play_cue(i);
         }
+        if let Some((i, rating)) = rating_set {
+            self.set_cue_track_rating(i, rating);
+        }
+        if let Some(rating) = sheet_rating_set {
+            self.set_cue_sheet_rating(rating);
+        }
+    }
+
+    fn set_cue_track_rating(&mut self, index: usize, rating: u8) {
+        let rating = rating.min(5);
+        let Some(sheet) = self.cue.as_mut() else {
+            return;
+        };
+        let Some(cue_path) = sheet.path.clone() else {
+            return;
+        };
+        let Some(track) = sheet.tracks.get_mut(index) else {
+            return;
+        };
+        track.rating = rating;
+        let key = cue::rating_key(&cue_path, track);
+        self.cue_ratings.insert(key, rating);
+        self.mark_persist();
+    }
+
+    fn set_cue_sheet_rating(&mut self, rating: u8) {
+        let rating = rating.min(5);
+        let Some(sheet) = self.cue.as_mut() else {
+            return;
+        };
+        let Some(cue_path) = sheet.path.clone() else {
+            return;
+        };
+        for track in &mut sheet.tracks {
+            track.rating = rating;
+            let key = cue::rating_key(&cue_path, track);
+            self.cue_ratings.insert(key, rating);
+        }
+        self.mark_persist();
     }
 
     fn save_listening_profile(&mut self) {
@@ -1732,15 +2173,23 @@ impl HiFiApp {
             .unwrap_or(0.0)
             .clamp(-30.0, 30.0);
         self.lyrics = LyricsDoc::default();
+        // Never stat the audio's folder on the UI thread: a stalled network
+        // share would freeze the window on every track change. Check the
+        // sidecar .lrc in the background, then fall back to the network.
         self.lyrics_need_duration_retry = false;
-        if let Some(doc) = lyrics::load_local(&track.path) {
-            self.lyrics = doc;
-            self.lyrics_status = self.tr().t("lyrics_local");
-            return;
-        }
         self.lyrics_status = self.tr().t("lyrics_loading");
-        // Wait for duration from the engine, then query lrclib (duration improves match).
-        self.lyrics_need_duration_retry = true;
+        let tx = self.lyrics_tx.clone();
+        let path = track.path.clone();
+        std::thread::Builder::new()
+            .name("lyrics-local".into())
+            .spawn(move || {
+                let doc = lyrics::load_local(&path);
+                let _ = tx.send(lyrics::LyricsMsg::LocalChecked {
+                    track_key: key.clone(),
+                    doc,
+                });
+            })
+            .ok();
     }
 
     /// Adjust lyrics timeline: positive = earlier (向前), negative = later (向后).
@@ -1809,6 +2258,21 @@ impl HiFiApp {
                         } else {
                             message
                         };
+                    }
+                }
+                LyricsMsg::LocalChecked { track_key, doc } => {
+                    if self.lyrics_key.as_deref() == Some(track_key.as_str()) {
+                        if let Some(doc) = doc {
+                            if self.lyrics.lines.is_empty() {
+                                self.lyrics = doc;
+                                self.lyrics_need_duration_retry = false;
+                                self.lyrics_status = self.tr().t("lyrics_local");
+                            }
+                        } else {
+                            // No local file: allow the network lookup once the
+                            // engine knows the duration.
+                            self.lyrics_need_duration_retry = true;
+                        }
                     }
                 }
             }
@@ -2258,13 +2722,17 @@ impl HiFiApp {
                 if self.mode == PlaybackMode::RepeatAll || shuffle {
                     n - 1
                 } else {
-                    0
+                    // Sequential/RepeatOne at the first track: no wrap and no restart.
+                    return;
                 }
             } else if i as usize >= n {
                 if self.mode == PlaybackMode::RepeatAll || shuffle {
                     0
                 } else {
-                    n - 1
+                    // Sequential at the last track: stop here instead of reloading
+                    // the last track forever. The engine holds the finished session;
+                    // the play button can still restart it on demand.
+                    return;
                 }
             } else {
                 i as usize
@@ -2558,6 +3026,9 @@ impl HiFiApp {
             self.engine.send(EngineCommand::Pause);
             return;
         }
+        if self.cue_play_or_resume() {
+            return;
+        }
         if snap.finished {
             if let Some(i) = self.selected {
                 self.play_index(i);
@@ -2762,6 +3233,7 @@ impl HiFiApp {
         while let Ok((track, cover)) = self.cover_resolve_rx.try_recv() {
             self.cover_resolve_inflight.remove(&track);
             if let Some(cover) = cover {
+                self.cover_checked.insert(cover.clone());
                 if let Some(t) = self.library.tracks.iter().find(|t| t.path == track) {
                     let folder = t.folder.clone();
                     self.library.set_folder_cover(&folder, cover);
@@ -2853,20 +3325,12 @@ impl HiFiApp {
                 None
             }
         })?;
-        // Stale persisted path (moved/renamed Cover.jpg) → drop and re-resolve.
+        // Return the known cover immediately. Do not stat it here: this runs
+        // every UI frame, and a missing/renamed file on a stalled network share
+        // used to freeze the window. The background decoder reports failures.
         if let Some(c) = self.library.tracks.get(idx).and_then(|t| t.cover.clone()) {
-            if c.is_file() {
-                return Some(c);
-            }
-            let track_path = self.library.tracks.get(idx).map(|t| t.path.clone());
-            if let Some(t) = self.library.tracks.get_mut(idx) {
-                t.cover = None;
-            }
-            self.cover_decode_miss.remove(&c);
-            self.cover_textures.remove(&c);
-            if let Some(tp) = track_path {
-                self.cover_miss.remove(&tp);
-            }
+            self.cover_checked.insert(c.clone());
+            return Some(c);
         }
         let track = self.library.tracks.get(idx)?;
         let path = track.path.clone();
@@ -2900,7 +3364,8 @@ impl HiFiApp {
         self.scroll_lib_to_folder = true;
         self.folder_reveal_frames = 12;
         self.clear_cue();
-        self.lib_filter = LibFilter::Folder(folder);
+        self.lib_filter = LibFilter::Folder(folder.clone());
+        self.auto_open_cue_for_folder(&folder);
     }
 
     /// `depth == 0` = import roots (expanded); deeper levels stay collapsed by default.
@@ -3063,6 +3528,7 @@ impl HiFiApp {
         let queue_label = self.tr().t("queue_folder_add");
         let mut remove_folder: Option<PathBuf> = None;
         let mut queue_folder: Option<PathBuf> = None;
+        let filter_before = self.lib_filter.clone();
         Self::show_folder_tree(
             ui,
             &self.folder_tree_view,
@@ -3076,6 +3542,12 @@ impl HiFiApp {
             &mut remove_folder,
             &mut queue_folder,
         );
+        if self.lib_filter != filter_before {
+            if let LibFilter::Folder(folder) = self.lib_filter.clone() {
+                self.clear_cue();
+                self.auto_open_cue_for_folder(&folder);
+            }
+        }
         if let Some(folder) = remove_folder {
             self.remove_folder_from_library(&folder);
         }
@@ -3385,16 +3857,49 @@ impl HiFiApp {
             .sep_base
             .as_ref()
             .is_some_and(|b| m3u::same_path(b, &cur))
-            && self.sep_stems.is_some()
+            && (self.sep_stems.is_some() || self.stem_probe_rx.is_some())
         {
             return;
         }
         self.sep_base = Some(cur.clone());
-        self.sep_stems = separate::find_stems(&cur, self.separator.sidecar);
-        if !self.sep_stems.as_ref().is_some_and(|s| s.any()) {
-            self.sep_stems = None;
-        }
+        self.sep_stems = None;
         self.stem_view = StemKind::Original;
+        // Sidecar/cache lookup stats the source folder (and canonicalizes it).
+        // Keep that off the UI thread so a stalled network share cannot freeze
+        // playback; the result is installed by poll_stem_probe.
+        let (tx, rx) = mpsc::channel();
+        self.stem_probe_rx = Some(rx);
+        let sidecar = self.separator.sidecar;
+        if std::thread::Builder::new()
+            .name("hifi-stems".into())
+            .spawn(move || {
+                let stems = separate::find_stems(&cur, sidecar);
+                let _ = tx.send((cur, stems));
+            })
+            .is_err()
+        {
+            self.stem_probe_rx = None;
+        }
+    }
+
+    fn poll_stem_probe(&mut self) {
+        let Some(rx) = self.stem_probe_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((path, stems)) => {
+                let current = self
+                    .sep_base
+                    .as_ref()
+                    .is_some_and(|base| m3u::same_path(base, &path));
+                if current && self.sep_stems.is_none() {
+                    self.sep_stems = stems.filter(|set| set.any());
+                    self.stem_view = StemKind::Original;
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => self.stem_probe_rx = Some(rx),
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
     }
 
     /// Play the mix, the vocals or the instrumental at the same position.
@@ -4839,6 +5344,7 @@ impl HiFiApp {
 
 impl eframe::App for HiFiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_stem_probe();
         self.poll_separation();
         #[cfg(target_os = "windows")]
         self.handle_tray(ctx);
@@ -5501,6 +6007,8 @@ impl eframe::App for HiFiApp {
                             {
                                 if snap.playing {
                                     self.engine.send(EngineCommand::Pause);
+                                } else if self.cue_play_or_resume() {
+                                    // CUE playlist handling already resumed or started playback.
                                 } else if snap.finished {
                                     if let Some(i) = self.selected {
                                         self.play_index(i);

@@ -1,6 +1,6 @@
 # CHIFI Player
 
-CHIFI Player is a desktop HiFi music player (Rust + egui), version **0.3.10**.
+CHIFI Player is a desktop HiFi music player (Rust + egui), version **0.4.0**.
 
 - Windows: WASAPI shared output, optional exclusive PCM / DoP, and optional ASIO 1-bit (a prebuilt ASIO zip is attached to each release; building it yourself with the Steinberg ASIO SDK is also supported). How to build that ASIO exe on a local Windows PC, and how to use it on another PC: [ASIO-1bit.md](ASIO-1bit.md).
 - macOS: CoreAudio shared output. DSD is converted to PCM.
@@ -45,7 +45,6 @@ Packaging does not run on every push or tag.
 - **Actions**: GitHub → Actions → “HiFi Player Build” → Run workflow. Leave “Also publish GitHub Release” off to only keep build artifacts. Turn it on to publish the zips. That job uses this public repo’s Actions minutes.
 
 License: MIT (`Cargo.toml`).
-
 
 
 

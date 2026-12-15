@@ -410,6 +410,37 @@ pub fn note_scale_marks(f_min: f32, f_max: f32) -> Vec<(f32, String)> {
     out
 }
 
+/// Equal-tempered MIDI note number for a frequency (A4 = 440 Hz = 69).
+pub fn midi_from_hz(hz: f32) -> f32 {
+    69.0 + 12.0 * (hz / 440.0).log2()
+}
+
+/// Continuous diatonic staff position for a MIDI pitch, with C4 = 28.
+///
+/// Letter names land on integer steps (C4 = 28, D4 = 29, E4 = 30 ...), and
+/// sharps share the step of their letter (C#4 = C4 = 28), so the staff plot
+/// keeps the usual line/space reading. Values between two semitones are
+/// interpolated for drawing the continuous F0 curve.
+pub fn staff_step_from_midi(midi: f32) -> f32 {
+    fn exact(midi: i32) -> i32 {
+        let octave = midi.div_euclid(12) - 1;
+        let letter = match midi.rem_euclid(12) {
+            0 | 1 => 0,  // C / C#
+            2 | 3 => 1,  // D / D#
+            4 => 2,      // E
+            5 | 6 => 3,  // F / F#
+            7 | 8 => 4,  // G / G#
+            9 | 10 => 5, // A / A#
+            11 => 6,     // B
+            _ => 0,
+        };
+        octave * 7 + letter
+    }
+    let lo = midi.floor() as i32;
+    let frac = midi - lo as f32;
+    exact(lo) as f32 + frac * (exact(lo + 1) - exact(lo)) as f32
+}
+
 fn lag_bounds(sr: f32, max_lag: usize, f_min: f32, f_max: f32) -> (usize, usize) {
     let lag_max = ((sr / f_min.max(20.0)) as usize).clamp(8, max_lag.max(8));
     let lag_min = ((sr / f_max.max(f_min + 20.0)) as usize).clamp(2, lag_max.saturating_sub(1));
@@ -503,6 +534,17 @@ mod tests {
         assert!(marks.iter().any(|(hz, name)| name == "G5" && (*hz - 783.99).abs() < 0.2));
         assert!(super::hz_scale_marks(80.0, 800.0) == vec![100.0, 200.0, 400.0, 800.0]);
     }
-}
 
+    #[test]
+    fn staff_steps_follow_letter_names() {
+        use super::staff_step_from_midi;
+        assert_eq!(staff_step_from_midi(60.0), 28.0); // C4
+        assert_eq!(staff_step_from_midi(61.0), 28.0); // C#4 shares C4's step
+        assert_eq!(staff_step_from_midi(62.0), 29.0); // D4
+        assert_eq!(staff_step_from_midi(64.0), 30.0); // E4
+        assert_eq!(staff_step_from_midi(67.0), 32.0); // G4
+        assert_eq!(staff_step_from_midi(72.0), 35.0); // C5
+        assert_eq!(staff_step_from_midi(59.5), 27.5); // between B3 and C4
+    }
+}
 

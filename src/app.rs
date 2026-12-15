@@ -311,55 +311,95 @@ impl HiFiApp {
             let sections: &[(&str, &str)] = if en {
                 &[
                     (
-                        "Playing",
-                        "Double-click a track to start. The waveform is clickable: click or drag to seek. Space toggles play/pause, ←/→ seek, ↑/↓ change volume. Buttons: ⏪/⏩ back/forward 10 s, ⏮/⏭ previous/next track, ⏹ stop, Slow/Fast change tempo without pitch.",
+                        "Playing, queue and sleep",
+                        "Double-click a track to start. Click or drag the time plot (waveform, spectrogram, pitch or staff) to seek. Shortcuts: Space play/pause; ←/→ seek (Shift for larger steps); ↑/↓ volume; N/P previous/next; S stop; J/L fine seek; =/- volume. Transport buttons: ⏪/⏩ back/forward 10 s, ⏮/⏭ previous/next, ⏹ stop, Slow/Fast changes tempo without changing pitch. Closing the window hides the player to the tray and playback continues; Quit in the tray menu exits. The Queue tab holds tracks added with right-click → Add to queue / Play next; the queue lasts for this session. Sleep timer: 15/30/45/60/90 minutes, or pause after the current track.",
                     ),
                     (
-                        "Output modes",
-                        "ASIO 1-bit sends native DSD to a compatible DAC (Sony driver preferred). DoP packs DSD into 24-bit PCM over WASAPI exclusive. If neither is available, DSD is decoded to PCM; multichannel DSD is downmixed to stereo.",
+                        "Output modes and formats",
+                        "Settings → output device is remembered; an empty choice follows the system default, and a saved device is selected again when it reappears. Bluetooth speakers always use shared mode. Prefer WASAPI Exclusive (file sample rate) opens PCM/FLAC at the file rate (24-bit, float, 32-bit, 16-bit), falling back to shared mode if the device refuses. DoP sends DSD as marker-encoded PCM over WASAPI exclusive; SDK builds add native ASIO 1-bit (Sony driver). DoP/ASIO bypass the player's EQ and software volume; use the DAC/amp volume. Direct (bit-perfect) needs exclusive non-DSD output and skips EQ, volume and limiter. When neither DSD path is available, DSD is decoded to PCM; multichannel DSD/PCM is downmixed to stereo. Directly supported: MP3, FLAC, WAV, OGG/Opus, M4A/AAC, AIFF, DSF, DFF and SACD ISO. WMA, WavPack, APE, TTA, Musepack and similar formats are converted once to a cached WAV with ffmpeg. CUE sheets are supported.",
                     ),
                     (
                         "Waveform and meters",
-                        "The waveform comes from the 1-bit stream's density (no PCM decode) and is cached per file; the first scan of a SACD can take several seconds and fills in progressively. The stereo meter demodulates the audio at the playback cursor.",
+                        "Audio graphs use 4-second pages on one shared time axis: the page stays put while the playhead moves across it, then advances. For 1-bit DSD/DoP the waveform comes from the stream's density without PCM decoding, is cached per file and fills in while a SACD is scanned; the stereo meter follows the playback cursor. Direct DSD hides the graphs and gives their height to lyrics.",
                     ),
                     (
-                        "Library",
-                        "Import folders to scan. SACD ISOs list both the stereo and multichannel areas; multichannel entries are labelled. Settings, library and session are stored under %APPDATA%\\HiFiPlayer.",
+                        "Library, playlists and tags",
+                        "Import folders, or drop files/folders onto the window. Title, artist, album and genre are read from embedded tags; SACD ISOs list both the stereo and multichannel areas (labelled). Cover art is found in the album/neighbor folders or searched online when missing; missing covers are re-scanned in the background. Search, Favorites and right-click remove-from-library (without deleting files) are available. Open/save M3U/M3U8 lists (UTF-8; old ANSI M3U is read too), or drop a playlist on the window. A CUE opened from the top bar or dropped on the window shows its tracks; a single-image album without a track list is auto-detected from a neighbouring CUE. CUE tracks can be queued, played next, or the whole album added/removed from Favorites. Library, settings and session live in %APPDATA%\\HiFiPlayer on Windows and ~/Library/Application Support/HiFiPlayer on macOS. library.json keeps two backups; session.json remembers the last track and position without auto-playing.",
                     ),
                     (
                         "Shiyun · vocal separation",
-                        "In the Shiyun tab press Separate this track; Demucs runs in the background (command and model are editable there; by default it uses the Demucs installed in the app data directory's venv — the exact path is shown at the bottom of the tab; macOS is CPU-only). When it finishes, switch between Mix / Vocals / Instrumental at the same position. Waveform, spectrogram and pitch follow the playing source, so the vocal view has no accompaniment. DSD (DFF/DSF/SACD ISO) is converted to 44.1 kHz PCM first and the tab shows a conversion note. Export vocals copies the result as '<name> - vocals.wav'; Open cache folder shows the cached stems (about two wavs per track). The tab shows whether CUDA is available; Demucs switches to the GPU automatically when it is, roughly an order of magnitude faster. The model can be changed on the same page (htdemucs / htdemucs_ft / mdx_extra …) and applies to the next run.",
+                        "In the Shiyun tab press Separate this track. Demucs runs in the background; command, model and paths are editable there. If no local environment exists, Install / repair separation environment creates a venv under the app data folder and installs Demucs and PyTorch (optionally CUDA). Models: htdemucs (default), htdemucs_ft, htdemucs_6s, mdx_extra, mdx_extra_q. CUDA is used automatically when available on Windows; macOS is CPU-only. When done, switch Mix / Vocals / Instrumental at the same playback position; waveform, spectrogram and pitch/staff follow the current source, so the vocal view has no accompaniment. Long files (CUE / SACD ISO) separate only the current track; DSD is converted to 44.1 kHz PCM first. Vocals with original highs adds the original mix above a 12 dB/oct crossover (default 8 kHz, mix amount 100%) to recover breath and whistle harmonics; it also brings back cymbals and accompaniment highs. Remix after changing the cutoff or amount without rerunning Demucs. Export vocals copies the result as '<name> - vocals.wav'; Open cache folder shows the cached stems (about two WAVs per track). The sidecar option also finds a same-named '<title>.vocals.wav'. The vocal view plays cached WAV, so direct DSD / bit-perfect no longer applies.",
                     ),
                     (
                         "Pitch extraction",
-                        "In Shiyun → Pitch extraction. The analysis window (20–80 ms) trades ornament tracking against stability; the voicing threshold decides where the curve breaks (raise it for breathy material); smoothing removes isolated octave jumps; the F0 range is both the search range and the plot axis. Male / Female / Bel canto / Opera presets configure all of it in one click and the matching preset stays highlighted. The top-left readout shows Hz, nearest note and cents at the playhead. Smoothing is a 3-point median; the Hann window reduces frame edge effects and sharpens the autocorrelation peak; Fold octaves maps suspected x2 / /2 errors back into the right register; Context (3/5/7/9 frames) sets how wide the octave judgement looks; the jump limit (semitones) triggers correction outside the local median — lower removes jumps more aggressively, higher keeps fast portamento.",
+                        "Shiyun → Pitch extraction. The analysis window (20–80 ms) trades ornament tracking against stability; the voicing threshold sets where the curve breaks (raise it for breathy material); smooth is a 3-point median; Hann window reduces frame-edge effects; Fold octaves maps suspected ×2 / ÷2 errors back into register; Context (1–9 frames) sets how wide the octave judgement looks; the jump limit (2–12 semitones) triggers correction outside the local median — lower removes jumps more aggressively, higher keeps fast portamento. Male / Female / Bel canto / Opera presets configure range, window and threshold in one click, and the matching preset stays highlighted. The readout at the playhead shows Hz, nearest note and cents.",
+                    ),
+                    (
+                        "Lyrics",
+                        "Timed lyrics highlight as they play; enhanced LRC with word timestamps is highlighted word by word. Sources are queried automatically in parallel: local LRC, LRCLIB, NetEase Cloud Music, QQ Music, Kugou, Kuwo and lyrics.ovh; timed results are preferred. Right-click the lyrics to pick a source. Successful searches are cached next to the audio as LRC (plain '<title>.lrc'; numbered per CUE/ISO track) and are read locally next time. When no lyrics are found, the lyric area shows the current output sample rate. Adjust timing per track with the ±0.5 s buttons (right-click ±0.1 s) and reset to zero; A−/A+ sets font size 12–36. Stray word-level timestamps are removed from the text, and spaces are restored between Latin words.",
+                    ),
+                    (
+                        "Visualization",
+                        "When lyrics are off, the center panel shows the selected view: Spectrogram, Pitch or Staff. Spectrogram and Pitch share the 4-second page time axis with the waveform; Staff replaces the waveform row and uses its height for a fixed treble staff. Click or drag the time plot to seek. Spectrum bars have dB marks and align with the plot. Choose the view and the pitch floor/ceiling in Shiyun → Visualization; the F0 range is both the search range and the vertical view range. Direct DSD hides these graphs and gives the space to lyrics.",
+                    ),
+                    (
+                        "Staff pitch band",
+                        "Staff plots the vocal fundamental as absolute pitch (A4 = 440 Hz) against time on a treble staff: no stems, barlines, rests or rhythm — it is a pitch band, not a score, and is intended for monophonic vocals or solo instruments. Each pitch is quantized to the nearest semitone; a new note must hold for 3 frames before the band switches, so vibrato across a semitone boundary does not flicker; sharps are marked with #. The raw F0 curve is overlaid in the accent colour to show vibrato, slides and intonation. The staff geometry is fixed by the pitch floor/ceiling: the five main lines (E4–F5) are heavy solid lines, every additional line above/below is dashed and labelled with its note name (C4, A3, C6 …), so pitches outside the staff keep an exact reference. In Staff mode the waveform row is removed and its height goes to the staff; the time labels move above the staff. The playhead readout gives the exact Hz / note / cents. Use the Vocals source in Shiyun for the cleanest result.",
+                    ),
+                    (
+                        "Network / UPnP and Chromecast",
+                        "Network / UPnP scans for UPnP MediaRenderers and Chromecast devices, and can browse UPnP media servers. Local tracks can be cast to a renderer; the player serves the file and forwards pause/resume/stop/seek. DSD and SACD stay on this machine; if a device asks for authentication, play locally. The volume fader still controls local volume.",
+                    ),
+                    (
+                        "Profiles, themes and data",
+                        "Settings can save listening profiles (volume, EQ, output device, exclusive mode, DSD mode; no tracks) — up to 24; selecting one applies it and changing a setting clears the highlight. Themes are in Settings; the Chinese/English switch sits next to Help in the right-panel tab row. engine.log rotates at 8 MiB and panic.log is kept under the app data folder; library.json has .bak / .bak2 backups; session.json, the Demucs venv, separation stems and the UPnP cache also live there.",
                     ),
                 ]
             } else {
                 &[
                     (
-                        "播放",
-                        "双击曲目开始播放。波形可点击或拖动跳转。空格播放/暂停，←/→ 快退快进，↑/↓ 调音量。底部按钮：⏪/⏩ 后退/前进 10 秒，⏮/⏭ 上一首/下一首，⏹ 停止，慢/快 变速不变调。",
+                        "播放、队列与睡眠",
+                        "双击曲目开始播放。点击或拖动时间图（波形、语图、音高或五线谱）即可跳转。快捷键：空格 播放/暂停；←/→ 快退/快进（Shift 加大步长）；↑/↓ 音量；N/P 上一首/下一首；S 停止；J/L 微调；=/- 音量。底部按钮：⏪/⏩ 后退/前进 10 秒，⏮/⏭ 上一首/下一首，⏹ 停止，慢/快 变速不变调。点窗口关闭会收进托盘并继续播放，托盘菜单里的「退出」才结束程序。「队列」页保存右键「加入队列 / 下一首播放」的曲目，队列只在本次运行有效。睡眠定时支持 15/30/45/60/90 分钟，或本曲结束后暂停。",
                     ),
                     (
-                        "输出模式",
-                        "ASIO 1-bit 把原生 DSD 直接送到兼容 DAC（优先 Sony 驱动）。DoP 把 DSD 封装进 24-bit PCM，经 WASAPI 独占输出。两者都不可用时，DSD 会解码成 PCM；多声道 DSD 会下混成立体声。",
+                        "输出与格式",
+                        "设置里的输出设备会被记住；选择留空时跟随系统默认，保存的设备重新出现时会自动切回。蓝牙音箱只用共享模式。「优先 WASAPI 独占（按文件采样率）」会按文件采样率依次尝试 24-bit、float、32-bit、16-bit 独占，设备不接受时退回共享模式。DoP 把 DSD 封装成带标记的 PCM 经 WASAPI 独占送出；用 SDK 编译的版本还支持 ASIO 原生 1-bit（索尼驱动）。DoP / ASIO 会旁路播放器的 EQ 和软件音量，请用 DAC / 功放的音量。直出（bit-perfect）要求独占且非 DSD，会跳过 EQ、音量和限幅。DSD 两条路径都不可用时解码成 PCM；多声道 DSD / PCM 会下混成立体声。直接支持：MP3、FLAC、WAV、OGG/Opus、M4A/AAC、AIFF、DSF、DFF 与 SACD ISO；WMA、WavPack、APE、TTA、Musepack 等格式用 ffmpeg 转成缓存 WAV，只转一次。支持 CUE 分轨。",
                     ),
                     (
                         "波形与电平",
-                        "波形由 1-bit 流的密度解调生成，不做 PCM 解码，并按文件缓存；SACD 首次扫描需要几秒，边扫边显示。双声道电平按播放游标实时解调。",
+                        "波形、语图和音高/五线谱按 4 秒分页，共用同一条时间轴：一页不动，播放线从左走到右，走完换下一页。1-bit DSD / DoP 的波形由码流密度解调，不做 PCM 解码，按文件缓存；SACD 首次扫描时边扫边显示，双声道电平按播放游标实时解调。直推 DSD 时收起这些图，把高度留给歌词。",
                     ),
                     (
-                        "资料库",
-                        "导入文件夹即可扫描。SACD ISO 会同时列出立体声区与多声道区，多声道条目带标注。设置、曲库与会话保存在 %APPDATA%\\HiFiPlayer。",
+                        "资料库、列表与标签",
+                        "导入文件夹，或把文件/文件夹拖进窗口。标题、艺人、专辑、流派从内嵌标签读取；SACD ISO 同时列出立体声区与多声道区（带标注）。封面从专辑目录或上级目录查找，找不到时在线搜索；缺失封面会在后台重扫。可搜索、加入最爱，右键可从曲库移除（不删文件）。顶栏可打开/保存 M3U、M3U8 列表（保存用 UTF-8，也读取旧版 ANSI M3U），或把列表拖进窗口。顶栏打开或拖入 CUE 会列出分轨；没有自动分轨的单镜像专辑会自动读取同目录 CUE。CUE 分轨可加入队列、下一首播放，也可整专辑加入/取消最爱。Windows 的资料库、设置和会话在 %APPDATA%\\HiFiPlayer，macOS 在 ~/Library/Application Support/HiFiPlayer；library.json 保留两份备份，session.json 记住上次曲目和位置（不自动播放）。",
                     ),
                     (
                         "拾韵 · 人声分离",
-                        "右侧「拾韵」页。点「分离当前曲目」会在后台运行 Demucs；命令与模型可在同页修改，默认调用应用数据目录下 venv 里的 Demucs（具体路径显示在页面底部；macOS 仅能用 CPU）。完成后用「原曲 / 人声 / 伴奏」在同一时间点切换；波形、语图、音高都跟随当前播放源，所以人声视图没有伴奏。DSD（DFF/DSF/SACD ISO）会先转成 44.1 kHz PCM 再分离，转换期间显示「正在把 DSD 转成 PCM…」。「导出人声」把结果复制成「曲名 - vocals.wav」，「打开缓存目录」可查看或清理分离结果（每首约两份 wav）。页面底部显示 GPU 是否可用；检测到 CUDA 时 Demucs 会自动改用 GPU，速度约快一个数量级。模型可在同页切换（htdemucs / htdemucs_ft / mdx_extra 等），对下一次分离生效。",
+                        "右侧「拾韵」页点「分离当前曲目」，Demucs 在后台运行；命令、模型和路径可在同页修改。检测不到本地环境时，点「安装 / 修复分离环境」会在应用数据目录建立 venv 并安装 Demucs 与 PyTorch（可选 CUDA）。模型：htdemucs（默认）、htdemucs_ft、htdemucs_6s、mdx_extra、mdx_extra_q。Windows 检测到 CUDA 会自动用 GPU，macOS 仅 CPU。完成后可在同一播放位置切换原曲 / 人声 / 伴奏；波形、语图和音高/五线谱跟随当前音源，所以人声视图没有伴奏。长音频（CUE / SACD ISO）只分离当前曲目；DSD 会先转 44.1 kHz PCM。勾选「人声含原曲高频」会把分频点（12 dB/oct 高通，默认 8 kHz）以上的原曲按混合量（默认 100%）叠加到人声轨，找回气声和海豚音谐波，但伴奏高频也会回来；改分频点或混合量后点「重新混合」即可，不用重跑 Demucs。「导出人声…」复制成「曲名 - vocals.wav」；「打开缓存目录」可查看分离结果（每轨约两份 WAV）。同名文件选项还会查找「曲名.vocals.wav」。人声视图播放缓存 WAV，直出 DSD / bit-perfect 不适用。",
                     ),
                     (
                         "音高提取",
-                        "「拾韵 → 音高提取」。分析窗 20–80 ms：越短越跟得上装饰音与滑音，越长越稳、适合低沉男声；浊音置信度决定曲线在哪里断开，气声多的录音可以调高；平滑去掉孤立的八度跳变；音高上下限同时作为搜索范围和纵轴范围。男声 / 女声 / 美声 / 戏曲四个预设一键配置，当前匹配的预设会高亮。音高图左上角实时显示播放头处的 Hz、最近音名与音分差。平滑做 3 点中值滤波；Hann 窗减少帧边缘效应、让自相关峰更尖；八度折叠把 ×2 / ÷2 的疑似误判折回正确音区；判据帧（3/5/7/9）决定跳变比较的上下文宽度；跳变阈限（半音）在上下文中值外触发纠正，调小更积极去跳变，调大保留快速滑音。",
+                        "「拾韵 → 音高提取」。分析窗 20–80 ms：越短越跟得上装饰音与滑音，越长越稳（适合低沉男声）；浊音置信度决定曲线在哪里断开，气声多的录音可适当调高；平滑为 3 点中值滤波；Hann 窗减少帧边缘效应；八度折叠把疑似 ×2 / ÷2 的误判折回正确音区；判据帧（1–9）决定跳变比较的上下文宽度；跳变阈限（2–12 半音）在上下文中值外触发纠正，调小更积极去跳变，调大保留快速滑音。男声 / 女声 / 美声 / 戏曲预设一键配置范围、分析窗与置信度，匹配的预设保持高亮。播放头处的读数显示 Hz、最近音名和音分。",
+                    ),
+                    (
+                        "歌词",
+                        "歌词随播放逐行高亮；带逐词时间戳的增强型 LRC 会逐词高亮。自动模式并行查询本地 LRC、LRCLIB、网易云音乐、QQ 音乐、酷狗、酷我、lyrics.ovh，优先采用带时间戳的结果；右键歌词可手动指定来源。查询成功会保存到音频同目录成为本地 LRC（普通文件「曲名.lrc」，CUE / SACD ISO 按轨编号），下次优先读取。找不到歌词时，歌词区显示当前输出采样率。每首可单独调整时间轴：±0.5 秒按钮（右键 ±0.1 秒）和归零；A−/A+ 调整字号（12–36）。去掉逐词时间戳后，英文等拉丁单词之间会补回空格。",
+                    ),
+                    (
+                        "可视化",
+                        "关歌词时，中间面板显示所选视图：语图、音高或五线谱。语图和音高与波形共用 4 秒分页时间轴；五线谱模式会去掉波形，把波形高度让给固定谱表。点击或拖动时间图可跳转。频谱条带 dB 刻度并与图对齐。视图选择和音高下限/上限都在「拾韵 → 可视化」；F0 范围同时作为搜索范围和纵轴范围。直推 DSD 时这些图会收起，空间留给歌词。",
+                    ),
+                    (
+                        "五线谱音高带",
+                        "五线谱把人声基频按绝对音高（A4 = 440 Hz）随时间的分布画在高音谱表上：没有符干、小节线、休止符和节奏——它是音高带，不是乐谱，适合单声部人声或独奏。音高量化到最近半音；新音高要连续保持 3 帧才切换，避免颤音跨过半音边界时来回抖；升降音前标 #。叠一条原始 F0 曲线，可看颤音、滑音和音准。谱线位置由音高下限/上限固定：五条主线（E4–F5）是加粗实线，主线以外的每个线位都画虚线并标出音名（C4、A3、C6……），所以超出谱表的音也有准确的参照。五线谱模式下不显示波形，把波形高度让给谱表，时间标签移到谱表上方。播放头读数给出精确的 Hz / 音名 / 音分；在拾韵切到人声轨分析最干净。",
+                    ),
+                    (
+                        "网络 / UPnP 与 Chromecast",
+                        "「网络 / UPnP」页扫描可发现 UPnP MediaRenderer 和 Chromecast，也可浏览 UPnP 媒体服务器。本机普通音频可以推送到渲染器：播放器临时提供这首文件，并把暂停、继续、停止和跳转发给对方。DSD / SACD 仍在本机播放；对方要求设备认证时改在本机播放。音量条仍控制本机音量。",
+                    ),
+                    (
+                        "收听配置、主题与数据",
+                        "设置里可保存收听配置（音量、均衡、输出设备、独占、DSD 方式；不含曲目），最多 24 个；点名称即应用，之后改动设置会取消高亮。主题在设置里；中英文切换在右侧标签行的「帮助」旁边。engine.log 超过 8 MiB 自动轮转，panic.log 保留在应用数据目录；library.json 带 .bak / .bak2 两份备份；session.json、Demucs venv、人声分离缓存和 UPnP 缓存也都在这个目录。",
                     ),
                 ]
             };
@@ -5026,6 +5066,16 @@ impl HiFiApp {
                 self.viz_mode = VizModePersist::Pitch;
                 self.mark_persist();
             }
+            let staff = ui
+                .selectable_label(
+                    self.viz_mode == VizModePersist::Staff,
+                    bright(&tr.t("viz_staff")),
+                )
+                .on_hover_text(tr.t("viz_staff_hint"));
+            if staff.clicked() {
+                self.viz_mode = VizModePersist::Staff;
+                self.mark_persist();
+            }
         });
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = (ui.available_width() * 0.65).clamp(110.0, 280.0);
@@ -7469,15 +7519,30 @@ impl eframe::App for HiFiApp {
                             // three ROW_GAPs between wave|gram|spectrum|vu
                             let inner = (lower_h - ROW_GAP * 3.0).max(7.0);
                             let unit = inner / 7.0;
+                            // In staff mode the wave row is dropped and its
+                            // height goes to the staff, which needs room for a
+                            // fixed, non-jumping treble staff. A small time
+                            // header replaces the time text that sat in the wave.
+                            let staff_mode = self.viz_mode == VizModePersist::Staff;
+                            let wave = if staff_mode {
+                                0.0
+                            } else {
+                                (unit * 2.0).floor()
+                            };
+                            let gram = if staff_mode {
+                                (unit * 4.0 - 16.0).max(24.0).floor()
+                            } else {
+                                (unit * 2.0).floor()
+                            };
                             (
                                 0.0,
                                 lower_h,
-                                (unit * 2.0).floor(),
-                                (unit * 2.0).floor(),
+                                wave,
+                                gram,
                                 (unit * 2.0).floor(),
                                 (unit * 1.0).floor().max(12.0),
                                 0.0,
-                                true,
+                                !staff_mode,
                             )
                         }
                     };
@@ -7537,60 +7602,62 @@ impl eframe::App for HiFiApp {
                             });
                         }
 
-                        let (wave_rect, wave_resp) = ui.allocate_exact_size(
-                            egui::vec2(bar_w, wave_h),
-                            egui::Sense::click_and_drag(),
-                        );
                         let wave_progress = if live {
                             ((snap.position_secs - snap.live_window_start)
                                 / snap.live_window_secs.max(0.001))
-                                .clamp(0.0, 1.0) as f32
+                            .clamp(0.0, 1.0) as f32
                         } else {
                             progress
                         };
-                        let wave_bins = if live {
-                            &snap.live_wave
-                        } else {
-                            &snap.waveform
-                        };
                         let (inset_l, inset_r) = viz_time_insets(ui);
-                        draw_waveform_stereo(
-                            ui,
-                            wave_rect,
-                            wave_bins,
-                            wave_progress,
-                            inset_l,
-                            inset_r,
-                        );
-                        if time_in_wave {
-                            let painter = ui.painter();
-                            painter.text(
-                                egui::pos2(wave_rect.left() + 18.0, wave_rect.top() + 3.0),
-                                egui::Align2::LEFT_TOP,
-                                &left_t,
-                                egui::FontId::monospace(11.0),
-                                theme::TEXT_BRIGHT(),
+                        if wave_h > 0.0 {
+                            let (wave_rect, wave_resp) = ui.allocate_exact_size(
+                                egui::vec2(bar_w, wave_h),
+                                egui::Sense::click_and_drag(),
                             );
-                            painter.text(
-                                egui::pos2(wave_rect.right() - 4.0, wave_rect.top() + 3.0),
-                                egui::Align2::RIGHT_TOP,
-                                &right_t,
-                                egui::FontId::monospace(11.0),
-                                theme::TEXT_BRIGHT(),
+                            let wave_bins = if live {
+                                &snap.live_wave
+                            } else {
+                                &snap.waveform
+                            };
+                            draw_waveform_stereo(
+                                ui,
+                                wave_rect,
+                                wave_bins,
+                                wave_progress,
+                                inset_l,
+                                inset_r,
                             );
-                        }
-                        if wave_resp.clicked() || wave_resp.dragged() {
-                            if let Some(pos) = wave_resp.interact_pointer_pos() {
-                                let frac = ((pos.x - wave_rect.left() - inset_l)
-                                    / (wave_rect.width() - inset_l - inset_r).max(1.0))
-                                .clamp(0.0, 1.0)
-                                    as f64;
-                                let seek = if live {
-                                    snap.live_window_start + frac * snap.live_window_secs
-                                } else {
-                                    frac * dur
-                                };
-                                self.engine.send(EngineCommand::Seek(seek.max(0.0)));
+                            if time_in_wave {
+                                let painter = ui.painter();
+                                painter.text(
+                                    egui::pos2(wave_rect.left() + 18.0, wave_rect.top() + 3.0),
+                                    egui::Align2::LEFT_TOP,
+                                    &left_t,
+                                    egui::FontId::monospace(11.0),
+                                    theme::TEXT_BRIGHT(),
+                                );
+                                painter.text(
+                                    egui::pos2(wave_rect.right() - 4.0, wave_rect.top() + 3.0),
+                                    egui::Align2::RIGHT_TOP,
+                                    &right_t,
+                                    egui::FontId::monospace(11.0),
+                                    theme::TEXT_BRIGHT(),
+                                );
+                            }
+                            if wave_resp.clicked() || wave_resp.dragged() {
+                                if let Some(pos) = wave_resp.interact_pointer_pos() {
+                                    let frac = ((pos.x - wave_rect.left() - inset_l)
+                                        / (wave_rect.width() - inset_l - inset_r).max(1.0))
+                                    .clamp(0.0, 1.0)
+                                        as f64;
+                                    let seek = if live {
+                                        snap.live_window_start + frac * snap.live_window_secs
+                                    } else {
+                                        frac * dur
+                                    };
+                                    self.engine.send(EngineCommand::Seek(seek.max(0.0)));
+                                }
                             }
                         }
 
@@ -7625,6 +7692,23 @@ impl eframe::App for HiFiApp {
                                         &snap.pitch
                                     };
                                     draw_pitch_contour(
+                                        ui,
+                                        gram_rect,
+                                        contour,
+                                        wave_progress,
+                                        self.f0_min_hz,
+                                        self.f0_max_hz,
+                                        inset_l,
+                                        inset_r,
+                                    );
+                                }
+                                VizModePersist::Staff => {
+                                    let contour = if live && !snap.live_pitch.hz.is_empty() {
+                                        &snap.live_pitch
+                                    } else {
+                                        &snap.pitch
+                                    };
+                                    draw_staff_band(
                                         ui,
                                         gram_rect,
                                         contour,
@@ -8247,22 +8331,271 @@ fn draw_pitch_contour(
             .min(contour.cols - 1);
         if let (Some(&hz), Some(&conf)) = (contour.hz.get(idx), contour.conf.get(idx)) {
             if hz >= f_min && hz <= f_max && conf >= 0.25 {
-                let midi = 69.0 + 12.0 * (hz / 440.0).log2();
-                let names = [
-                    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
-                ];
-                let nearest = midi.round();
-                let name = names[(nearest as i32).rem_euclid(12) as usize];
-                let octave = (nearest as i32) / 12 - 1;
-                let cents = (midi - nearest) * 100.0;
                 painter.text(
                     egui::pos2(plot.left() + 4.0, plot.top() + 4.0),
                     egui::Align2::LEFT_TOP,
-                    format!("{hz:.1} Hz  {name}{octave} {cents:+.0}¢"),
+                    pitch_readout_text(hz),
                     viz_axis_font(),
                     theme::TEXT_BRIGHT(),
                 );
             }
+        }
+    }
+
+    let px = plot.left() + plot.width() * progress.clamp(0.0, 1.0);
+    painter.vline(
+        px,
+        plot.y_range(),
+        egui::Stroke::new(2.0_f32, theme::TEXT_BRIGHT()),
+    );
+}
+
+fn pitch_readout_text(hz: f32) -> String {
+    let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+    let nearest = midi.round();
+    let cents = (midi - nearest) * 100.0;
+    format!("{hz:.1} Hz  {} {cents:+.0}¢", note_name_from_midi(nearest as i32))
+}
+
+fn note_name_from_midi(midi: i32) -> String {
+    let names = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    format!(
+        "{}{}",
+        names[midi.rem_euclid(12) as usize],
+        midi.div_euclid(12) - 1
+    )
+}
+
+/// Natural note name for a staff line (diatonic step, C4 = 28).
+fn staff_line_name(step: i32) -> String {
+    const LETTERS: [&str; 7] = ["C", "D", "E", "F", "G", "A", "B"];
+    format!(
+        "{}{}",
+        LETTERS[step.rem_euclid(7) as usize],
+        step.div_euclid(7)
+    )
+}
+
+/// Treble-staff pitch band: absolute pitch against time, no rhythm notation.
+/// Snapped pitch segments sit on the staff, with the raw F0 curve overlaid so
+/// vibrato and intonation stay visible. The vertical window follows the voiced
+/// range of the current page.
+fn draw_staff_band(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    contour: &crate::engine::pitch::PitchContour,
+    progress: f32,
+    f_min: f32,
+    f_max: f32,
+    inset_l: f32,
+    inset_r: f32,
+) {
+    use crate::engine::pitch::{midi_from_hz, staff_step_from_midi};
+
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, 0.0, theme::BG_PANEL());
+    painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
+
+    let f_min = f_min.clamp(30.0, 500.0);
+    let f_max = f_max.clamp(500.0, 4000.0);
+    let plot = viz_time_plot(rect, inset_l, inset_r);
+    let n = contour.cols.max(1);
+    let cols = contour.cols.min(contour.hz.len());
+    let voiced_hz = |i: usize| -> Option<f32> {
+        if i >= cols {
+            return None;
+        }
+        let hz = contour.hz[i];
+        let conf = contour.conf.get(i).copied().unwrap_or(0.0);
+        (hz > 0.0 && hz >= f_min && hz <= f_max && conf >= 0.25).then_some(hz)
+    };
+
+    // Fixed staff geometry: the pitch search range (the F0 floor/ceiling
+    // sliders) doubles as the vertical view range, so the five lines never
+    // move from page to page.
+    let mut step_lo = staff_step_from_midi(midi_from_hz(f_min) - 0.5);
+    let mut step_hi = staff_step_from_midi(midi_from_hz(f_max) + 0.5);
+    if step_hi - step_lo < 10.0 {
+        let mid = (step_lo + step_hi) * 0.5;
+        step_lo = mid - 5.0;
+        step_hi = mid + 5.0;
+    }
+    step_lo -= 0.5;
+    step_hi += 0.5;
+    let y_for_step = |step: f32| -> f32 {
+        plot.top() + (step_hi - step) / (step_hi - step_lo) * plot.height()
+    };
+    let step_h = plot.height() / (step_hi - step_lo).max(1.0);
+
+    // Full staff grid over the fixed pitch range: the five treble lines
+    // (E4 G4 B4 D5 F5, steps 30..38) are solid and heavier; every further
+    // line above/below is dashed and still carries its note name, so notes
+    // outside the five main lines keep an absolute pitch reference.
+    let first_line = step_lo.ceil() as i32;
+    let last_line = step_hi.floor() as i32;
+    let mut last_label_y = f32::NAN;
+    for step in first_line..=last_line {
+        if step.rem_euclid(2) != 0 {
+            continue;
+        }
+        let y = y_for_step(step as f32);
+        if y < plot.top() - 0.5 || y > plot.bottom() + 0.5 {
+            continue;
+        }
+        if (30..=38).contains(&step) {
+            painter.hline(
+                plot.x_range(),
+                y,
+                egui::Stroke::new(1.5_f32, theme::BORDER()),
+            );
+        } else {
+            painter.extend(egui::Shape::dashed_line(
+                &[
+                    egui::pos2(plot.left(), y),
+                    egui::pos2(plot.right(), y),
+                ],
+                egui::Stroke::new(1.0_f32, theme::BORDER().gamma_multiply(0.65)),
+                5.0,
+                4.0,
+            ));
+        }
+        if last_label_y.is_finite() && (y - last_label_y).abs() < 10.0 {
+            continue;
+        }
+        last_label_y = y;
+        painter.text(
+            egui::pos2(rect.left() + VIZ_EDGE_PAD, y),
+            egui::Align2::LEFT_CENTER,
+            staff_line_name(step),
+            viz_axis_font(),
+            theme::TEXT_DIM(),
+        );
+    }
+
+    if contour.cols == 0 || contour.hz.is_empty() {
+        painter.text(
+            plot.center(),
+            egui::Align2::CENTER_CENTER,
+            "staff",
+            egui::FontId::proportional(12.0),
+            theme::TEXT_DIM(),
+        );
+    } else {
+        // Quantize each frame to a semitone, but only switch after the new
+        // note has held for a few frames; vibrato that crosses a boundary
+        // must not produce a string of semitone flicker.
+        let mut runs: Vec<(usize, usize, i32)> = Vec::new();
+        let mut cur: Option<(i32, usize)> = None;
+        let mut pending: Option<(i32, usize)> = None;
+        for i in 0..cols {
+            let Some(hz) = voiced_hz(i) else {
+                if let Some((note, start)) = cur.take() {
+                    if i > start {
+                        runs.push((start, i, note));
+                    }
+                }
+                pending = None;
+                continue;
+            };
+            let near = midi_from_hz(hz).round() as i32;
+            match cur {
+                None => {
+                    cur = Some((near, i));
+                    pending = None;
+                }
+                Some((note, start)) => {
+                    if near == note {
+                        pending = None;
+                    } else {
+                        let moved = match pending {
+                            Some((p, count)) if p == near => count + 1,
+                            _ => 1,
+                        };
+                        if moved >= 3 {
+                            if i > start {
+                                runs.push((start, i, note));
+                            }
+                            cur = Some((near, i));
+                            pending = None;
+                        } else {
+                            pending = Some((near, moved));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((note, start)) = cur {
+            if cols > start {
+                runs.push((start, cols, note));
+            }
+        }
+
+        let acc = theme::ACCENT();
+        let fill = egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 105);
+        let band_h = (step_h * 0.78).clamp(2.5, 9.0);
+        for (start, end, note) in runs.iter().filter(|r| r.1 - r.0 >= 2) {
+            let step = staff_step_from_midi(*note as f32);
+            let y = y_for_step(step);
+            if y < plot.top() - 1.0 || y > plot.bottom() + 1.0 {
+                continue;
+            }
+            let x0 = plot.left() + (*start as f32 / n as f32) * plot.width();
+            let x1 = plot.left() + (*end as f32 / n as f32) * plot.width();
+            let band = egui::Rect::from_min_max(
+                egui::pos2(x0, y - band_h * 0.5),
+                egui::pos2((x1 - 0.5).max(x0 + 1.0), y + band_h * 0.5),
+            );
+            painter.rect_filled(band, band_h * 0.5, fill);
+            let pc = note.rem_euclid(12);
+            if matches!(pc, 1 | 3 | 6 | 8 | 10) {
+                painter.text(
+                    egui::pos2(x0 - 3.0, y),
+                    egui::Align2::RIGHT_CENTER,
+                    "#",
+                    egui::FontId::monospace((band_h * 1.35).clamp(7.0, 11.0)),
+                    theme::TEXT_DIM(),
+                );
+            }
+        }
+
+        // Raw F0 over the snapped segments.
+        let stroke = egui::Stroke::new(
+            1.3_f32,
+            egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 165),
+        );
+        let mut prev: Option<egui::Pos2> = None;
+        for i in 0..cols {
+            let Some(hz) = voiced_hz(i) else {
+                prev = None;
+                continue;
+            };
+            let step = staff_step_from_midi(midi_from_hz(hz));
+            let y = y_for_step(step);
+            if y < plot.top() || y > plot.bottom() {
+                prev = None;
+                continue;
+            }
+            let x = plot.left() + (i as f32 + 0.5) / n as f32 * plot.width();
+            let p = egui::pos2(x, y);
+            if let Some(q) = prev {
+                painter.line_segment([q, p], stroke);
+            }
+            prev = Some(p);
+        }
+
+        // Readout at the playhead, same wording as the pitch plot.
+        let idx = ((progress.clamp(0.0, 1.0) * contour.cols as f32) as usize)
+            .min(contour.cols - 1);
+        if let Some(hz) = voiced_hz(idx) {
+            painter.text(
+                egui::pos2(plot.left() + 4.0, plot.top() + 4.0),
+                egui::Align2::LEFT_TOP,
+                pitch_readout_text(hz),
+                viz_axis_font(),
+                theme::TEXT_BRIGHT(),
+            );
         }
     }
 

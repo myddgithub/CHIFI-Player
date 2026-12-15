@@ -126,6 +126,8 @@ pub enum VizModePersist {
     #[default]
     Spectrogram,
     Pitch,
+    /// Time-aligned staff pitch band (absolute pitch only, no rhythm).
+    Staff,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -619,5 +621,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
 

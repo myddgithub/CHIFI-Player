@@ -89,6 +89,8 @@ pub fn list_sacd_tracks(iso: &Path) -> Result<Vec<SacdTrackInfo>> {
                 .unwrap_or_else(|| "SACD".into())
         });
     let album = crate::textfix::repair(&album);
+    let disc_artist = toc.master.text.disc_artist.clone();
+    let album_artist = toc.master.text.album_artist.clone();
 
     if toc.areas.is_empty() {
         return Err(anyhow!("SACD ISO has no audio area"));
@@ -120,8 +122,15 @@ pub fn list_sacd_tracks(iso: &Path) -> Result<Vec<SacdTrackInfo>> {
                 .text
                 .title
                 .clone()
+                .filter(|title| !title.trim().is_empty())
                 .unwrap_or_else(|| format!("Track {}", t.number));
-            let artist = t.text.performer.clone().unwrap_or_default();
+            // Not every SACD has a per-track performer; fall back to the disc
+            // or album artist so lyrics lookup still gets an artist to search.
+            let artist = sacd_artist(
+                t.text.performer.as_deref(),
+                disc_artist.as_deref(),
+                album_artist.as_deref(),
+            );
             let title = crate::textfix::repair(&title);
             let artist = crate::textfix::repair(&artist);
             // SACD frames are 1/75 s.
@@ -138,6 +147,16 @@ pub fn list_sacd_tracks(iso: &Path) -> Result<Vec<SacdTrackInfo>> {
         }
     }
     Ok(out)
+}
+
+fn sacd_artist(track: Option<&str>, disc: Option<&str>, album: Option<&str>) -> String {
+    [track, disc, album]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn cache_root() -> PathBuf {
@@ -458,6 +477,23 @@ mod tests {
         assert_eq!(decoded.sample_rate, 48_000);
         assert!(decoded.samples.len() > 1_000);
     }
+
+    #[test]
+    fn sacd_artist_falls_back_to_disc_then_album() {
+        assert_eq!(
+            sacd_artist(Some(" Track Artist "), Some("Disc"), Some("Album")),
+            "Track Artist"
+        );
+        assert_eq!(
+            sacd_artist(None, Some("Disc Artist"), Some("Album")),
+            "Disc Artist"
+        );
+        assert_eq!(
+            sacd_artist(Some(""), None, Some("Album Artist")),
+            "Album Artist"
+        );
+        assert_eq!(sacd_artist(None, None, None), "");
+    }
 }
 
 fn s24_sample(b: &[u8]) -> f32 {
@@ -489,4 +525,3 @@ fn write_wav_f32_stereo(path: &Path, sr: u32, left: &[f32], right: &[f32]) -> Re
     fs::write(path, out).with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
-

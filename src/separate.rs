@@ -25,6 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_CMD: &str =
     "python -m demucs.separate --two-stems=vocals -n {model} -o \"{out}\" \"{in}\"";
 pub const DEFAULT_MODEL: &str = "htdemucs";
+/// Synthetic stem-cache path marker for one track of a single-file CUE album.
+pub const CUE_MARK: &str = "|CUE|";
 
 /// Models the UI offers. Used to repair a truncated/custom saved name.
 pub const KNOWN_MODELS: &[&str] = &[
@@ -641,10 +643,21 @@ pub fn log_error(msg: &str) {
 /// Stable, human-readable cache key: file name plus a short hash of the
 /// absolute path, size and mtime. Editing or replacing the source invalidates it.
 pub fn track_key(path: &Path) -> String {
-    let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = path.to_string_lossy();
+    let (abs, meta_path, suffix) = if let Some((base, suffix)) = text.rsplit_once(CUE_MARK) {
+        let base = PathBuf::from(base);
+        let abs = fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+        (abs, base, Some(suffix.to_string()))
+    } else {
+        let abs = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        (abs, path.to_path_buf(), None)
+    };
     let mut h = DefaultHasher::new();
     abs.hash(&mut h);
-    if let Ok(meta) = fs::metadata(path) {
+    if let Some(suffix) = &suffix {
+        suffix.hash(&mut h);
+    }
+    if let Ok(meta) = fs::metadata(&meta_path) {
         meta.len().hash(&mut h);
         if let Ok(modified) = meta.modified() {
             if let Ok(d) = modified.duration_since(UNIX_EPOCH) {
@@ -663,6 +676,32 @@ pub fn track_key(path: &Path) -> String {
     format!("{name}-{:08x}", (h.finish() & 0xffff_ffff) as u32)
 }
 
+/// Cache identity for one CUE track. The audio itself is still opened through
+/// `image`; the range and CUE sheet make the stem cache per track.
+pub fn cue_source_path(
+    image: &Path,
+    cue_path: Option<&Path>,
+    track_number: u32,
+    start_secs: f64,
+    end_secs: Option<f64>,
+) -> PathBuf {
+    let cue = cue_path
+        .map(crate::m3u::path_key)
+        .unwrap_or_default();
+    let end = end_secs
+        .map(|end| format!("{end:.3}"))
+        .unwrap_or_else(|| "end".into());
+    PathBuf::from(format!(
+        "{}{}{}|{}|{:.3}|{}",
+        image.to_string_lossy(),
+        CUE_MARK,
+        cue,
+        track_number,
+        start_secs,
+        end
+    ))
+}
+
 pub fn cache_dir(path: &Path) -> PathBuf {
     cache_root().join(track_key(path))
 }
@@ -674,7 +713,11 @@ pub fn find_stems(path: &Path, sidecar: bool) -> Option<StemSet> {
     if let Some(set) = find_in_dir(&dir) {
         return Some(set);
     }
-    if !sidecar {
+    let virtual_source = path.to_string_lossy();
+    if !sidecar
+        || virtual_source.contains(CUE_MARK)
+        || virtual_source.contains("|SACD|")
+    {
         return None;
     }
     let parent = path.parent()?;
@@ -1204,18 +1247,93 @@ impl HighPass {
     }
 }
 
+/// Decode just one CUE track range at 44.1 kHz. PCM images are streamed with
+/// seek so a 60-minute image is not decoded in full; DSD and exotic containers
+/// fall back to a full decode and slice.
+pub fn decode_range_44k(
+    source: &Path,
+    start_secs: f64,
+    end_secs: Option<f64>,
+) -> Result<crate::engine::decoder::DecodedTrack, String> {
+    const SR: u32 = 44_100;
+    let start = start_secs.max(0.0);
+    let end = end_secs.map(|end| end.max(start));
+    if !is_dsd(source) {
+        if let Ok(mut stream) =
+            crate::engine::decoder::PcmStream::open(source, SR)
+        {
+            stream
+                .seek(start)
+                .map_err(|e| format!("seek {}: {e:#}", source.display()))?;
+            let target = end.map(|end| ((end - start).max(0.0) * SR as f64).round() as usize);
+            let mut samples = Vec::new();
+            let mut decoded_frames = 0usize;
+            while target.map_or(true, |target| decoded_frames < target) {
+                let want = target
+                    .map(|target| (target - decoded_frames).min(8192))
+                    .unwrap_or(8192);
+                match stream.pull(want) {
+                    Ok(chunk) if chunk.is_empty() => break,
+                    Ok(chunk) => {
+                        decoded_frames += chunk.len() / 2;
+                        samples.extend_from_slice(&chunk);
+                    }
+                    Err(e) => return Err(format!("decode {}: {e:#}", source.display())),
+                }
+            }
+            if let Some(target) = target {
+                samples.truncate(target.min(decoded_frames) * 2);
+            }
+            if !samples.is_empty() {
+                let frames = samples.len() / 2;
+                return Ok(crate::engine::decoder::DecodedTrack {
+                    sample_rate: stream.sample_rate(),
+                    channels: 2,
+                    duration_secs: frames as f64 / SR as f64,
+                    samples,
+                });
+            }
+        }
+    }
+    let full = crate::engine::decoder::decode_file(source, SR)
+        .map_err(|e| format!("decode {}: {e:#}", source.display()))?;
+    let sr = full.sample_rate.max(1) as f64;
+    let full_frames = full.samples.len() / 2;
+    let start_frame = ((start * sr).floor() as usize).min(full_frames);
+    let end_frame = end
+        .map(|end| ((end * sr).ceil() as usize).min(full_frames))
+        .unwrap_or(full_frames)
+        .max(start_frame);
+    let samples = full.samples[start_frame * 2..end_frame * 2].to_vec();
+    if samples.is_empty() {
+        return Err("empty CUE track range".into());
+    }
+    let frames = samples.len() / 2;
+    Ok(crate::engine::decoder::DecodedTrack {
+        sample_rate: SR,
+        channels: 2,
+        duration_secs: frames as f64 / SR as f64,
+        samples,
+    })
+}
+
 /// Build `vocals_hf.wav`: the vocal stem plus the original's content above
 /// `cutoff_hz`. Above the crossover this is essentially the original, so
 /// accompaniment high frequencies come back as well.
 pub fn make_vocals_hf(
     source: &Path,
+    start_secs: Option<f64>,
+    end_secs: Option<f64>,
     vocals_wav: &Path,
     out: &Path,
     cutoff_hz: f32,
     amount: f32,
 ) -> Result<(), String> {
-    let orig = crate::engine::decoder::decode_file(source, 44_100)
-        .map_err(|e| format!("decode {}: {e:#}", source.display()))?;
+    let orig = match start_secs {
+        Some(start) => decode_range_44k(source, start, end_secs)?,
+        None => crate::engine::decoder::decode_file(source, 44_100)
+            .map_err(|e| format!("decode {}: {e:#}", source.display()))?,
+    };
     let voc = crate::engine::decoder::decode_file(vocals_wav, 44_100)
         .map_err(|e| format!("decode {}: {e:#}", vocals_wav.display()))?;
     let frames = orig.samples.len().min(voc.samples.len()) / 2;
@@ -1379,6 +1497,48 @@ mod tests {
         assert_eq!(track_key(&a), track_key(&a));
         assert_ne!(track_key(&a), track_key(&b));
         assert!(track_key(&a).starts_with("a-"));
+    }
+
+    #[test]
+    fn cue_tracks_get_distinct_stem_cache_keys() {
+        let dir = temp_dir("cuekey");
+        let image = dir.join("album.flac");
+        fs::write(&image, b"audio").unwrap();
+        let cue = dir.join("album.cue");
+        let first = cue_source_path(&image, Some(&cue), 1, 0.0, Some(180.0));
+        let second = cue_source_path(&image, Some(&cue), 2, 180.0, None);
+        assert_ne!(track_key(&first), track_key(&second));
+        assert!(track_key(&first).starts_with("album-"));
+    }
+
+    #[test]
+    fn sacd_virtual_tracks_are_distinct_and_do_not_use_container_stems() {
+        let dir = temp_dir("isokey");
+        let iso = dir.join("album.iso");
+        fs::write(&iso, b"iso").unwrap();
+        let first = PathBuf::from(format!("{}|SACD|0|1", iso.display()));
+        let second = PathBuf::from(format!("{}|SACD|0|2", iso.display()));
+        assert_ne!(track_key(&first), track_key(&second));
+        fs::write(dir.join("album.vocals.wav"), b"v").unwrap();
+        assert!(find_stems(&first, true).is_none());
+    }
+
+    #[test]
+    fn cue_range_decode_keeps_only_the_selected_seconds() {
+        let dir = temp_dir("range");
+        let source = dir.join("image.wav");
+        let frames = 44_100 * 3;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for _ in 0..frames {
+            samples.push(0.5);
+            samples.push(0.5);
+        }
+        write_wav_pcm16(&source, &samples, 44_100).unwrap();
+        let decoded = decode_range_44k(&source, 1.0, Some(2.0)).unwrap();
+        let got_frames = decoded.samples.len() / 2;
+        assert!((got_frames as isize - 44_100).abs() <= 32, "{got_frames}");
+        let mean = decoded.samples.iter().sum::<f32>() / decoded.samples.len() as f32;
+        assert!((mean - 0.5).abs() < 0.02, "mean {mean}");
     }
 
     #[test]

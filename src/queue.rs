@@ -5,68 +5,83 @@ use std::time::{Duration, Instant};
 
 use crate::m3u;
 
+/// One CUE track in the session queue. `cue_path` lets the queue load a sheet
+/// that is not currently open; the track number survives CUE index edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CueQueueItem {
+    pub cue_path: PathBuf,
+    pub track_number: u32,
+    pub title: String,
+    pub artist: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QueueItem {
+    Library(PathBuf),
+    Cue(CueQueueItem),
+}
+
+impl From<PathBuf> for QueueItem {
+    fn from(path: PathBuf) -> Self {
+        Self::Library(path)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PlayQueue {
-    paths: Vec<PathBuf>,
+    items: Vec<QueueItem>,
 }
 
 impl PlayQueue {
     pub fn len(&self) -> usize {
-        self.paths.len()
+        self.items.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.paths.is_empty()
+        self.items.is_empty()
     }
 
-    pub fn paths(&self) -> &[PathBuf] {
-        &self.paths
+    pub fn items(&self) -> &[QueueItem] {
+        &self.items
     }
 
     pub fn clear(&mut self) {
-        self.paths.clear();
+        self.items.clear();
     }
 
-    pub fn push_back(&mut self, path: PathBuf) {
-        self.paths.push(path);
+    pub fn push_back(&mut self, item: impl Into<QueueItem>) {
+        self.items.push(item.into());
     }
 
-    pub fn push_front(&mut self, path: PathBuf) {
-        self.paths.insert(0, path);
+    pub fn push_front(&mut self, item: impl Into<QueueItem>) {
+        self.items.insert(0, item.into());
     }
 
     pub fn remove(&mut self, index: usize) {
-        if index < self.paths.len() {
-            self.paths.remove(index);
+        if index < self.items.len() {
+            self.items.remove(index);
         }
     }
 
-    pub fn front(&self) -> Option<&Path> {
-        self.paths.first().map(PathBuf::as_path)
+    pub fn front(&self) -> Option<&QueueItem> {
+        self.items.first()
     }
 
+    /// Only a library queue item can match an engine path directly; a CUE
+    /// item carries its own range and is resolved by the caller.
     pub fn front_matches(&self, path: &Path) -> bool {
-        self.front().is_some_and(|front| m3u::same_path(front, path))
+        matches!(
+            self.front(),
+            Some(QueueItem::Library(front)) if m3u::same_path(front, path)
+        )
     }
 
-    pub fn pop_front(&mut self) -> Option<PathBuf> {
-        if self.paths.is_empty() {
+    pub fn pop_front(&mut self) -> Option<QueueItem> {
+        if self.items.is_empty() {
             None
         } else {
-            Some(self.paths.remove(0))
+            Some(self.items.remove(0))
         }
-    }
-
-    /// Drop leading paths `playable` rejects, then pop the first accepted index.
-    pub fn pop_playable(&mut self, mut playable: impl FnMut(&Path) -> Option<usize>) -> Option<usize> {
-        while let Some(path) = self.paths.first().cloned() {
-            if let Some(idx) = playable(&path) {
-                self.paths.remove(0);
-                return Some(idx);
-            }
-            self.paths.remove(0);
-        }
-        None
     }
 }
 
@@ -101,39 +116,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn queue_front_plays_before_back_and_skips_missing() {
+    fn queue_keeps_order_and_cue_items() {
         let mut q = PlayQueue::default();
+        q.push_back(QueueItem::Cue(CueQueueItem {
+            cue_path: PathBuf::from("album.cue"),
+            track_number: 2,
+            title: "Second".into(),
+            artist: "Artist".into(),
+        }));
         q.push_back(PathBuf::from("a.flac"));
-        q.push_back(PathBuf::from("gone.flac"));
         q.push_front(PathBuf::from("next.flac"));
-        let played = q.pop_playable(|path| {
-            if path.ends_with("gone.flac") {
-                None
-            } else if path.ends_with("next.flac") {
-                Some(2)
-            } else {
-                Some(1)
-            }
-        });
-        assert_eq!(played, Some(2));
-        assert_eq!(q.len(), 2);
-        let played = q.pop_playable(|path| {
-            if path.ends_with("gone.flac") {
-                None
-            } else {
-                Some(1)
-            }
-        });
-        assert_eq!(played, Some(1));
+        assert_eq!(q.len(), 3);
+        assert!(q.front_matches(Path::new("next.flac")));
+        assert_eq!(
+            q.pop_front(),
+            Some(QueueItem::Library(PathBuf::from("next.flac")))
+        );
+        // A CUE item carries its own range, so an engine path must not consume it.
+        assert!(!q.front_matches(Path::new("a.flac")));
+        assert!(matches!(q.pop_front(), Some(QueueItem::Cue(_))));
         assert_eq!(q.len(), 1);
-        let skipped = q.pop_playable(|path| {
-            if path.ends_with("gone.flac") {
-                None
-            } else {
-                Some(0)
-            }
-        });
-        assert_eq!(skipped, None);
+        assert_eq!(
+            q.pop_front(),
+            Some(QueueItem::Library(PathBuf::from("a.flac")))
+        );
         assert!(q.is_empty());
     }
 

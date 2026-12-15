@@ -34,6 +34,16 @@ pub fn rating_key(cue_path: &Path, track: &CueTrack) -> String {
     format!("{}#{}", m3u::path_key(cue_path), track.number)
 }
 
+/// Stable per-track key for lyrics/offsets. Unlike `rating_key`, it also works
+/// for a sheet that was not loaded from disk (no `path`).
+pub fn lyrics_key(sheet: &CueSheet, track: &CueTrack) -> String {
+    let origin = match &sheet.path {
+        Some(path) => format!("cue:{}", m3u::path_key(path)),
+        None => format!("audio:{}", m3u::path_key(&track.audio)),
+    };
+    format!("{origin}#{}", track.number)
+}
+
 pub fn is_cue(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -391,6 +401,24 @@ FILE "b.wav" WAVE
     #[test]
     fn frames_are_seventy_five_per_second() {
         assert!((parse_cue_time("01:02:03").unwrap() - (62.0 + 3.0 / 75.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lyrics_key_is_distinct_for_each_cue_track() {
+        let mut sheet = parse(
+            "FILE \"disc.flac\" WAVE\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 01 03:00:00\n",
+            Path::new(r"D:\music"),
+        );
+        sheet.path = Some(PathBuf::from(r"D:\music\disc.cue"));
+        assert_ne!(
+            lyrics_key(&sheet, &sheet.tracks[0]),
+            lyrics_key(&sheet, &sheet.tracks[1])
+        );
+        sheet.path = None;
+        assert_ne!(
+            lyrics_key(&sheet, &sheet.tracks[0]),
+            lyrics_key(&sheet, &sheet.tracks[1])
+        );
     }
 
     fn scratch_dir(name: &str) -> PathBuf {

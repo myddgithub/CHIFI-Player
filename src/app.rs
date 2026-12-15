@@ -16,7 +16,7 @@ use crate::m3u;
 use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
 use crate::media_keys::{MediaCmd, OsMedia};
 use crate::persist::{self, AppState, VizModePersist};
-use crate::queue::{PlayQueue, SleepPlan};
+use crate::queue::{CueQueueItem, PlayQueue, QueueItem, SleepPlan};
 use crate::separate::{self, SepSettings, StemKind, StemSet};
 use crate::theme::{self, ThemeId};
 
@@ -49,6 +49,22 @@ enum LibFilter {
     Playlist { name: String, paths: Vec<PathBuf> },
     /// Session CUE. Track ranges live in `HiFiApp::cue`, not in the library.
     Cue { name: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LyricsPick {
+    Auto,
+    Local,
+    Online(lyrics::LyricsProvider),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SepTarget {
+    base: PathBuf,
+    key: PathBuf,
+    cue_index: Option<usize>,
+    cue_start: f64,
+    cue_end: Option<f64>,
 }
 
 /// Background cover resolve result: track path → optional image path.
@@ -118,6 +134,13 @@ pub struct HiFiApp {
     stem_probe_rx: Option<mpsc::Receiver<(PathBuf, Option<StemSet>)>>,
     /// Original track the cached `sep_stems` were produced from.
     sep_base: Option<PathBuf>,
+    /// Stem cache identity: equal to `sep_base` for a normal file or an ISO
+    /// track; synthetic and per-track for a CUE image.
+    sep_key: Option<PathBuf>,
+    /// CUE track the current stems were generated for (if any).
+    sep_cue_index: Option<usize>,
+    sep_cue_start: f64,
+    sep_cue_end: Option<f64>,
     /// Which source is playing right now (original mix / vocals / instrumental).
     stem_view: StemKind,
     /// Active lyric line font size in points (inactive ≈ size − 2).
@@ -220,6 +243,19 @@ pub struct HiFiApp {
     probe_cursor: usize,
     lyrics: LyricsDoc,
     lyrics_key: Option<String>,
+    /// Metadata for the current lookup; CUE tracks use the sheet's title,
+    /// performer, album, and range instead of the image's library row.
+    lyrics_query: Option<lyrics::LyricsQuery>,
+    /// Audio/container file used for the local `.lrc` check.
+    lyrics_local_path: Option<PathBuf>,
+    /// The loaded lyric's timestamps are relative to this track, not to the
+    /// whole CUE image.
+    lyrics_track_relative: bool,
+    /// Selected lyric source for the current track.
+    lyrics_pick: LyricsPick,
+    /// Lookup generation: stale local/network results must not replace a
+    /// newer manual source selection.
+    lyrics_seq: u64,
     lyrics_status: String,
     /// Current track lyrics timeline offset (secs). + = earlier, − = later.
     lyrics_offset_secs: f64,
@@ -641,6 +677,10 @@ impl HiFiApp {
             sep_stems: None,
             stem_probe_rx: None,
             sep_base: None,
+            sep_key: None,
+            sep_cue_index: None,
+            sep_cue_start: 0.0,
+            sep_cue_end: None,
             stem_view: StemKind::Original,
             lyrics_font_size,
             last_track_path,
@@ -706,6 +746,11 @@ impl HiFiApp {
             probe_cursor: 0,
             lyrics: LyricsDoc::default(),
             lyrics_key: None,
+            lyrics_query: None,
+            lyrics_local_path: None,
+            lyrics_track_relative: false,
+            lyrics_pick: LyricsPick::Auto,
+            lyrics_seq: 0,
             lyrics_status: String::new(),
             lyrics_offset_secs: 0.0,
             lyrics_offsets,
@@ -863,10 +908,11 @@ impl HiFiApp {
             } else {
                 Some(path.clone())
             };
-            if let Some(path) = persist_path {
-                self.last_track_path = Some(path);
-                self.last_position_secs = snap.position_secs.max(0.0);
+            if let Some(persist_path) = persist_path {
+                self.last_track_path = Some(persist_path);
             }
+            self.last_position_secs =
+                self.base_position_for(path, snap.position_secs);
         }
         let state = self.capture_state();
         if let Err(e) = persist::save(&state) {
@@ -1526,6 +1572,7 @@ impl HiFiApp {
             self.status_line = self.tr().tf("cue_missing", &track.title);
             return;
         }
+        self.refresh_stems();
         if let Some(lib) = self
             .library
             .tracks
@@ -1539,8 +1586,8 @@ impl HiFiApp {
                 .tracks
                 .iter()
                 .position(|t| m3u::same_path(&t.path, &track.audio));
-            self.begin_lyrics_for(&lib);
         }
+        self.begin_lyrics_for_cue(&sheet, index);
         let snap = self.engine.snapshot();
         let same = snap
             .path
@@ -1750,6 +1797,9 @@ impl HiFiApp {
         let duration_hdr = tr.t("duration");
         let rate_hint = tr.t("rate_album_hint");
         let album_fav_add = tr.t("album_fav_add");
+        let album_fav_clear = tr.t("album_fav_clear");
+        let queue_add = tr.t("queue_add");
+        let queue_next_label = tr.t("queue_next");
         let col_widths = |total: f32| -> (f32, f32) {
             let fixed = num_w + star_w + dur_w + gap * 4.0;
             let rest = (total - fixed).max(0.0);
@@ -1827,6 +1877,8 @@ impl HiFiApp {
         let mut play: Option<usize> = None;
         let mut rating_set: Option<(usize, u8)> = None;
         let mut sheet_rating_set: Option<u8> = None;
+        let mut queue_action: Option<(usize, bool)> = None;
+        let mut sheet_fav_toggle: Option<bool> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, row_h, sheet.tracks.len(), |ui, range| {
@@ -1864,6 +1916,25 @@ impl HiFiApp {
                             },
                         );
                     }
+                    row_resp.context_menu(|ui| {
+                        if ui.button(&queue_next_label).clicked() {
+                            queue_action = Some((i, true));
+                            ui.close_menu();
+                        }
+                        if ui.button(&queue_add).clicked() {
+                            queue_action = Some((i, false));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button(&album_fav_add).clicked() {
+                            sheet_fav_toggle = Some(true);
+                            ui.close_menu();
+                        }
+                        if ui.button(&album_fav_clear).clicked() {
+                            sheet_fav_toggle = Some(false);
+                            ui.close_menu();
+                        }
+                    });
                     let (title_w, artist_w) = col_widths(row_rect.width());
                     let mut x = row_rect.left();
                     let cell = |x0: f32, w: f32| {
@@ -2005,6 +2076,21 @@ impl HiFiApp {
         }
         if let Some(rating) = sheet_rating_set {
             self.set_cue_sheet_rating(rating);
+        }
+        if let Some((i, front)) = queue_action {
+            self.enqueue_cue(i, front);
+        }
+        if let Some(add) = sheet_fav_toggle {
+            let stars = if add { 5 } else { 0 };
+            let count = self.cue.as_ref().map(|sheet| sheet.tracks.len()).unwrap_or(0);
+            self.set_cue_sheet_rating(stars);
+            if count > 0 {
+                self.status_line = if add {
+                    self.tr().tf("album_fav_ok", count)
+                } else {
+                    self.tr().tf("album_fav_cleared", count)
+                };
+            }
         }
     }
 
@@ -2163,9 +2249,20 @@ impl HiFiApp {
         }
     }
 
-    fn begin_lyrics_for(&mut self, track: &crate::library::Track) {
-        let key = lyrics::track_key(&track.path);
+    fn begin_lyrics_query(
+        &mut self,
+        query: lyrics::LyricsQuery,
+        local_path: PathBuf,
+        pick: LyricsPick,
+    ) {
+        self.lyrics_seq = self.lyrics_seq.wrapping_add(1);
+        let request_id = self.lyrics_seq;
+        let key = query.key.clone();
+        let sidecar_stem = query.sidecar_stem.clone();
         self.lyrics_key = Some(key.clone());
+        self.lyrics_query = Some(query);
+        self.lyrics_local_path = Some(local_path.clone());
+        self.lyrics_pick = pick;
         self.lyrics_offset_secs = self
             .lyrics_offsets
             .get(&key)
@@ -2173,23 +2270,127 @@ impl HiFiApp {
             .unwrap_or(0.0)
             .clamp(-30.0, 30.0);
         self.lyrics = LyricsDoc::default();
+        self.lyrics_track_relative = false;
         // Never stat the audio's folder on the UI thread: a stalled network
         // share would freeze the window on every track change. Check the
         // sidecar .lrc in the background, then fall back to the network.
         self.lyrics_need_duration_retry = false;
         self.lyrics_status = self.tr().t("lyrics_loading");
-        let tx = self.lyrics_tx.clone();
-        let path = track.path.clone();
-        std::thread::Builder::new()
-            .name("lyrics-local".into())
+        match pick {
+            LyricsPick::Auto | LyricsPick::Local => {
+                let tx = self.lyrics_tx.clone();
+                std::thread::Builder::new()
+                    .name("lyrics-local".into())
+                    .spawn(move || {
+                        let loaded = lyrics::load_local_info(
+                            &local_path,
+                            sidecar_stem.as_deref(),
+                        );
+                        let (track_relative, doc) = match loaded {
+                            Some((doc, track_relative)) => {
+                                (track_relative, Some(doc))
+                            }
+                            None => (false, None),
+                        };
+                        let _ = tx.send(lyrics::LyricsMsg::LocalChecked {
+                            track_key: key.clone(),
+                            request_id,
+                            track_relative,
+                            doc,
+                        });
+                    })
+                    .ok();
+            }
+            LyricsPick::Online(_) => {
+                self.lyrics_need_duration_retry = true;
+            }
+        }
+    }
+
+    fn begin_lyrics_for(&mut self, track: &crate::library::Track) {
+        // A CUE track is a range in one image. The library row is the image,
+        // so look up lyrics with the title/performer/album shown in the sheet.
+        if let Some(cue_track) = self.current_cue_track(Some(&track.path)).cloned() {
+            if let Some(sheet) = self.cue.clone() {
+                let query = lyrics::LyricsQuery::from_cue(&sheet, &cue_track, Some(track));
+                if self.lyrics_key.as_deref() == Some(query.key.as_str()) {
+                    return;
+                }
+                self.begin_lyrics_query(query, track.path.clone(), LyricsPick::Auto);
+                return;
+            }
+        }
+        let query = lyrics::LyricsQuery::from_track(track);
+        if self.lyrics_key.as_deref() == Some(query.key.as_str())
+            && (self.lyrics_pick != LyricsPick::Auto || !self.lyrics.lines.is_empty())
+        {
+            return;
+        }
+        self.begin_lyrics_query(query, track.path.clone(), LyricsPick::Auto);
+    }
+
+    /// Lyrics for one CUE track, using the metadata displayed in its playlist.
+    fn begin_lyrics_for_cue(&mut self, sheet: &cue::CueSheet, index: usize) {
+        let Some(cue_track) = sheet.tracks.get(index) else {
+            return;
+        };
+        let fallback = self
+            .library
+            .tracks
+            .iter()
+            .find(|track| m3u::same_path(&track.path, &cue_track.audio));
+        let query = lyrics::LyricsQuery::from_cue(sheet, cue_track, fallback);
+        let local_path = cue_track.audio.clone();
+        self.begin_lyrics_query(query, local_path, LyricsPick::Auto);
+    }
+
+    /// Re-run the current track's lookup against one manually picked source.
+    fn request_lyrics_pick(&mut self, pick: LyricsPick) {
+        let (query, local_path) = match (
+            self.lyrics_query.clone(),
+            self.lyrics_local_path.clone(),
+        ) {
+            (Some(query), Some(path)) => (query, path),
+            _ => {
+                let Some(track) = self
+                    .selected
+                    .and_then(|index| self.library.tracks.get(index))
+                    .cloned()
+                else {
+                    return;
+                };
+                (lyrics::LyricsQuery::from_track(&track), track.path.clone())
+            }
+        };
+        self.begin_lyrics_query(query, local_path, pick);
+    }
+
+    fn lyrics_provider_label(&self, id: &str) -> String {
+        lyrics::LyricsProvider::from_id(id)
+            .map(|provider| self.tr().t(provider.label_key()))
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// Persist a fetched online lyric next to the audio file. Long containers
+    /// use the track-numbered sidecar stem from `LyricsQuery`.
+    fn save_lyrics_async(&self) {
+        if self.lyrics.lines.is_empty() {
+            return;
+        }
+        let (Some(query), Some(audio_path)) = (
+            self.lyrics_query.as_ref(),
+            self.lyrics_local_path.as_ref(),
+        ) else {
+            return;
+        };
+        let doc = self.lyrics.clone();
+        let audio_path = audio_path.clone();
+        let sidecar_stem = query.sidecar_stem.clone();
+        let _ = std::thread::Builder::new()
+            .name("lyrics-save".into())
             .spawn(move || {
-                let doc = lyrics::load_local(&path);
-                let _ = tx.send(lyrics::LyricsMsg::LocalChecked {
-                    track_key: key.clone(),
-                    doc,
-                });
-            })
-            .ok();
+                let _ = lyrics::save_local(&doc, &audio_path, sidecar_stem.as_deref());
+            });
     }
 
     /// Adjust lyrics timeline: positive = earlier (向前), negative = later (向后).
@@ -2224,9 +2425,19 @@ impl HiFiApp {
     fn poll_lyrics(&mut self, duration_secs: f64) {
         while let Ok(msg) = self.lyrics_rx.try_recv() {
             match msg {
-                LyricsMsg::Ready { track_key, doc } => {
-                    if self.lyrics_key.as_deref() == Some(track_key.as_str()) {
+                LyricsMsg::Ready {
+                    track_key,
+                    request_id,
+                    doc,
+                } => {
+                    if self.lyrics_key.as_deref() == Some(track_key.as_str())
+                        && request_id == self.lyrics_seq
+                    {
                         self.lyrics = doc;
+                        self.lyrics_track_relative = self
+                            .lyrics_query
+                            .as_ref()
+                            .is_some_and(|query| query.start_secs.is_some());
                         self.lyrics_need_duration_retry = false;
                         self.lyrics_status = match self.lyrics.source {
                             LyricsSource::Local => self.tr().t("lyrics_local"),
@@ -2234,24 +2445,37 @@ impl HiFiApp {
                                 if self.lyrics.provider.is_empty() {
                                     self.tr().t("lyrics_network")
                                 } else {
+                                    let provider =
+                                        self.lyrics_provider_label(&self.lyrics.provider);
                                     format!(
                                         "{} · {}",
                                         self.tr().t("lyrics_network"),
-                                        self.lyrics.provider
+                                        provider
                                     )
                                 }
                             }
                             LyricsSource::None => String::new(),
                         };
+                        if self.lyrics.source == LyricsSource::Network {
+                            self.save_lyrics_async();
+                        }
                     }
                 }
-                LyricsMsg::Failed { track_key, message } => {
+                LyricsMsg::Failed {
+                    track_key,
+                    request_id,
+                    message,
+                } => {
                     if self.lyrics_key.as_deref() == Some(track_key.as_str())
+                        && request_id == self.lyrics_seq
                         && self.lyrics.lines.is_empty()
                     {
                         self.lyrics_need_duration_retry = false;
                         self.lyrics_status = if message.is_empty()
                             || message.contains("no lyrics")
+                            || message.contains("no songs")
+                            || message.contains("no hits")
+                            || message.contains("no matching")
                             || message.contains("empty")
                         {
                             self.tr().t("lyrics_none")
@@ -2260,14 +2484,23 @@ impl HiFiApp {
                         };
                     }
                 }
-                LyricsMsg::LocalChecked { track_key, doc } => {
-                    if self.lyrics_key.as_deref() == Some(track_key.as_str()) {
+                LyricsMsg::LocalChecked {
+                    track_key,
+                    request_id,
+                    track_relative,
+                    doc,
+                } => {
+                    if self.lyrics_key.as_deref() == Some(track_key.as_str())
+                        && request_id == self.lyrics_seq
+                    {
                         if let Some(doc) = doc {
-                            if self.lyrics.lines.is_empty() {
-                                self.lyrics = doc;
-                                self.lyrics_need_duration_retry = false;
-                                self.lyrics_status = self.tr().t("lyrics_local");
-                            }
+                            self.lyrics = doc;
+                            self.lyrics_track_relative = track_relative;
+                            self.lyrics_need_duration_retry = false;
+                            self.lyrics_status = self.tr().t("lyrics_local");
+                        } else if self.lyrics_pick == LyricsPick::Local {
+                            self.lyrics_need_duration_retry = false;
+                            self.lyrics_status = self.tr().t("lyrics_local_missing");
                         } else {
                             // No local file: allow the network lookup once the
                             // engine knows the duration.
@@ -2277,21 +2510,29 @@ impl HiFiApp {
                 }
             }
         }
-        if self.lyrics_need_duration_retry && duration_secs >= 1.0 {
-            if let Some(idx) = self.selected {
-                if let Some(t) = self.library.tracks.get(idx).cloned() {
-                    let key = lyrics::track_key(&t.path);
-                    if self.lyrics_key.as_deref() == Some(key.as_str()) {
-                        self.lyrics_need_duration_retry = false;
-                        lyrics::fetch_async(
-                            key,
-                            t.title,
-                            t.artist,
-                            t.album,
-                            duration_secs,
-                            self.lyrics_tx.clone(),
-                        );
-                    }
+        if self.lyrics_need_duration_retry
+            && matches!(self.lyrics_pick, LyricsPick::Auto | LyricsPick::Online(_))
+        {
+            if let Some(query) = self.lyrics_query.clone() {
+                let lookup_duration = query.duration(duration_secs);
+                if self.lyrics_key.as_deref() == Some(query.key.as_str())
+                    && lookup_duration >= 1.0
+                {
+                    self.lyrics_need_duration_retry = false;
+                    let provider = match self.lyrics_pick {
+                        LyricsPick::Online(provider) => Some(provider),
+                        _ => None,
+                    };
+                    lyrics::fetch_async(
+                        query.key,
+                        self.lyrics_seq,
+                        query.title,
+                        query.artist,
+                        query.album,
+                        lookup_duration,
+                        provider,
+                        self.lyrics_tx.clone(),
+                    );
                 }
             }
         }
@@ -2414,9 +2655,30 @@ impl HiFiApp {
             return;
         }
         if self.mode != PlaybackMode::RepeatOne {
-            if let Some(path) = self.queue_front_path() {
-                self.engine.send(EngineCommand::PrimeNext(path));
-                return;
+            loop {
+                let Some(item) = self.play_queue.front().cloned() else {
+                    break;
+                };
+                match item {
+                    QueueItem::Library(path) => {
+                        if self
+                            .library
+                            .tracks
+                            .iter()
+                            .any(|track| m3u::same_path(&track.path, &path))
+                        {
+                            self.engine.send(EngineCommand::PrimeNext(path));
+                            return;
+                        }
+                        self.play_queue.pop_front();
+                    }
+                    QueueItem::Cue(_) => {
+                        // A CUE item is a range; priming the whole image would
+                        // play the wrong audio. Play it through the normal queue path.
+                        self.engine.send(EngineCommand::DropPrime);
+                        return;
+                    }
+                }
             }
         }
         let Some(next_idx) = self.next_visible_index(1) else {
@@ -2437,35 +2699,68 @@ impl HiFiApp {
         self.skip_anchor_cmd = self.last_engine_cmd.clone();
     }
 
-    /// First queued path that is still in the library. Drops missing heads.
-    fn queue_front_path(&mut self) -> Option<PathBuf> {
-        while let Some(path) = self.play_queue.front().map(|p| p.to_path_buf()) {
-            if self
-                .library
-                .tracks
-                .iter()
-                .any(|track| m3u::same_path(&track.path, &path))
-            {
-                return Some(path);
+    /// Play one queued item. Returns false for a missing library file so the
+    /// caller can drop it and try the next queued item.
+    fn play_queued_item(&mut self, item: QueueItem) -> bool {
+        match item {
+            QueueItem::Library(path) => {
+                let Some(idx) = self
+                    .library
+                    .tracks
+                    .iter()
+                    .position(|track| m3u::same_path(&track.path, &path))
+                else {
+                    return false;
+                };
+                let changed = self
+                    .engine
+                    .snapshot()
+                    .path
+                    .as_ref()
+                    .is_none_or(|playing| !m3u::same_path(playing, &path));
+                if changed {
+                    self.arm_queue_skip();
+                }
+                self.play_index(idx);
+                true
             }
-            self.play_queue.pop_front();
-        }
-        None
-    }
-
-    fn pop_queue_index(&mut self) -> Option<usize> {
-        loop {
-            let path = self.play_queue.front()?.to_path_buf();
-            if let Some(idx) = self
-                .library
-                .tracks
-                .iter()
-                .position(|track| m3u::same_path(&track.path, &path))
-            {
-                self.play_queue.pop_front();
-                return Some(idx);
+            QueueItem::Cue(cue_item) => {
+                let same_sheet = self
+                    .cue
+                    .as_ref()
+                    .and_then(|sheet| sheet.path.as_deref())
+                    .is_some_and(|path| m3u::same_path(path, &cue_item.cue_path));
+                if !same_sheet {
+                    self.open_cue_files(std::slice::from_ref(&cue_item.cue_path));
+                }
+                let Some((index, target)) = self.cue.as_ref().and_then(|sheet| {
+                    if !sheet
+                        .path
+                        .as_deref()
+                        .is_some_and(|path| m3u::same_path(path, &cue_item.cue_path))
+                    {
+                        return None;
+                    }
+                    let index = sheet
+                        .tracks
+                        .iter()
+                        .position(|track| track.number == cue_item.track_number)?;
+                    Some((index, sheet.tracks[index].audio.clone()))
+                }) else {
+                    return false;
+                };
+                let changed = self
+                    .engine
+                    .snapshot()
+                    .path
+                    .as_ref()
+                    .is_none_or(|playing| !m3u::same_path(playing, &target));
+                if changed {
+                    self.arm_queue_skip();
+                }
+                self.play_cue(index);
+                true
             }
-            self.play_queue.pop_front();
         }
     }
 
@@ -2476,10 +2771,44 @@ impl HiFiApp {
         let title = track.title.clone();
         let path = track.path.clone();
         if front {
-            self.play_queue.push_front(path);
+            self.play_queue.push_front(QueueItem::Library(path));
             self.status_line = self.tr().tf("queue_next_ok", title);
         } else {
-            self.play_queue.push_back(path);
+            self.play_queue.push_back(QueueItem::Library(path));
+            self.status_line = self.tr().tf("queue_added", title);
+        }
+        self.prime_following_track();
+    }
+
+    /// Queue one track from the open CUE sheet. The item stores the sheet path
+    /// and track number, so it still resolves if the sheet is reopened later.
+    fn enqueue_cue(&mut self, index: usize, front: bool) {
+        let Some(sheet) = self.cue.as_ref() else {
+            return;
+        };
+        let Some(cue_path) = sheet.path.clone() else {
+            return;
+        };
+        let Some(track) = sheet.tracks.get(index) else {
+            return;
+        };
+        let title = track.title.clone();
+        let artist = if !track.performer.trim().is_empty() {
+            track.performer.clone()
+        } else {
+            sheet.performer.clone()
+        };
+        let item = QueueItem::Cue(CueQueueItem {
+            cue_path,
+            track_number: track.number,
+            title: title.clone(),
+            artist,
+        });
+        if front {
+            self.play_queue.push_front(item);
+            self.status_line = self.tr().tf("queue_next_ok", title);
+        } else {
+            self.play_queue.push_back(item);
             self.status_line = self.tr().tf("queue_added", title);
         }
         self.prime_following_track();
@@ -2563,9 +2892,18 @@ impl HiFiApp {
                 self.play_queue.clear();
                 self.prime_following_track();
             }
-            if let Some(idx) = self.selected {
+            let cue_current = if matches!(self.lib_filter, LibFilter::Cue { .. }) {
+                self.cue_index
+            } else {
+                None
+            };
+            if self.selected.is_some() || cue_current.is_some() {
                 if ui.button(tr.t("queue_add_current")).clicked() {
-                    self.enqueue(idx, false);
+                    if let Some(index) = cue_current {
+                        self.enqueue_cue(index, false);
+                    } else if let Some(idx) = self.selected {
+                        self.enqueue(idx, false);
+                    }
                 }
             }
         });
@@ -2578,24 +2916,27 @@ impl HiFiApp {
             return;
         }
         let remove_label = tr.t("queue_remove");
-        let paths: Vec<PathBuf> = self.play_queue.paths().to_vec();
+        let items: Vec<QueueItem> = self.play_queue.items().to_vec();
         let mut remove_at: Option<usize> = None;
         let mut play_at: Option<usize> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for (row, path) in paths.iter().enumerate() {
-                    let title = self
-                        .library
-                        .tracks
-                        .iter()
-                        .find(|track| m3u::same_path(&track.path, path))
-                        .map(|track| track.title.clone())
-                        .unwrap_or_else(|| {
-                            path.file_name()
-                                .map(|s| s.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string())
-                        });
+                for (row, item) in items.iter().enumerate() {
+                    let title = match item {
+                        QueueItem::Library(path) => self
+                            .library
+                            .tracks
+                            .iter()
+                            .find(|track| m3u::same_path(&track.path, path))
+                            .map(|track| track.title.clone())
+                            .unwrap_or_else(|| {
+                                path.file_name()
+                                    .map(|s| s.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| path.display().to_string())
+                            }),
+                        QueueItem::Cue(cue) => cue.title.clone(),
+                    };
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!("{:>2}", row + 1))
@@ -2624,18 +2965,10 @@ impl HiFiApp {
             remove_at = None;
         }
         if let Some(row) = play_at {
-            let path = self.play_queue.paths().get(row).cloned();
+            let item = self.play_queue.items().get(row).cloned();
             self.play_queue.remove(row);
-            if let Some(path) = path {
-                if let Some(idx) = self
-                    .library
-                    .tracks
-                    .iter()
-                    .position(|track| m3u::same_path(&track.path, &path))
-                {
-                    self.arm_queue_skip();
-                    self.play_index(idx);
-                }
+            if let Some(item) = item {
+                let _ = self.play_queued_item(item);
             }
             self.prime_following_track();
         } else if let Some(row) = remove_at {
@@ -2683,10 +3016,10 @@ impl HiFiApp {
 
     fn play_next(&mut self, dir: i32) {
         if dir > 0 && self.mode != PlaybackMode::RepeatOne {
-            if let Some(idx) = self.pop_queue_index() {
-                self.arm_queue_skip();
-                self.play_index(idx);
-                return;
+            while let Some(item) = self.play_queue.pop_front() {
+                if self.play_queued_item(item) {
+                    return;
+                }
             }
         }
         if matches!(self.lib_filter, LibFilter::Cue { .. }) && self.cue.is_some() {
@@ -3839,42 +4172,128 @@ impl HiFiApp {
         })
     }
 
-    /// Re-check the stem cache when the playing track changes.
-    fn refresh_stems(&mut self) {
-        let Some(cur) = self
-            .engine
-            .snapshot()
+    /// The engine reports a stem's own 0-based position. Session resume stores
+    /// the original CUE image's absolute position instead.
+    fn base_position_for(&self, path: &Path, position_secs: f64) -> f64 {
+        if self.is_stem_path(path) && self.sep_cue_index.is_some() {
+            (position_secs + self.sep_cue_start).max(0.0)
+        } else {
+            position_secs.max(0.0)
+        }
+    }
+
+    /// The logical source whose stems the UI currently targets. A CUE track is
+    /// represented by its whole image plus a synthetic per-track cache key.
+    fn sep_target(&self) -> Option<SepTarget> {
+        let snap = self.engine.snapshot();
+        if let Some(path) = snap.path.as_ref() {
+            if self.is_stem_path(path) {
+                if let (Some(base), Some(key)) =
+                    (self.sep_base.clone(), self.sep_key.clone())
+                {
+                    return Some(SepTarget {
+                        base,
+                        key,
+                        cue_index: self.sep_cue_index,
+                        cue_start: self.sep_cue_start,
+                        cue_end: self.sep_cue_end,
+                    });
+                }
+            }
+        }
+        if let Some(sheet) = self.cue.as_ref() {
+            let engine_on_cue = snap.path.as_ref().is_some_and(|path| {
+                sheet
+                    .tracks
+                    .iter()
+                    .any(|track| m3u::same_path(&track.audio, path))
+            });
+            let cue_active = engine_on_cue
+                || (snap.path.is_none()
+                    && matches!(self.lib_filter, LibFilter::Cue { .. }));
+            if cue_active {
+                let index = self
+                    .cue_index
+                    .or_else(|| {
+                        snap.path.as_ref().and_then(|path| {
+                            cue::track_at(&sheet.tracks, path, snap.position_secs)
+                        })
+                    })
+                    .or_else(|| {
+                        matches!(self.lib_filter, LibFilter::Cue { .. })
+                            .then_some(0usize)
+                    });
+                if let Some(index) = index {
+                    if let Some(track) = sheet.tracks.get(index) {
+                        let base = track.audio.clone();
+                        let key = separate::cue_source_path(
+                            &base,
+                            sheet.path.as_deref(),
+                            track.number,
+                            track.start_secs,
+                            track.end_secs,
+                        );
+                        return Some(SepTarget {
+                            base,
+                            key,
+                            cue_index: Some(index),
+                            cue_start: track.start_secs,
+                            cue_end: track.end_secs,
+                        });
+                    }
+                }
+            }
+        }
+        let base = snap
             .path
             .clone()
-            .or_else(|| self.last_track_path.clone())
-        else {
+            .filter(|path| !self.is_stem_path(path))
+            .or_else(|| self.sep_base.clone())
+            .or_else(|| self.last_track_path.clone())?;
+        Some(SepTarget {
+            key: base.clone(),
+            base,
+            cue_index: None,
+            cue_start: 0.0,
+            cue_end: None,
+        })
+    }
+
+    /// Re-check the stem cache when the playing track changes.
+    fn refresh_stems(&mut self) {
+        let Some(target) = self.sep_target() else {
             return;
         };
-        if self.is_stem_path(&cur) {
-            return;
-        }
-        if self
-            .sep_base
+        let same_key = self
+            .sep_key
             .as_ref()
-            .is_some_and(|b| m3u::same_path(b, &cur))
+            .is_some_and(|key| m3u::same_path(key, &target.key));
+        if same_key
             && (self.sep_stems.is_some() || self.stem_probe_rx.is_some())
         {
             return;
         }
-        self.sep_base = Some(cur.clone());
-        self.sep_stems = None;
-        self.stem_view = StemKind::Original;
+        if !same_key {
+            self.sep_stems = None;
+            self.stem_view = StemKind::Original;
+        }
+        self.sep_base = Some(target.base);
+        self.sep_key = Some(target.key.clone());
+        self.sep_cue_index = target.cue_index;
+        self.sep_cue_start = target.cue_start;
+        self.sep_cue_end = target.cue_end;
         // Sidecar/cache lookup stats the source folder (and canonicalizes it).
         // Keep that off the UI thread so a stalled network share cannot freeze
         // playback; the result is installed by poll_stem_probe.
         let (tx, rx) = mpsc::channel();
         self.stem_probe_rx = Some(rx);
-        let sidecar = self.separator.sidecar;
+        let sidecar = self.separator.sidecar && target.cue_index.is_none();
+        let key = target.key;
         if std::thread::Builder::new()
             .name("hifi-stems".into())
             .spawn(move || {
-                let stems = separate::find_stems(&cur, sidecar);
-                let _ = tx.send((cur, stems));
+                let stems = separate::find_stems(&key, sidecar);
+                let _ = tx.send((key, stems));
             })
             .is_err()
         {
@@ -3889,9 +4308,9 @@ impl HiFiApp {
         match rx.try_recv() {
             Ok((path, stems)) => {
                 let current = self
-                    .sep_base
+                    .sep_key
                     .as_ref()
-                    .is_some_and(|base| m3u::same_path(base, &path));
+                    .is_some_and(|key| m3u::same_path(key, &path));
                 if current && self.sep_stems.is_none() {
                     self.sep_stems = stems.filter(|set| set.any());
                     self.stem_view = StemKind::Original;
@@ -3930,14 +4349,30 @@ impl HiFiApp {
             },
         };
         let snap = self.engine.snapshot();
-        let here = snap
+        let current_is_base = snap
             .path
             .as_ref()
-            .is_some_and(|p| m3u::same_path(p, &base) || self.is_stem_path(p));
-        let pos = if here {
+            .is_some_and(|p| m3u::same_path(p, &base));
+        let current_is_stem = snap
+            .path
+            .as_ref()
+            .is_some_and(|p| self.is_stem_path(p));
+        let here = current_is_base || current_is_stem;
+        let raw_pos = if here {
             snap.position_secs
         } else {
             self.last_position_secs
+        };
+        let target_is_base = m3u::same_path(&target, &base);
+        let cue_start = self.sep_cue_start;
+        let pos = if current_is_base && !target_is_base {
+            (raw_pos - cue_start).max(0.0)
+        } else if current_is_stem && target_is_base {
+            raw_pos + cue_start
+        } else if !here && !target_is_base {
+            (raw_pos - cue_start).max(0.0)
+        } else {
+            raw_pos
         };
         self.stem_view = kind;
         if snap
@@ -3974,9 +4409,16 @@ impl HiFiApp {
         let out = set.dir.join("vocals_hf.wav");
         let cutoff = self.separator.hf_cutoff_hz;
         let amount = self.separator.hf_amount;
+        let start_secs = self
+            .sep_cue_index
+            .map(|_| self.sep_cue_start);
+        let end_secs = self.sep_cue_end;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let res = separate::make_vocals_hf(&base, &voc, &out, cutoff, amount).map(|_| out);
+            let res = separate::make_vocals_hf(
+                &base, start_secs, end_secs, &voc, &out, cutoff, amount,
+            )
+            .map(|_| out);
             let _ = tx.send(res);
         });
         self.hf_mix_rx = Some(rx);
@@ -4032,9 +4474,40 @@ impl HiFiApp {
             self.install_gpu = self.install_gpu_avail;
             return;
         }
-        let Some(base) = self.sep_base_path() else {
+        self.refresh_stems();
+        let Some(base) = self.sep_base.clone().or_else(|| self.sep_base_path()) else {
             return;
         };
+        let key = self.sep_key.clone().unwrap_or_else(|| base.clone());
+        if self.sep_cue_index.is_some() {
+            // A CUE track is a range in one image. Demucs must receive only
+            // that range, never the whole image.
+            if self.sep_convert_rx.is_some() {
+                return;
+            }
+            self.status_line = self.tr().t("sep_cue_prepare");
+            let (tx, rx) = mpsc::channel();
+            let source = base.clone();
+            let key = key.clone();
+            let start_secs = self.sep_cue_start;
+            let end_secs = self.sep_cue_end;
+            let _ = std::thread::Builder::new()
+                .name("hifi-cue-pcm".into())
+                .spawn(move || {
+                    let res = (|| -> Result<PathBuf, String> {
+                        let dir = separate::cache_dir(&key);
+                        std::fs::create_dir_all(&dir)
+                            .map_err(|e| format!("create {}: {e}", dir.display()))?;
+                        let wav = dir.join("cue_input.wav");
+                        let track = separate::decode_range_44k(&source, start_secs, end_secs)?;
+                        separate::write_wav_pcm16(&wav, &track.samples, track.sample_rate)?;
+                        Ok(wav)
+                    })();
+                    let _ = tx.send(res.map(|wav| (key, wav)));
+                });
+            self.sep_convert_rx = Some(rx);
+            return;
+        }
         let input = base.clone();
         if separate::is_dsd(&base) {
             // Demucs cannot read DSD: decode to 44.1 kHz PCM on a worker thread
@@ -4044,7 +4517,7 @@ impl HiFiApp {
             }
             self.status_line = self.tr().t("sep_dsd_convert");
             let (tx, rx) = mpsc::channel();
-            let src = base.clone();
+            let src = key.clone();
             let _ = std::thread::Builder::new()
                 .name("hifi-dsd-pcm".into())
                 .spawn(move || {
@@ -4063,7 +4536,8 @@ impl HiFiApp {
             self.sep_convert_rx = Some(rx);
             return;
         }
-        match separate::start_with_input(&base, &input, &self.separator) {            Ok(job) => {
+        match separate::start_with_input(&key, &input, &self.separator) {
+            Ok(job) => {
                 self.status_line = self.tr().t("sep_started");
                 self.sep_job = Some(job);
             }
@@ -4132,7 +4606,8 @@ impl HiFiApp {
                 }
                 Err(mpsc::TryRecvError::Empty) => self.sep_convert_rx = Some(rx),
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.sep_failed("DSD→PCM worker ended unexpectedly");
+                    let message = self.tr().t("sep_prepare_lost");
+                    self.sep_failed(&message);
                     return;
                 }
             }
@@ -4145,15 +4620,19 @@ impl HiFiApp {
         };
         let base = job.source.clone();
         self.sep_job = None;
-        let _ = std::fs::remove_file(separate::cache_dir(&base).join("dsd_input.wav"));
+        let cache = separate::cache_dir(&base);
+        let _ = std::fs::remove_file(cache.join("dsd_input.wav"));
+        let _ = std::fs::remove_file(cache.join("cue_input.wav"));
         match result {
             Ok(set) => {
                 // Only adopt the stems if the user is still on the separated
                 // track; otherwise they stay on disk and `refresh_stems` finds
                 // them when that track is played again.
-                let cur = self.sep_base_path();
-                if cur.as_ref().is_some_and(|c| m3u::same_path(c, &base)) {
-                    self.sep_base = Some(base);
+                let current_key = self.sep_key.clone();
+                if current_key
+                    .as_ref()
+                    .is_some_and(|key| m3u::same_path(key, &base))
+                {
                     self.sep_stems = Some(set);
                     self.stem_view = StemKind::Original;
                 }
@@ -4177,12 +4656,17 @@ impl HiFiApp {
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_else(|| "wav".into());
-        let base = self
+        let mut base = self
             .sep_base
             .as_ref()
             .and_then(|p| p.file_stem())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "vocals".into());
+        if let (Some(index), Some(sheet)) = (self.sep_cue_index, self.cue.as_ref()) {
+            if let Some(track) = sheet.tracks.get(index) {
+                base = format!("{base} - {:02}", track.number);
+            }
+        }
         let dest = dir.join(format!("{base} - vocals.{ext}"));
         self.status_line = match separate::export_to(&src, &dest) {
             Ok(()) => format!("{}: {}", self.tr().t("sep_exported"), dest.display()),
@@ -4470,6 +4954,10 @@ impl HiFiApp {
         {
             self.sep_stems = None;
             self.sep_base = None;
+            self.sep_key = None;
+            self.sep_cue_index = None;
+            self.sep_cue_start = 0.0;
+            self.sep_cue_end = None;
             self.mark_persist();
         }
 
@@ -5092,8 +5580,68 @@ impl HiFiApp {
         info_only: bool,
     ) {
         let tr = self.tr();
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+        let (rect, panel_response) =
+            ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+        let current_pick = self.lyrics_pick;
+        let source_head = tr.t("lyrics_source_head");
+        let source_hint = tr.t("lyrics_source_hint");
+        let menu_font = theme::palette().small_pt;
+        let menu_text = if theme::palette().is_light() {
+            egui::Color32::BLACK
+        } else {
+            theme::TEXT_BRIGHT()
+        };
+        let mut source_items = vec![
+            (LyricsPick::Auto, tr.t("lyrics_source_auto")),
+            (LyricsPick::Local, tr.t("lyrics_source_local")),
+        ];
+        source_items.extend(
+            lyrics::LyricsProvider::ALL
+                .iter()
+                .map(|&provider| {
+                    (
+                        LyricsPick::Online(provider),
+                        tr.t(provider.label_key()),
+                    )
+                }),
+        );
+        let mut picked = None;
+        panel_response
+            .on_hover_text(source_hint)
+            .context_menu(|ui| {
+                ui.style_mut().text_styles.insert(
+                    egui::TextStyle::Body,
+                    egui::FontId::proportional(menu_font),
+                );
+                ui.style_mut().text_styles.insert(
+                    egui::TextStyle::Button,
+                    egui::FontId::proportional(menu_font),
+                );
+                ui.style_mut().text_styles.insert(
+                    egui::TextStyle::Small,
+                    egui::FontId::proportional(menu_font),
+                );
+                ui.visuals_mut().override_text_color = Some(menu_text);
+                ui.label(
+                    egui::RichText::new(&source_head)
+                        .strong()
+                        .size(menu_font)
+                        .color(menu_text),
+                );
+                ui.separator();
+                for (pick, label) in &source_items {
+                    let text = egui::RichText::new(label)
+                        .size(menu_font)
+                        .color(menu_text);
+                    if ui.selectable_label(current_pick == *pick, text).clicked() {
+                        picked = Some(*pick);
+                        ui.close_menu();
+                    }
+                }
+            });
+        if let Some(pick) = picked {
+            self.request_lyrics_pick(pick);
+        }
         ui.painter().rect_filled(rect, 2.0, theme::BG_PANEL());
         ui.painter()
             .rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
@@ -5278,7 +5826,18 @@ impl HiFiApp {
                 return;
             }
             // Offset: + earlier (向前), − later (向后).
-            let lyric_pos = (pos + self.lyrics_offset_secs).max(0.0);
+            // Network results and numbered CUE sidecars store track-relative
+            // timestamps; a container-wide sidecar keeps the image timeline.
+            let cue_start = self
+                .lyrics_query
+                .as_ref()
+                .and_then(|query| query.start_secs)
+                .unwrap_or(0.0);
+            let lyric_pos = if self.lyrics_track_relative {
+                (pos - cue_start + self.lyrics_offset_secs).max(0.0)
+            } else {
+                (pos + self.lyrics_offset_secs).max(0.0)
+            };
             let active = lyrics::active_line_index(&self.lyrics, lyric_pos);
             let active_size = self.lyrics_font_size.clamp(12.0, 36.0);
             let inactive_size = (active_size - 2.0).max(11.0);
@@ -5485,7 +6044,14 @@ impl eframe::App for HiFiApp {
                     .as_ref()
                     .and_then(|sheet| cue::track_at(&sheet.tracks, &path, snap.position_secs))
                 {
+                    let changed = self.cue_index != Some(i);
                     self.cue_index = Some(i);
+                    if changed {
+                        if let Some(sheet) = self.cue.clone() {
+                            self.begin_lyrics_for_cue(&sheet, i);
+                        }
+                        self.refresh_stems();
+                    }
                 }
             }
         }
@@ -5499,10 +6065,11 @@ impl eframe::App for HiFiApp {
             } else {
                 Some(path.clone())
             };
+            let base_position = self.base_position_for(path, snap.position_secs);
             if let Some(path) = persist_path {
                 let path_changed = self.last_track_path.as_ref() != Some(&path);
                 self.last_track_path = Some(path);
-                self.last_position_secs = snap.position_secs.max(0.0);
+                self.last_position_secs = base_position;
                 if path_changed
                     || (self.last_position_secs - self.last_pos_persist_secs).abs() >= 5.0
                 {
@@ -7898,12 +8465,3 @@ fn resize_color_image(img: &egui::ColorImage, max_side: usize) -> egui::ColorIma
         pixels: out,
     }
 }
-
-
-
-
-
-
-
-
-

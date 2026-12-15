@@ -1630,6 +1630,10 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             elog("direct requested but not applied (needs exclusive PCM)");
                         }
                     }
+                    let needs_transcode = !is_dsd && crate::transcode::needs_ffmpeg(&path);
+                    if needs_transcode {
+                        elog(&format!("transcode begin {name}"));
+                    }
                     snap.lock().status = if is_dsd
                         && dsd_mode.wants_bitperfect()
                         && super::dsd_out::dop_possible(&path, dsd_mode)
@@ -1637,6 +1641,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         format!("正在打包 DoP… ({name})")
                     } else if is_dsd {
                         format!("DSD→PCM 转换中… ({name})")
+                    } else if needs_transcode {
+                        format!("正在转码 {name}…（首次播放会生成缓存）")
                     } else {
                         format!("decoding {name}…")
                     };
@@ -2911,8 +2917,6 @@ mod tests {
         }
     }
 }
-
-
 
 
 

@@ -111,13 +111,12 @@ pub fn decode_file(path: &Path, target_sr: u32) -> Result<DecodedTrack> {
     {
         return super::dsd::decode_dsd_or_sacd(path, target_sr);
     }
-    match decode_pcm_file(path, target_sr) {
-        Ok(track) => Ok(track),
-        Err(err) => match crate::transcode::ensure_playable(path) {
-            Ok(wav) if wav.as_path() != path => decode_pcm_file(&wav, target_sr),
-            _ => Err(err),
-        },
-    }
+    // Resolve non-native containers before probing. Some WavPack files carry
+    // an embedded RIFF/WAVE header (the original WAV properties); Symphonia's
+    // probe then treats the compressed blocks as 32-bit float PCM, which plays
+    // as loud noise. ffmpeg has to transcode those files first.
+    let playable = crate::transcode::ensure_playable(path).map_err(|e| anyhow!(e))?;
+    decode_pcm_file(&playable, target_sr)
 }
 
 /// Symphonia decode of a regular PCM/compressed audio file.
@@ -338,13 +337,10 @@ pub struct PcmStream {
 
 impl PcmStream {
     pub fn open(path: &Path, target_sr: u32) -> Result<Self> {
-        match Self::open_raw(path, target_sr) {
-            Ok(stream) => Ok(stream),
-            Err(err) => match crate::transcode::ensure_playable(path) {
-                Ok(wav) if wav.as_path() != path => Self::open_raw(&wav, target_sr),
-                _ => Err(err),
-            },
-        }
+        // See decode_file: never let a compressed container with an embedded
+        // RIFF header be probed as PCM.
+        let playable = crate::transcode::ensure_playable(path).map_err(|e| anyhow!(e))?;
+        Self::open_raw(&playable, target_sr)
     }
 
     fn open_raw(path: &Path, target_sr: u32) -> Result<Self> {
@@ -1522,7 +1518,6 @@ mod tests {
         println!("frames={frames} iters={iters} secs={:.2}", frames as f64 / 48000.0);
     }
 }
-
 
 
 

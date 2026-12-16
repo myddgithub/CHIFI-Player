@@ -84,6 +84,73 @@ pub struct PitchContour {
     pub conf: Vec<f32>,
 }
 
+/// Best-guess musical key from a pitch-class histogram (Krumhansl–Kessler
+/// major/minor profiles). This is an estimate from the sung F0 line, not a
+/// full polyphonic key analysis.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyEstimate {
+    /// Tonic pitch class, C = 0.
+    pub tonic_pc: u8,
+    pub minor: bool,
+    /// Pearson correlation of the winning profile, in [-1, 1].
+    pub confidence: f32,
+}
+
+const KEY_PROFILE_MAJOR: [f32; 12] = [
+    6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+];
+const KEY_PROFILE_MINOR: [f32; 12] = [
+    6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+];
+
+/// Estimate major/minor key from weighted pitch-class histograms. Requires at
+/// least three distinct pitch classes so a single sustained note does not
+/// produce a misleading key label.
+pub fn estimate_key(hist: &[f32; 12]) -> Option<KeyEstimate> {
+    let total: f32 = hist.iter().copied().filter(|v| v.is_finite()).sum();
+    let distinct = hist.iter().filter(|v| v.is_finite() && **v > 0.01).count();
+    if total <= 1.0 || distinct < 3 {
+        return None;
+    }
+    let mut best: Option<(f32, u8, bool)> = None;
+    for (minor, profile) in [(false, &KEY_PROFILE_MAJOR), (true, &KEY_PROFILE_MINOR)] {
+        for tonic in 0..12usize {
+            let mut p = [0.0f64; 12];
+            let mut h = [0.0f64; 12];
+            for i in 0..12 {
+                p[i] = profile[i] as f64;
+                let v = hist[(tonic + i) % 12];
+                h[i] = if v.is_finite() { v.max(0.0) as f64 } else { 0.0 };
+            }
+            let pm = p.iter().sum::<f64>() / 12.0;
+            let hm = h.iter().sum::<f64>() / 12.0;
+            let mut num = 0.0;
+            let mut dp = 0.0;
+            let mut dh = 0.0;
+            for i in 0..12 {
+                let a = p[i] - pm;
+                let b = h[i] - hm;
+                num += a * b;
+                dp += a * a;
+                dh += b * b;
+            }
+            let denom = (dp * dh).sqrt();
+            if denom < 1e-12 {
+                continue;
+            }
+            let score = (num / denom) as f32;
+            if best.map_or(true, |(s, _, _)| score > s) {
+                best = Some((score, tonic as u8, minor));
+            }
+        }
+    }
+    best.map(|(confidence, tonic_pc, minor)| KeyEstimate {
+        tonic_pc,
+        minor,
+        confidence,
+    })
+}
+
 impl PitchContour {
     pub fn empty() -> Self {
         Self::default()
@@ -546,5 +613,18 @@ mod tests {
         assert_eq!(staff_step_from_midi(72.0), 35.0); // C5
         assert_eq!(staff_step_from_midi(59.5), 27.5); // between B3 and C4
     }
-}
 
+    #[test]
+    fn key_estimate_finds_c_major_and_a_minor() {
+        let major = super::estimate_key(&super::KEY_PROFILE_MAJOR).unwrap();
+        assert_eq!(major.tonic_pc, 0);
+        assert!(!major.minor);
+        let mut minor_hist = [0.0f32; 12];
+        for (i, v) in super::KEY_PROFILE_MINOR.iter().enumerate() {
+            minor_hist[(9 + i) % 12] = *v; // A minor
+        }
+        let minor = super::estimate_key(&minor_hist).unwrap();
+        assert_eq!(minor.tonic_pc, 9);
+        assert!(minor.minor);
+    }
+}

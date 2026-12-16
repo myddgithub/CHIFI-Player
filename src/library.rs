@@ -17,12 +17,18 @@ const ISO_EXT: &[&str] = &["iso"];
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Track {
     pub path: PathBuf,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub artist: String,
+    #[serde(default)]
     pub album: String,
+    #[serde(default)]
     pub genre: String,
+    #[serde(default)]
     pub folder: String,
     /// Absolute path to cover image (sidecar or extracted cache).
+    #[serde(default)]
     pub cover: Option<PathBuf>,
     /// Preference / rating 0–5 (0 = unrated). Stars in the playlist UI.
     #[serde(default)]
@@ -248,6 +254,7 @@ impl FolderNode {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Library {
     pub tracks: Vec<Track>,
     /// Import roots used to build relative folder trees.
@@ -341,6 +348,46 @@ impl Library {
         self.sort_tracks();
         self.note_tracks_changed();
         n
+    }
+
+    /// Merge a restored/imported catalog: add tracks and import roots that are
+    /// not already present. Existing metadata (ratings, cached covers, tags)
+    /// wins; the file on disk is never rescanned. Returns `(tracks, roots)`.
+    pub fn merge_imported(&mut self, other: Library) -> (usize, usize) {
+        fn key(path: &Path) -> String {
+            let s = path.to_string_lossy();
+            if cfg!(windows) {
+                s.replace('/', "\\").to_lowercase()
+            } else {
+                s.into_owned()
+            }
+        }
+        let mut seen: HashSet<String> = self.tracks.iter().map(|t| key(&t.path)).collect();
+        let mut added_tracks = 0usize;
+        for track in other.tracks {
+            if seen.insert(key(&track.path)) {
+                self.tracks.push(track);
+                added_tracks += 1;
+            }
+        }
+        let mut added_roots = 0usize;
+        for root in other.roots {
+            let covered = self
+                .roots
+                .iter()
+                .any(|r| paths_equal(r, &root) || is_subpath(&root, r));
+            if !covered {
+                self.ensure_root(root);
+                added_roots += 1;
+            }
+        }
+        if added_tracks > 0 {
+            self.sort_tracks();
+        }
+        if added_tracks > 0 || added_roots > 0 {
+            self.note_tracks_changed();
+        }
+        (added_tracks, added_roots)
     }
 
     fn add_iso_inner(
@@ -904,5 +951,25 @@ mod tests {
         lib.sort_tracks();
         assert_eq!(lib.tracks[0].title, "Zeta");
         assert_eq!(lib.tracks[1].title, "Alpha");
+    }
+
+    #[test]
+    fn merge_imported_skips_existing_and_adds_roots() {
+        let mut lib = Library::default();
+        lib.roots.push(PathBuf::from("D:/music"));
+        lib.tracks.push(named("D:/music", "One", "A", "B"));
+        let mut incoming = Library::default();
+        incoming.roots.push(PathBuf::from("D:/music"));
+        incoming.roots.push(PathBuf::from("E:/more"));
+        incoming.tracks.push(named("D:/music", "One", "A", "B"));
+        incoming.tracks.push(named("E:/more", "Two", "A", "B"));
+        let (tracks, roots) = lib.merge_imported(incoming);
+        assert_eq!(tracks, 1);
+        assert_eq!(roots, 1);
+        assert_eq!(lib.tracks.len(), 2);
+        assert_eq!(
+            lib.roots,
+            vec![PathBuf::from("D:/music"), PathBuf::from("E:/more")]
+        );
     }
 }

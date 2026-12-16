@@ -17,6 +17,7 @@ pub enum ReplayGainMode {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DspSettings {
     pub preamp_db: f32,
     pub eq_on: bool,
@@ -473,5 +474,4 @@ pub fn db_to_gain(db: f32) -> f32 {
 pub fn gain_to_db(g: f32) -> f32 {
     20.0 * g.max(1e-8).log10()
 }
-
 

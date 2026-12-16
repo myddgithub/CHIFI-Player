@@ -26,6 +26,8 @@ pub struct FontLoadResult {
     pub index: u32,
     pub path: PathBuf,
     pub read_ms: u128,
+    /// Optional system font with musical symbols (treble/bass clefs).
+    pub music: Option<(String, Vec<u8>)>,
 }
 
 /// Start reading a CJK font in the background. Apply with [`apply_cjk_font`] on the UI thread.
@@ -38,6 +40,7 @@ pub fn start_cjk_font_load() -> FontLoadRx {
             match load_cjk_font_bytes() {
                 Some((bytes, name, index, path)) => {
                     let read_ms = t0.elapsed().as_millis();
+                    let music = load_music_font_bytes();
                     eprintln!(
                         "CJK font read {} in {read_ms} ms ({} bytes, face {index})",
                         path.display(),
@@ -49,6 +52,7 @@ pub fn start_cjk_font_load() -> FontLoadRx {
                         index,
                         path,
                         read_ms,
+                        music,
                     });
                 }
                 None => {
@@ -66,10 +70,17 @@ pub fn start_cjk_font_load() -> FontLoadRx {
 /// Install loaded CJK bytes into egui (call on UI thread only).
 pub fn apply_cjk_font(ctx: &egui::Context, loaded: FontLoadResult) -> String {
     let t0 = Instant::now();
+    let FontLoadResult {
+        bytes,
+        name,
+        index,
+        path,
+        read_ms: _,
+        music,
+    } = loaded;
     let mut fonts = FontDefinitions::default();
-    let mut data = FontData::from_owned(loaded.bytes);
-    data.index = loaded.index;
-    let name = loaded.name.clone();
+    let mut data = FontData::from_owned(bytes);
+    data.index = index;
     fonts.font_data.insert(name.clone(), data);
 
     if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
@@ -78,14 +89,61 @@ pub fn apply_cjk_font(ctx: &egui::Context, loaded: FontLoadResult) -> String {
     if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
         mono.push(name.clone());
     }
+    if let Some((music_name, music_bytes)) = music {
+        fonts
+            .font_data
+            .insert(music_name.clone(), FontData::from_owned(music_bytes));
+        // Keep the clef glyphs on one consistent music face (before the emoji
+        // fallback, which also contains a treble clef but no bass clef).
+        if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
+            prop.insert(2.min(prop.len()), music_name.clone());
+        }
+        if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
+            mono.push(music_name.clone());
+        }
+    }
 
     ctx.set_fonts(fonts);
     eprintln!(
         "CJK font apply {} in {} ms",
-        loaded.path.display(),
+        path.display(),
         t0.elapsed().as_millis()
     );
     name
+}
+
+fn load_music_font_bytes() -> Option<(String, Vec<u8>)> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        candidates.push(PathBuf::from(windir).join("Fonts").join("seguisym.ttf"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/System/Library/Fonts/Apple Symbols.ttf"));
+        candidates.push(PathBuf::from(
+            "/System/Library/Fonts/Supplemental/Apple Symbols.ttf",
+        ));
+        candidates.push(PathBuf::from("/Library/Fonts/Apple Symbols.ttf"));
+        candidates.push(PathBuf::from(
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        ));
+        candidates.push(PathBuf::from("/Library/Fonts/Arial Unicode.ttf"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"));
+        candidates.push(PathBuf::from("/usr/share/fonts/TTF/DejaVuSans.ttf"));
+    }
+    for path in candidates {
+        if let Ok(bytes) = fs::read(&path) {
+            if bytes.len() > 1024 {
+                return Some(("music_symbols".into(), bytes));
+            }
+        }
+    }
+    None
 }
 
 /// Max bytes we will still `set_fonts` with on the UI thread.

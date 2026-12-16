@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_CMD: &str =
-    "python -m demucs.separate --two-stems=vocals -n {model} -o \"{out}\" \"{in}\"";
+    "python -m demucs.separate --two-stems=vocals --filename \"{stem}.{ext}\" -n {model} -o \"{out}\" \"{in}\"";
 pub const DEFAULT_MODEL: &str = "htdemucs";
 /// Synthetic stem-cache path marker for one track of a single-file CUE album.
 pub const CUE_MARK: &str = "|CUE|";
@@ -170,7 +170,7 @@ pub fn has_nvidia() -> bool {
 pub fn default_command() -> String {
     match venv_python() {
         Some(python) => format!(
-            "\"{}\" -m demucs.separate --two-stems=vocals -n {{model}} -o \"{{out}}\" \"{{in}}\"",
+            "\"{}\" -m demucs.separate --two-stems=vocals --filename \"{{stem}}.{{ext}}\" -n {{model}} -o \"{{out}}\" \"{{in}}\"",
             python.display()
         ),
         None => DEFAULT_CMD.to_string(),
@@ -785,6 +785,28 @@ pub fn expand(template: &str, source: &Path, out_dir: &Path, model: &str) -> Str
     s.replace("{model}", model)
 }
 
+/// Demucs normally creates `<out>/<model>/<track name>/vocals.wav`. On Windows
+/// a track name ending in a space or dot (common in sloppy filenames such as
+/// `02 - Song .flac`) makes the intermediate directory name invalid: mkdir
+/// strips the trailing character while the later open uses it, so Demucs
+/// crashes at the very end with FileNotFoundError. Force a flat output layout
+/// (`<out>/<model>/vocals.wav`) instead of relying on the track name.
+pub fn demucs_safe_command(template: &str) -> String {
+    if template.contains("--filename") {
+        return template.to_string();
+    }
+    const MARKER: &str = "demucs.separate";
+    let Some(pos) = template.find(MARKER) else {
+        return template.to_string();
+    };
+    let end = pos + MARKER.len();
+    let mut out = String::with_capacity(template.len() + 32);
+    out.push_str(&template[..end]);
+    out.push_str(" --filename \"{stem}.{ext}\"");
+    out.push_str(&template[end..]);
+    out
+}
+
 fn replace_path(template: &str, placeholder: &str, path: &Path) -> String {
     let mut out = String::with_capacity(template.len() + 32);
     let mut rest = template;
@@ -825,9 +847,14 @@ pub fn start_with_input(
     }
     let dir = cache_dir(source);
     let work = dir.join("work");
+    // Clear leftovers from a previous failed/partial run so a new model cannot
+    // pick up stale stems from an older attempt.
+    if work.exists() {
+        fs::remove_dir_all(&work).map_err(|e| format!("clear {}: {e}", work.display()))?;
+    }
     fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
     let log_path = dir.join("separate.log");
-    let template = settings.cmd.clone();
+    let template = demucs_safe_command(&settings.cmd);
     let model = settings.model.clone();
     let src = input.to_path_buf();
     let out = work.clone();
@@ -1428,6 +1455,18 @@ mod tests {
         assert!(out.contains("\"C:/music/a b.flac\""));
         assert!(out.contains("\"C:/cache x\""));
         assert!(out.contains("-n htdemucs"));
+    }
+
+    #[test]
+    fn demucs_output_does_not_depend_on_track_name() {
+        let old = "python -m demucs.separate --two-stems=vocals -n {model} -o {out} {in}";
+        let safe = super::demucs_safe_command(old);
+        assert!(safe.contains("--filename \"{stem}.{ext}\""));
+        assert_eq!(safe.matches("--filename").count(), 1);
+        let already = "python -m demucs.separate --filename \"{track}/{stem}.{ext}\" {in}";
+        assert_eq!(super::demucs_safe_command(already), already);
+        let other = "custom-tool {in}";
+        assert_eq!(super::demucs_safe_command(other), other);
     }
 
     #[test]

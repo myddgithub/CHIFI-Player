@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine::dsd_out::DsdModePersist;
 use crate::engine::dsp::DspSettings;
@@ -80,6 +80,26 @@ pub struct AppState {
     /// Pitch-plot ceiling, Hz. Clamped to 800–1600. Missing in old libraries.
     #[serde(default = "default_f0_max_hz")]
     pub f0_max_hz: f32,
+    /// Staff-view pitch range (Hz), set by the selected voice preset. Missing in
+    /// older saves; the app then derives it from the F0 range.
+    #[serde(default)]
+    pub staff_min_hz: f32,
+    #[serde(default)]
+    pub staff_max_hz: f32,
+    /// Show note names at each confirmed note on the staff view.
+    #[serde(default)]
+    pub staff_notes: bool,
+    /// Smooth the staff note quantization against natural vocal vibrato.
+    #[serde(default)]
+    pub staff_vibrato: bool,
+    /// Show numbered notation (jianpu) labels and the estimated key on Staff.
+    #[serde(default)]
+    pub staff_jianpu: bool,
+    /// Manual key override (tonic pitch class, C = 0); None = automatic.
+    #[serde(default)]
+    pub staff_key_override_pc: Option<u8>,
+    #[serde(default)]
+    pub staff_key_override_minor: bool,
     /// Vocal separation command template and model. Missing in old libraries.
     #[serde(default)]
     pub separator: crate::separate::SepSettings,
@@ -273,16 +293,142 @@ pub(crate) fn library_save_due(
 
 /// Stream `library.json` instead of reading it into a 56 MB string first.
 fn read_state(path: &std::path::Path) -> Option<AppState> {
-    let file = fs::File::open(path).ok()?;
+    read_state_file(path).ok()
+}
+
+/// Read a catalog file without touching the current process state. Also used by
+/// the "Import library" button to merge old library.json / .bak files.
+pub fn read_state_file(path: &std::path::Path) -> Result<AppState> {
+    let file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
-    serde_json::from_reader(&mut reader).ok()
+    serde_json::from_reader(&mut reader).with_context(|| format!("parse {}", path.display()))
+}
+
+fn log_data(msg: &str) {
+    use std::io::Write;
+    eprintln!("{msg}");
+    let dir = data_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("startup.log"))
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// Keep a timestamped copy in the data directory before a catalog can be
+/// overwritten. Returns the new path when the copy succeeded.
+fn preserve_copy(path: &std::path::Path, prefix: &str) -> Option<PathBuf> {
+    let dir = data_dir();
+    fs::create_dir_all(&dir).ok()?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut dest = dir.join(format!("{prefix}-{stamp}.json"));
+    let mut n = 1u32;
+    while dest.exists() {
+        dest = dir.join(format!("{prefix}-{stamp}-{n}.json"));
+        n += 1;
+    }
+    fs::copy(path, &dest).ok()?;
+    Some(dest)
+}
+
+const AUTOBACKUP_PREFIX: &str = "library.autobackup-";
+const AUTOBACKUP_KEEP: usize = 3;
+
+fn autobackup_paths(dir: &std::path::Path) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        n.starts_with(AUTOBACKUP_PREFIX) && n.ends_with(".json")
+                    })
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Keep at most three automatic snapshots, at most one per 24 hours. The
+/// snapshots are complete `library.json` catalogs and can be imported directly
+/// with the "Import library" button.
+fn maybe_auto_backup(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+    now: SystemTime,
+) -> Option<PathBuf> {
+    let backups = autobackup_paths(dir);
+    let fresh = backups.last().is_some_and(|last| {
+        fs::metadata(last)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age < Duration::from_secs(24 * 60 * 60))
+    });
+    if fresh {
+        return None;
+    }
+    let stamp = now.duration_since(UNIX_EPOCH).ok()?.as_millis();
+    let mut dest = dir.join(format!("{AUTOBACKUP_PREFIX}{stamp}.json"));
+    let mut n = 1u32;
+    while dest.exists() {
+        dest = dir.join(format!("{AUTOBACKUP_PREFIX}{stamp}-{n}.json"));
+        n += 1;
+    }
+    fs::copy(path, &dest).ok()?;
+    let backups = autobackup_paths(dir);
+    if backups.len() > AUTOBACKUP_KEEP {
+        for old in &backups[..backups.len() - AUTOBACKUP_KEEP] {
+            let _ = fs::remove_file(old);
+        }
+    }
+    Some(dest)
+}
+
+/// One-time display repair for Latin-1-decoded SACD/CUE tags. Returns true when
+/// anything changed.
+pub fn repair_library_text(library: &mut Library) -> bool {
+    let mut repaired = false;
+    for track in &mut library.tracks {
+        for field in [&mut track.title, &mut track.artist, &mut track.album] {
+            let fixed = crate::textfix::repair(field.as_str());
+            if fixed != *field {
+                *field = fixed;
+                repaired = true;
+            }
+        }
+    }
+    repaired
 }
 
 pub fn load() -> Option<AppState> {
     let path = state_path();
-    let mut state = match read_state(&path) {
-        Some(state) => state,
-        None => {
+    let mut state = match read_state_file(&path) {
+        Ok(state) => state,
+        Err(err) => {
+            if path.exists() {
+                let kept = preserve_copy(&path, "library.failed");
+                if let Some(copy) = kept {
+                    log_data(&format!(
+                        "library load failed ({}): {err:#}; kept {}",
+                        path.display(),
+                        copy.display()
+                    ));
+                } else {
+                    log_data(&format!("library load failed ({}): {err:#}", path.display()));
+                }
+            }
             // A crash between the renames in `save`, or a save that wrote a
             // damaged catalog, leaves `.bak` (or `.bak2`) as the newest complete
             // copy; recover from it rather than starting empty.
@@ -290,11 +436,11 @@ pub fn load() -> Option<AppState> {
             let bak2 = path.with_extension("json.bak2");
             match read_state(&bak).or_else(|| read_state(&bak2)) {
                 Some(state) => {
-                    eprintln!("recovered {} from a backup", path.display());
+                    log_data(&format!("recovered {} from a backup", path.display()));
                     state
                 }
                 None => {
-                    eprintln!("failed to load {}", path.display());
+                    log_data(&format!("failed to load {}", path.display()));
                     return None;
                 }
             }
@@ -311,17 +457,7 @@ pub fn load() -> Option<AppState> {
     }
     // Older imports stored SACD/CUE Chinese text decoded as Latin-1; repair it
     // once per load (idempotent, and never touches real Unicode text).
-    let mut repaired = false;
-    for track in &mut state.library.tracks {
-        for field in [&mut track.title, &mut track.artist, &mut track.album] {
-            let fixed = crate::textfix::repair(field.as_str());
-            if fixed != *field {
-                *field = fixed;
-                repaired = true;
-            }
-        }
-    }
-    if repaired {
+    if repair_library_text(&mut state.library) {
         state.library.note_tracks_changed();
         // Persist once so the repair is not redone on every launch.
         if let Err(e) = save(&state) {
@@ -428,6 +564,24 @@ pub fn save(state: &AppState) -> Result<()> {
     // Keep two complete generations: a single bad save (for example a catalog
     // pruned while a network root was offline) must not destroy the only copy.
     if path.exists() {
+        // Never let an empty new catalog rotate away a readable, non-empty old
+        // one. Keep it in a separate timestamped recovery file that is not part
+        // of the .bak/.bak2 rotation. This also preserves an unreadable file
+        // when the app started empty after a load failure.
+        if state.library.tracks.is_empty() {
+            let keep = match read_state(&path) {
+                Some(old) => !old.library.tracks.is_empty(),
+                None => true,
+            };
+            if keep {
+                if let Some(copy) = preserve_copy(&path, "library.recovery") {
+                    log_data(&format!(
+                        "preserved previous library as {}",
+                        copy.display()
+                    ));
+                }
+            }
+        }
         let bak = path.with_extension("json.bak");
         let bak2 = path.with_extension("json.bak2");
         if bak.exists() {
@@ -437,6 +591,11 @@ pub fn save(state: &AppState) -> Result<()> {
         fs::rename(&path, &bak).with_context(|| format!("backup {}", path.display()))?;
     }
     fs::rename(&tmp, &path).with_context(|| format!("rename to {}", path.display()))?;
+    if !state.library.tracks.is_empty() {
+        if let Some(copy) = maybe_auto_backup(&dir, &path, SystemTime::now()) {
+            log_data(&format!("automatic library backup {}", copy.display()));
+        }
+    }
     Ok(())
 }
 
@@ -496,6 +655,13 @@ mod tests {
             active_profile: String::new(),
             f0_min_hz: 80.0,
             f0_max_hz: 1600.0,
+            staff_min_hz: 0.0,
+            staff_max_hz: 0.0,
+            staff_notes: false,
+            staff_vibrato: false,
+            staff_jianpu: false,
+            staff_key_override_pc: None,
+            staff_key_override_minor: false,
             separator: crate::separate::SepSettings::default(),
             pitch: crate::engine::pitch::PitchParams::default(),
         };
@@ -542,6 +708,13 @@ mod tests {
             active_profile: "night".into(),
             f0_min_hz: 80.0,
             f0_max_hz: 1600.0,
+            staff_min_hz: 0.0,
+            staff_max_hz: 0.0,
+            staff_notes: false,
+            staff_vibrato: false,
+            staff_jianpu: false,
+            staff_key_override_pc: None,
+            staff_key_override_minor: false,
             separator: crate::separate::SepSettings::default(),
             pitch: crate::engine::pitch::PitchParams::default(),
         };
@@ -620,5 +793,40 @@ mod tests {
         assert_eq!(pruned.tracks.len(), 1501, "mass disappearance must be ignored");
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
 
+    #[test]
+    fn old_catalog_missing_new_track_fields_still_loads() {
+        let json = r#"{
+            "library": {
+                "tracks": [{"path": "D:\\music\\old.flac"}],
+                "roots": ["D:\\music"]
+            }
+        }"#;
+        let state: AppState = serde_json::from_str(json).unwrap();
+        assert_eq!(state.library.tracks.len(), 1);
+        assert!(state.library.tracks[0].genre.is_empty());
+        assert!(state.library.tracks[0].cover.is_none());
+    }
+
+    #[test]
+    fn automatic_backups_are_daily_and_capped() {
+        let dir = std::env::temp_dir().join(format!(
+            "chifi-autobackup-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let main = dir.join("library.json");
+        fs::write(&main, b"{}").unwrap();
+        let t0 = SystemTime::now();
+        assert!(maybe_auto_backup(&dir, &main, t0).is_some());
+        assert!(maybe_auto_backup(&dir, &main, t0 + Duration::from_secs(3600)).is_none());
+        let mut t = t0;
+        for _ in 0..3 {
+            t += Duration::from_secs(25 * 3600);
+            assert!(maybe_auto_backup(&dir, &main, t).is_some());
+        }
+        assert_eq!(autobackup_paths(&dir).len(), AUTOBACKUP_KEEP);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

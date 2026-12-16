@@ -69,7 +69,9 @@ $(if ($Suffix -eq "-asio") { "本包含 ASIO 主机与原生 1-bit；没有 ASIO
 New-Item -ItemType Directory -Force -Path dist | Out-Null
 $zip = "dist/CHIFI-Player-$ver-windows-x64$Suffix.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
-Compress-Archive -Path $out -DestinationPath $zip -Force
+# Zip the contents, not the folder itself. Windows "Extract All" already
+# creates a folder named after the zip; storing the folder inside as well
+# produced CHIFI-Player-<ver>-windows-x64\CHIFI-Player-<ver>-windows-x64\.
+Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip -Force
 Write-Host "==> OK  $zip  (v$ver)"
-Write-Host "    解压后运行: $out\CHIFI Player $ver$exeLabel.exe"
-
+Write-Host "    解压到文件夹后运行其中的: CHIFI Player $ver$exeLabel.exe"

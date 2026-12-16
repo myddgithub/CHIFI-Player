@@ -38,6 +38,135 @@ const SEP_MODELS: &[(&str, &str)] = &[
     ("mdx_extra_q", "sep_model_mdx_extra_q_tip"),
 ];
 
+/// One voice-type preset: pitch search range plus the distinct staff display
+/// range used by the "Staff" view for that voice type.
+#[derive(Clone, Copy)]
+struct VoicePreset {
+    key: &'static str,
+    f_min: f32,
+    f_max: f32,
+    window_ms: f32,
+    min_conf: f32,
+    jump_semitones: f32,
+    staff_min_hz: f32,
+    staff_max_hz: f32,
+}
+
+const VOICE_PRESETS: [VoicePreset; 6] = [
+    VoicePreset {
+        key: "pitch_preset_male",
+        f_min: 50.0,
+        f_max: 900.0,
+        window_ms: 35.0,
+        min_conf: 0.25,
+        jump_semitones: 6.0,
+        staff_min_hz: 82.41,   // E2
+        staff_max_hz: 659.26,  // E5
+    },
+    VoicePreset {
+        key: "pitch_preset_female",
+        f_min: 100.0,
+        f_max: 1600.0,
+        window_ms: 25.0,
+        min_conf: 0.25,
+        jump_semitones: 6.0,
+        staff_min_hz: 164.81,  // E3
+        staff_max_hz: 1396.91, // F6
+    },
+    VoicePreset {
+        key: "pitch_preset_child",
+        f_min: 150.0,
+        f_max: 1200.0,
+        window_ms: 20.0,
+        min_conf: 0.25,
+        jump_semitones: 6.0,
+        staff_min_hz: 220.0,   // A3
+        staff_max_hz: 1174.66, // D6
+    },
+    VoicePreset {
+        key: "pitch_preset_belcanto",
+        f_min: 90.0,
+        f_max: 1600.0,
+        window_ms: 20.0,
+        min_conf: 0.30,
+        jump_semitones: 6.0,
+        staff_min_hz: 130.81,  // C3
+        staff_max_hz: 1396.91, // F6
+    },
+    VoicePreset {
+        key: "pitch_preset_opera",
+        f_min: 50.0,
+        f_max: 1200.0,
+        window_ms: 25.0,
+        min_conf: 0.28,
+        jump_semitones: 6.0,
+        staff_min_hz: 98.0,    // G2
+        staff_max_hz: 1174.66, // D6
+    },
+    VoicePreset {
+        key: "pitch_preset_wide",
+        f_min: 50.0,
+        f_max: 4000.0,
+        window_ms: 30.0,
+        min_conf: 0.25,
+        jump_semitones: 36.0,
+        staff_min_hz: 50.0,
+        staff_max_hz: 4000.0,
+    },
+];
+
+fn preset_staff_bounds(f0_min: f32, f0_max: f32, window_ms: f32, min_conf: f32) -> Option<(f32, f32)> {
+    VOICE_PRESETS
+        .iter()
+        .find(|p| {
+            (p.f_min - f0_min).abs() < 0.5
+                && (p.f_max - f0_max).abs() < 0.5
+                && (p.window_ms - window_ms).abs() < 0.5
+                && (p.min_conf - min_conf).abs() < 0.005
+        })
+        .map(|p| (p.staff_min_hz, p.staff_max_hz))
+}
+
+/// Fallback for custom (non-preset) F0 ranges: show a comfortable three-octave
+/// window around the geometric center instead of the full search range.
+fn compact_staff_bounds(f_min: f32, f_max: f32) -> (f32, f32) {
+    if f_min <= 0.0 || f_max <= f_min {
+        return (f_min, f_max);
+    }
+    if (f_max / f_min).log2() <= 3.0 {
+        return (f_min, f_max);
+    }
+    let mid = (f_min * f_max).sqrt();
+    let factor = 2.0f32.powf(1.5);
+    ((mid / factor).max(f_min), (mid * factor).min(f_max))
+}
+
+/// Tighter widget typography and sliders for the Settings and Shiyun panels:
+/// smaller rail, shorter value boxes, and a clearer heading/body/small scale.
+fn compact_panel_style(ui: &mut egui::Ui) {
+    let p = theme::palette();
+    let body = (p.body_pt - 1.0).max(11.0);
+    let small = (p.small_pt - 0.5).max(10.0);
+    let styles = &mut ui.style_mut().text_styles;
+    styles.insert(
+        egui::TextStyle::Body,
+        egui::FontId::new(body, egui::FontFamily::Proportional),
+    );
+    styles.insert(
+        egui::TextStyle::Button,
+        egui::FontId::new(body, egui::FontFamily::Proportional),
+    );
+    styles.insert(
+        egui::TextStyle::Small,
+        egui::FontId::new(small, egui::FontFamily::Proportional),
+    );
+    let spacing = ui.spacing_mut();
+    spacing.slider_rail_height = 3.0;
+    spacing.interact_size.y = 16.0;
+    spacing.item_spacing.y = 3.0;
+    spacing.button_padding = egui::vec2(8.0, 3.0);
+}
+
 /// Left-panel library filter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LibFilter {
@@ -109,6 +238,28 @@ pub struct HiFiApp {
     /// Pitch-plot floor (50–100 Hz) and ceiling (500–3500 Hz).
     f0_min_hz: f32,
     f0_max_hz: f32,
+    /// Staff-view pitch range, chosen by the active voice preset.
+    staff_min_hz: f32,
+    staff_max_hz: f32,
+    /// Show note names for every confirmed note in the Staff view.
+    staff_notes: bool,
+    /// Suppress staff note flips caused by wide natural vibrato.
+    staff_vibrato: bool,
+    /// Numbered-notation labels plus estimated key in the Staff view.
+    staff_jianpu: bool,
+    /// Manual jianpu key override; None = use the automatic estimate.
+    staff_key_override_pc: Option<u8>,
+    staff_key_override_minor: bool,
+    /// Accumulated pitch-class histogram and key estimate for the current track.
+    key_track: Option<PathBuf>,
+    key_pages: HashSet<u64>,
+    key_hist: [f32; 12],
+    key_frames: u32,
+    key_estimate: Option<crate::engine::pitch::KeyEstimate>,
+    /// Measured content widths of the bottom transport/mode rows (next-frame
+    /// centering without relying on guessed text widths).
+    transport_row_w: f32,
+    modes_row_w: f32,
     /// Pitch-extraction settings sent to the engine (拾韵 tab).
     pitch_params: PitchParams,
     /// Vocal separation preferences and the running job (background Demucs).
@@ -224,6 +375,8 @@ pub struct HiFiApp {
     eq_preset: Option<&'static str>,
     /// Persist library/prefs after next meaningful mutation (debounced via flag).
     persist_dirty: bool,
+    /// Two-click guard for the destructive "clear library" button.
+    confirm_clear_library: bool,
     library_save_rx: Option<mpsc::Receiver<Result<(), String>>>,
     library_save_after: Option<Instant>,
     library_dirty_since: Option<Instant>,
@@ -324,7 +477,7 @@ impl HiFiApp {
                     ),
                     (
                         "Library, playlists and tags",
-                        "Import folders, or drop files/folders onto the window. Title, artist, album and genre are read from embedded tags; SACD ISOs list both the stereo and multichannel areas (labelled). Cover art is found in the album/neighbor folders or searched online when missing; missing covers are re-scanned in the background. Search, Favorites and right-click remove-from-library (without deleting files) are available. Open/save M3U/M3U8 lists (UTF-8; old ANSI M3U is read too), or drop a playlist on the window. A CUE opened from the top bar or dropped on the window shows its tracks; a single-image album without a track list is auto-detected from a neighbouring CUE. CUE tracks can be queued, played next, or the whole album added/removed from Favorites. Library, settings and session live in %APPDATA%\\HiFiPlayer on Windows and ~/Library/Application Support/HiFiPlayer on macOS. library.json keeps two backups; session.json remembers the last track and position without auto-playing.",
+                        "Import folders, or drop files/folders onto the window. Title, artist, album and genre are read from embedded tags; SACD ISOs list both the stereo and multichannel areas (labelled). Cover art is found in the album/neighbor folders or searched online when missing; missing covers are re-scanned in the background. Search, Favorites and right-click remove-from-library (without deleting files) are available. Open/save M3U/M3U8 lists (UTF-8; old ANSI M3U is read too), or drop a playlist on the window. A CUE opened from the top bar or dropped on the window shows its tracks; a single-image album without a track list is auto-detected from a neighbouring CUE. CUE tracks can be queued, played next, or the whole album added/removed from Favorites. Library, settings and session live in %APPDATA%\\HiFiPlayer on Windows and ~/Library/Application Support/HiFiPlayer on macOS. library.json keeps two backups; session.json remembers the last track and position without auto-playing. The Import library button under Settings → Library merges tracks and roots from an old library.json / .bak / recovery file without rescanning; an empty catalog never overwrites a non-empty one — the old file is kept as library.recovery-*.json, and an unreadable file is kept as library.failed-*.json. The app also keeps up to three daily automatic full-catalog backups as library.autobackup-*.json (at most one per 24 hours); import any of them with Import library.",
                     ),
                     (
                         "Shiyun · vocal separation",
@@ -332,19 +485,19 @@ impl HiFiApp {
                     ),
                     (
                         "Pitch extraction",
-                        "Shiyun → Pitch extraction. The analysis window (20–80 ms) trades ornament tracking against stability; the voicing threshold sets where the curve breaks (raise it for breathy material); smooth is a 3-point median; Hann window reduces frame-edge effects; Fold octaves maps suspected ×2 / ÷2 errors back into register; Context (1–9 frames) sets how wide the octave judgement looks; the jump limit (2–12 semitones) triggers correction outside the local median — lower removes jumps more aggressively, higher keeps fast portamento. Male / Female / Bel canto / Opera presets configure range, window and threshold in one click, and the matching preset stays highlighted. The readout at the playhead shows Hz, nearest note and cents.",
+                        "Shiyun → Pitch extraction. The analysis window (20–80 ms) trades ornament tracking against stability; the voicing threshold sets where the curve breaks (raise it for breathy material); smooth is a 3-point median; Hann window reduces frame-edge effects; Fold octaves maps suspected ×2 / ÷2 errors back into register; Context (1–9 frames) sets how wide the octave judgement looks; the jump limit (2–48 semitones) triggers correction outside the local median — lower removes jumps more aggressively, higher keeps fast portamento. Male / Female / Child / Bel canto / Opera / Wide range presets configure range, window, threshold and the staff display range in one click, and the matching preset stays highlighted. Wide range uses 50–4000 Hz for normal voices plus very high whistle/dolphin notes and relaxes the jump limit to 36 semitones. The readout at the playhead shows Hz, nearest note and cents.",
                     ),
                     (
                         "Lyrics",
-                        "Timed lyrics highlight as they play; enhanced LRC with word timestamps is highlighted word by word. Sources are queried automatically in parallel: local LRC, LRCLIB, NetEase Cloud Music, QQ Music, Kugou, Kuwo and lyrics.ovh; timed results are preferred. Right-click the lyrics to pick a source. Successful searches are cached next to the audio as LRC (plain '<title>.lrc'; numbered per CUE/ISO track) and are read locally next time. When no lyrics are found, the lyric area shows the current output sample rate. Adjust timing per track with the ±0.5 s buttons (right-click ±0.1 s) and reset to zero; A−/A+ sets font size 12–36. Stray word-level timestamps are removed from the text, and spaces are restored between Latin words.",
+                        "Timed lyrics highlight as they play; enhanced LRC with word timestamps is highlighted word by word. Sources are queried automatically in parallel: local LRC, LRCLIB, NetEase Cloud Music, QQ Music, Kugou, Kuwo and lyrics.ovh; timed results are preferred. Right-click the lyrics to pick a source. Successful searches are cached next to the audio as LRC (plain '<title>.lrc'; numbered per CUE/ISO track) and are read locally next time. When no lyrics are found, the lyric area shows the current output sample rate. Adjust timing per track with the ±0.5 s buttons (right-click ±0.1 s) and reset to zero; A−/A+ sets font size 12–36. All lyric lines render one size above that setting; the active line is two sizes larger than the rest, and with enhanced LRC the current word is another two sizes larger than its neighbours. Stray word-level timestamps are removed from the text, and spaces are restored between Latin words.",
                     ),
                     (
                         "Visualization",
-                        "When lyrics are off, the center panel shows the selected view: Spectrogram, Pitch or Staff. Spectrogram and Pitch share the 4-second page time axis with the waveform; Staff replaces the waveform row and uses its height for a fixed treble staff. Click or drag the time plot to seek. Spectrum bars have dB marks and align with the plot. Choose the view and the pitch floor/ceiling in Shiyun → Visualization; the F0 range is both the search range and the vertical view range. Direct DSD hides these graphs and gives the space to lyrics.",
+                        "When lyrics are off, the center panel shows the selected view: Spectrogram, Pitch or Staff. Spectrogram and Pitch share the 4-second page time axis with the waveform; Staff replaces the waveform row and uses its height for a fixed treble staff. Click or drag the time plot to seek. Spectrum bars have dB marks and align with the plot. Choose the view and the pitch floor/ceiling in Shiyun → Visualization; the F0 range is the search range and the Pitch view axis, while Staff uses the selected voice preset's own display range. Direct DSD hides these graphs and gives the space to lyrics.",
                     ),
                     (
                         "Staff pitch band",
-                        "Staff plots the vocal fundamental as absolute pitch (A4 = 440 Hz) against time on a treble staff: no stems, barlines, rests or rhythm — it is a pitch band, not a score, and is intended for monophonic vocals or solo instruments. Each pitch is quantized to the nearest semitone; a new note must hold for 3 frames before the band switches, so vibrato across a semitone boundary does not flicker; sharps are marked with #. The raw F0 curve is overlaid in the accent colour to show vibrato, slides and intonation. The staff geometry is fixed by the pitch floor/ceiling: the five main lines (E4–F5) are heavy solid lines, every additional line above/below is dashed and labelled with its note name (C4, A3, C6 …), so pitches outside the staff keep an exact reference. In Staff mode the waveform row is removed and its height goes to the staff; the time labels move above the staff. The playhead readout gives the exact Hz / note / cents. Use the Vocals source in Shiyun for the cleanest result.",
+                        "Staff plots the vocal fundamental as absolute pitch (A4 = 440 Hz) against time on a treble or bass staff: no stems, barlines, rests or rhythm — it is a pitch band, not a score, and is intended for monophonic vocals or solo instruments. Each pitch is quantized to the nearest semitone; a new note must hold for 3 frames before the band switches, so vibrato across a semitone boundary does not flicker; sharps are marked with #. With Notes checked, every confirmed note shows its full name (e.g. C#4) in a readable label and the left-hand line-name column becomes the clef symbol (treble or bass, chosen from the voice range); unchecked, only accidentals get #. The Natural vibrato checkbox smooths the staff quantization over a longer time window with a wider deadband when natural vibrato is wide, so notes stay steady but real note changes arrive a little later. The raw F0 curve is overlaid in the accent colour to show vibrato, slides and intonation. The staff geometry is fixed per voice preset (Male E2–E5, Female E3–F6, Child A3–D6, Bel canto C3–F6, Opera G2–D6; Wide range uses 50–4000 Hz): the five main lines of the selected clef (E4–F5 treble, G2–A3 bass) are heavy solid lines, every additional line above/below is dashed and labelled with its note name (C4, A3, C6 …), so pitches outside the staff keep an exact reference. In Staff mode the waveform row is removed and its height goes to the staff; the time labels move above the staff. The playhead readout gives the exact Hz / note / cents. Jianpu replaces the note labels with numbered solfège (1–7, with sharps when needed) and shows an estimated key at the top-right — 1=X for major or 6=X for minor; the estimate accumulates pitch-class statistics from the played pages and can be less reliable for short excerpts or modulating songs. Use the Key dropdown under the Staff options to choose a tonic manually (and tick Minor) when the estimate is wrong; choose Auto to return to the estimate. Use the Vocals source in Shiyun for the cleanest result.",
                     ),
                     (
                         "Network / UPnP and Chromecast",
@@ -371,7 +524,7 @@ impl HiFiApp {
                     ),
                     (
                         "资料库、列表与标签",
-                        "导入文件夹，或把文件/文件夹拖进窗口。标题、艺人、专辑、流派从内嵌标签读取；SACD ISO 同时列出立体声区与多声道区（带标注）。封面从专辑目录或上级目录查找，找不到时在线搜索；缺失封面会在后台重扫。可搜索、加入最爱，右键可从曲库移除（不删文件）。顶栏可打开/保存 M3U、M3U8 列表（保存用 UTF-8，也读取旧版 ANSI M3U），或把列表拖进窗口。顶栏打开或拖入 CUE 会列出分轨；没有自动分轨的单镜像专辑会自动读取同目录 CUE。CUE 分轨可加入队列、下一首播放，也可整专辑加入/取消最爱。Windows 的资料库、设置和会话在 %APPDATA%\\HiFiPlayer，macOS 在 ~/Library/Application Support/HiFiPlayer；library.json 保留两份备份，session.json 记住上次曲目和位置（不自动播放）。",
+                        "导入文件夹，或把文件/文件夹拖进窗口。标题、艺人、专辑、流派从内嵌标签读取；SACD ISO 同时列出立体声区与多声道区（带标注）。封面从专辑目录或上级目录查找，找不到时在线搜索；缺失封面会在后台重扫。可搜索、加入最爱，右键可从曲库移除（不删文件）。顶栏可打开/保存 M3U、M3U8 列表（保存用 UTF-8，也读取旧版 ANSI M3U），或把列表拖进窗口。顶栏打开或拖入 CUE 会列出分轨；没有自动分轨的单镜像专辑会自动读取同目录 CUE。CUE 分轨可加入队列、下一首播放，也可整专辑加入/取消最爱。Windows 的资料库、设置和会话在 %APPDATA%\\HiFiPlayer，macOS 在 ~/Library/Application Support/HiFiPlayer；library.json 保留两份备份，session.json 记住上次曲目和位置（不自动播放）。「设置 → 资料库」里的「导入曲库…」可直接合并旧 library.json / .bak / 恢复文件里的曲目和导入文件夹，不重新扫描；清空或载入失败时旧曲库会保留为 library.recovery-*.json，读不出的文件保留为 library.failed-*.json。另有最多三份每日自动完整备份 library.autobackup-*.json（24 小时内最多一份），可用「导入曲库…」直接恢复。",
                     ),
                     (
                         "拾韵 · 人声分离",
@@ -379,19 +532,19 @@ impl HiFiApp {
                     ),
                     (
                         "音高提取",
-                        "「拾韵 → 音高提取」。分析窗 20–80 ms：越短越跟得上装饰音与滑音，越长越稳（适合低沉男声）；浊音置信度决定曲线在哪里断开，气声多的录音可适当调高；平滑为 3 点中值滤波；Hann 窗减少帧边缘效应；八度折叠把疑似 ×2 / ÷2 的误判折回正确音区；判据帧（1–9）决定跳变比较的上下文宽度；跳变阈限（2–12 半音）在上下文中值外触发纠正，调小更积极去跳变，调大保留快速滑音。男声 / 女声 / 美声 / 戏曲预设一键配置范围、分析窗与置信度，匹配的预设保持高亮。播放头处的读数显示 Hz、最近音名和音分。",
+                        "「拾韵 → 音高提取」。分析窗 20–80 ms：越短越跟得上装饰音与滑音，越长越稳（适合低沉男声）；浊音置信度决定曲线在哪里断开，气声多的录音可适当调高；平滑为 3 点中值滤波；Hann 窗减少帧边缘效应；八度折叠把疑似 ×2 / ÷2 的误判折回正确音区；判据帧（1–9）决定跳变比较的上下文宽度；跳变阈限（2–48 半音）在上下文中值外触发纠正，调小更积极去跳变，调大保留快速滑音。男声 / 女声 / 童声 / 美声 / 戏曲 / 宽域预设一键配置范围、分析窗、置信度与五线谱显示范围，匹配的预设保持高亮；宽域为 50–4000 Hz，兼顾正常男女声区与超高海豚音，跳变阈限自动放宽到 36 半音。播放头处的读数显示 Hz、最近音名和音分。",
                     ),
                     (
                         "歌词",
-                        "歌词随播放逐行高亮；带逐词时间戳的增强型 LRC 会逐词高亮。自动模式并行查询本地 LRC、LRCLIB、网易云音乐、QQ 音乐、酷狗、酷我、lyrics.ovh，优先采用带时间戳的结果；右键歌词可手动指定来源。查询成功会保存到音频同目录成为本地 LRC（普通文件「曲名.lrc」，CUE / SACD ISO 按轨编号），下次优先读取。找不到歌词时，歌词区显示当前输出采样率。每首可单独调整时间轴：±0.5 秒按钮（右键 ±0.1 秒）和归零；A−/A+ 调整字号（12–36）。去掉逐词时间戳后，英文等拉丁单词之间会补回空格。",
+                        "歌词随播放逐行高亮；带逐词时间戳的增强型 LRC 会逐词高亮。自动模式并行查询本地 LRC、LRCLIB、网易云音乐、QQ 音乐、酷狗、酷我、lyrics.ovh，优先采用带时间戳的结果；右键歌词可手动指定来源。查询成功会保存到音频同目录成为本地 LRC（普通文件「曲名.lrc」，CUE / SACD ISO 按轨编号），下次优先读取。找不到歌词时，歌词区显示当前输出采样率。每首可单独调整时间轴：±0.5 秒按钮（右键 ±0.1 秒）和归零；A−/A+ 调整字号（12–36）。所有歌词行在设置基础上整体大一号；当前行比其他行大两号，带逐词时间戳时当前词再比其他词大两号。去掉逐词时间戳后，英文等拉丁单词之间会补回空格。",
                     ),
                     (
                         "可视化",
-                        "关歌词时，中间面板显示所选视图：语图、音高或五线谱。语图和音高与波形共用 4 秒分页时间轴；五线谱模式会去掉波形，把波形高度让给固定谱表。点击或拖动时间图可跳转。频谱条带 dB 刻度并与图对齐。视图选择和音高下限/上限都在「拾韵 → 可视化」；F0 范围同时作为搜索范围和纵轴范围。直推 DSD 时这些图会收起，空间留给歌词。",
+                        "关歌词时，中间面板显示所选视图：语图、音高或五线谱。语图和音高与波形共用 4 秒分页时间轴；五线谱模式会去掉波形，把波形高度让给固定谱表。点击或拖动时间图可跳转。频谱条带 dB 刻度并与图对齐。视图选择和音高下限/上限都在「拾韵 → 可视化」；F0 范围是搜索范围和音高图纵轴，五线谱则使用所选音域预设自己的显示范围。直推 DSD 时这些图会收起，空间留给歌词。",
                     ),
                     (
                         "五线谱音高带",
-                        "五线谱把人声基频按绝对音高（A4 = 440 Hz）随时间的分布画在高音谱表上：没有符干、小节线、休止符和节奏——它是音高带，不是乐谱，适合单声部人声或独奏。音高量化到最近半音；新音高要连续保持 3 帧才切换，避免颤音跨过半音边界时来回抖；升降音前标 #。叠一条原始 F0 曲线，可看颤音、滑音和音准。谱线位置由音高下限/上限固定：五条主线（E4–F5）是加粗实线，主线以外的每个线位都画虚线并标出音名（C4、A3、C6……），所以超出谱表的音也有准确的参照。五线谱模式下不显示波形，把波形高度让给谱表，时间标签移到谱表上方。播放头读数给出精确的 Hz / 音名 / 音分；在拾韵切到人声轨分析最干净。",
+                        "五线谱把人声基频按绝对音高（A4 = 440 Hz）随时间的分布画在高音或低音谱表上：没有符干、小节线、休止符和节奏——它是音高带，不是乐谱，适合单声部人声或独奏。音高量化到最近半音；新音高要连续保持 3 帧才切换，避免颤音跨过半音边界时来回抖；升降音前标 #。勾选「音符」后，每个确定的音都会显示完整音名（含升降号，如 C#4），左侧线位音名改为相应的高音或低音谱号；不勾选时只给升降音标 #。勾选「嗓音自然抖动」后，谱面会用更长的时间窗口和更宽的音高判定来稳定音符，真实换音会稍晚显示。叠一条原始 F0 曲线，可看颤音、滑音和音准。谱线位置按所选音域预设固定（男声 E2–E5、女声 E3–F6、童声 A3–D6、美声 C3–F6、戏曲 G2–D6；宽域 50–4000 Hz）：所选谱号的五条主线（高音 E4–F5、低音 G2–A3）是加粗实线，主线以外的每个线位都画虚线并标出音名（C4、A3、C6……），所以超出谱表的音也有准确的参照。五线谱模式下不显示波形，把波形高度让给谱表，时间标签移到谱表上方。播放头读数给出精确的 Hz / 音名 / 音分；勾选「简谱」后音符标签改用数字唱名（1–7，必要时带 #），右上角显示估计调式——大调为 1=X、小调为 6=X，调式由已播放页面的音高类别统计累积估计，短片段或转调的歌曲可能不够可靠；可在五线谱选项下的「调性」下拉里手动指定主音并勾选「小调」纠正，选择「自动」恢复估计；在拾韵切到人声轨分析最干净。",
                     ),
                     (
                         "网络 / UPnP 与 Chromecast",
@@ -437,6 +590,17 @@ impl HiFiApp {
             .unwrap_or_default();
         let prefer_exclusive = saved.as_ref().map(|s| s.prefer_exclusive).unwrap_or(true);
         let direct = saved.as_ref().map(|s| s.direct).unwrap_or(false);
+        let staff_notes = saved.as_ref().map(|s| s.staff_notes).unwrap_or(false);
+        let staff_vibrato = saved.as_ref().map(|s| s.staff_vibrato).unwrap_or(false);
+        let staff_jianpu = saved.as_ref().map(|s| s.staff_jianpu).unwrap_or(false);
+        let staff_key_override_pc = saved
+            .as_ref()
+            .and_then(|s| s.staff_key_override_pc)
+            .filter(|pc| *pc < 12);
+        let staff_key_override_minor = saved
+            .as_ref()
+            .map(|s| s.staff_key_override_minor)
+            .unwrap_or(false);
         let f0_min_hz = saved
             .as_ref()
             .map(|s| s.f0_min_hz)
@@ -466,6 +630,33 @@ impl HiFiApp {
         let mut pitch_params = saved.as_ref().map(|s| s.pitch).unwrap_or_default();
         pitch_params.f_min = f0_min_hz;
         pitch_params.f_max = f0_max_hz;
+        let mut staff_min_hz = saved.as_ref().map(|s| s.staff_min_hz).unwrap_or(0.0);
+        let mut staff_max_hz = saved.as_ref().map(|s| s.staff_max_hz).unwrap_or(0.0);
+        if !(staff_min_hz.is_finite()
+            && staff_max_hz.is_finite()
+            && staff_min_hz > 0.0
+            && staff_max_hz > staff_min_hz)
+        {
+            if let Some((lo, hi)) = preset_staff_bounds(
+                f0_min_hz,
+                f0_max_hz,
+                pitch_params.window_ms,
+                pitch_params.min_conf,
+            ) {
+                staff_min_hz = lo;
+                staff_max_hz = hi;
+            } else {
+                let (lo, hi) = compact_staff_bounds(f0_min_hz, f0_max_hz);
+                staff_min_hz = lo;
+                staff_max_hz = hi;
+            }
+        }
+        staff_min_hz = staff_min_hz.clamp(30.0, 4000.0);
+        staff_max_hz = staff_max_hz.clamp(30.0, 4000.0);
+        if staff_max_hz <= staff_min_hz + 10.0 {
+            staff_min_hz = f0_min_hz;
+            staff_max_hz = f0_max_hz;
+        }
         engine.send(EngineCommand::SetPitch(pitch_params));
         // One-shot CUDA probe for the Shiyun tab; torch import takes a few
         // seconds, so it must never run on the UI thread.
@@ -702,6 +893,20 @@ impl HiFiApp {
             viz_mode,
             f0_min_hz,
             f0_max_hz,
+            staff_min_hz,
+            staff_max_hz,
+            staff_notes,
+            staff_vibrato,
+            staff_jianpu,
+            staff_key_override_pc,
+            staff_key_override_minor,
+            key_track: None,
+            key_pages: HashSet::new(),
+            key_hist: [0.0; 12],
+            key_frames: 0,
+            key_estimate: None,
+            transport_row_w: 0.0,
+            modes_row_w: 0.0,
             pitch_params,
             separator,
             sep_job: None,
@@ -771,6 +976,7 @@ impl HiFiApp {
             theme_id,
             eq_preset,
             persist_dirty: false,
+            confirm_clear_library: false,
             library_save_rx: None,
             library_save_after: None,
             library_dirty_since: None,
@@ -913,6 +1119,13 @@ impl HiFiApp {
             lyrics_font_size: self.lyrics_font_size,
             f0_min_hz: self.f0_min_hz,
             f0_max_hz: self.f0_max_hz,
+            staff_min_hz: self.staff_min_hz,
+            staff_max_hz: self.staff_max_hz,
+            staff_notes: self.staff_notes,
+            staff_vibrato: self.staff_vibrato,
+            staff_jianpu: self.staff_jianpu,
+            staff_key_override_pc: self.staff_key_override_pc,
+            staff_key_override_minor: self.staff_key_override_minor,
             dsp: self.dsp.clone(),
             eq_preset: self.eq_preset.map(|s| s.to_string()),
             last_track_path: self
@@ -998,6 +1211,24 @@ impl HiFiApp {
             }
             Err(mpsc::TryRecvError::Empty) => self.library_save_rx = Some(rx),
             Err(mpsc::TryRecvError::Disconnected) => self.mark_persist(),
+        }
+    }
+
+    /// Wait for an in-flight background save before writing another snapshot.
+    /// Background writers and the UI writer share `persist`'s save lock; letting
+    /// an older background snapshot land after a newer UI write would undo an
+    /// import or another recent change.
+    fn wait_for_library_save(&mut self) {
+        let Some(rx) = self.library_save_rx.take() else {
+            return;
+        };
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("persist save failed: {e}");
+                self.persist_dirty = true;
+            }
+            Err(_) => self.persist_dirty = true,
         }
     }
 
@@ -3137,6 +3368,49 @@ impl HiFiApp {
         }
     }
 
+    fn import_library_dialog(&mut self) {
+        let filter = self.tr().t("library_filter");
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(&filter, &["json", "bak", "bak2"])
+            .pick_file()
+        {
+            self.import_library_file(&path);
+        }
+    }
+
+    fn import_library_file(&mut self, path: &Path) {
+        match persist::read_state_file(path) {
+            Ok(mut state) => {
+                persist::repair_library_text(&mut state.library);
+                let keep_path = self
+                    .selected
+                    .and_then(|i| self.library.tracks.get(i).map(|t| t.path.clone()));
+                let (tracks, roots) = self.library.merge_imported(state.library);
+                if tracks > 0 || roots > 0 {
+                    self.selected = keep_path
+                        .and_then(|p| self.library.tracks.iter().position(|t| t.path == p));
+                    self.invalidate_list_view();
+                    self.cover_miss.clear();
+                    self.cover_decode_miss.clear();
+                    self.status_line = self.tr().tf2("lib_imported", tracks, roots);
+                    self.mark_persist();
+                    // Import must survive an immediate exit: wait for any older
+                    // background snapshot, then write the merged catalog now.
+                    self.wait_for_library_save();
+                    self.save_state_now();
+                    if self.persist_dirty {
+                        self.status_line = self.tr().t("lib_save_failed");
+                    }
+                } else {
+                    self.status_line = self.tr().t("lib_import_empty");
+                }
+            }
+            Err(e) => {
+                self.status_line = self.tr().tf("lib_import_fail", format!("{e:#}"));
+            }
+        }
+    }
+
     fn open_m3u_dialog(&mut self) {
         let filter = self.tr().t("m3u_filter");
         if let Some(path) = rfd::FileDialog::new()
@@ -3572,6 +3846,55 @@ impl HiFiApp {
 
     /// Keep the view range and the extraction range in sync, then ask the
     /// engine to rebuild the pitch page with the new parameters.
+    /// Accumulate pitch-class weights from each complete 4 s page once, so the
+    /// key label becomes more stable over the track while never flickering on
+    /// every page refresh.
+    fn observe_key_page(&mut self, snap: &crate::engine::player::PlayerSnapshot) {
+        let Some(path) = snap.path.as_ref() else {
+            return;
+        };
+        if self.key_track.as_ref() != Some(path) {
+            self.key_track = Some(path.clone());
+            self.key_pages.clear();
+            self.key_hist = [0.0; 12];
+            self.key_frames = 0;
+            self.key_estimate = None;
+        }
+        let contour = &snap.live_pitch;
+        if contour.cols == 0 || contour.hz.is_empty() {
+            return;
+        }
+        let page = (snap.live_window_start.max(0.0) / 4.0).floor() as u64;
+        let near_end = snap.duration_secs > 0.0
+            && snap.live_window_start + snap.live_window_secs >= snap.duration_secs - 0.05;
+        if snap.live_window_secs < 3.9 && !near_end {
+            return;
+        }
+        if !self.key_pages.insert(page) {
+            return;
+        }
+        let mut added = 0u32;
+        for (i, &hz) in contour.hz.iter().enumerate() {
+            if hz <= 0.0 || hz < self.f0_min_hz || hz > self.f0_max_hz {
+                continue;
+            }
+            let conf = contour.conf.get(i).copied().unwrap_or(0.0);
+            if conf < 0.25 {
+                continue;
+            }
+            let midi = crate::engine::pitch::midi_from_hz(hz);
+            let pc = (midi.round() as i32).rem_euclid(12) as usize;
+            self.key_hist[pc] += conf.clamp(0.0, 1.0);
+            added += 1;
+        }
+        if added > 0 {
+            self.key_frames = self.key_frames.saturating_add(added);
+            if self.key_frames >= 12 {
+                self.key_estimate = crate::engine::pitch::estimate_key(&self.key_hist);
+            }
+        }
+    }
+
     fn apply_pitch(&mut self) {
         self.pitch_params.f_min = self.f0_min_hz;
         self.pitch_params.f_max = self.f0_max_hz;
@@ -4778,7 +5101,12 @@ impl HiFiApp {
     fn draw_sep_panel(&mut self, ui: &mut egui::Ui) {
         let tr = self.tr();
         let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
+        compact_panel_style(ui);
         egui::ScrollArea::vertical().show(ui, |ui| {
+            compact_panel_style(ui);
+            // Shiyun has many stacked slider groups; a little more breathing
+            // room than Settings keeps them from looking cramped.
+            ui.spacing_mut().item_spacing.y = 4.0;
             ui.label(
                 bright(&tr.t("sep_section"))
                     .strong()
@@ -4849,8 +5177,7 @@ impl HiFiApp {
         }
         if self.separator.keep_hf {
             ui.scope(|ui| {
-                ui.spacing_mut().slider_width = (ui.available_width() * 0.65).clamp(110.0, 280.0);
-                ui.label(bright(&tr.t("sep_hf_cutoff")).small())
+                ui.label(bright(&tr.t("sep_hf_cutoff")).size(12.0))
                     .on_hover_text(tr.t("sep_hf_cutoff_tip"));
                 let mut cutoff = self.separator.hf_cutoff_hz;
                 if ui
@@ -4864,7 +5191,7 @@ impl HiFiApp {
                     self.separator.hf_cutoff_hz = cutoff;
                     self.mark_persist();
                 }
-                ui.label(bright(&tr.t("sep_hf_amount")).small())
+                ui.label(bright(&tr.t("sep_hf_amount")).size(12.0))
                     .on_hover_text(tr.t("sep_hf_amount_tip"));
                 let mut amount = self.separator.hf_amount;
                 if ui
@@ -5040,7 +5367,11 @@ impl HiFiApp {
         }
 
         ui.separator();
-        ui.label(bright(&tr.t("viz_section")).strong())
+        ui.label(
+            bright(&tr.t("viz_section"))
+                .strong()
+                .size(theme::palette().heading_pt - 1.0),
+        )
             .on_hover_text(tr.t("viz_section_tip"));
         if self.dsd_mode.wants_bitperfect() {
             ui.label(bright(&tr.t("viz_hidden_direct")).small());
@@ -5077,9 +5408,106 @@ impl HiFiApp {
                 self.mark_persist();
             }
         });
+        if self.viz_mode == VizModePersist::Staff {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(
+                        &mut self.staff_notes,
+                        bright(&tr.t("viz_staff_notes")),
+                    )
+                    .on_hover_text(tr.t("viz_staff_notes_tip"))
+                    .changed()
+                {
+                    if self.staff_notes {
+                        self.staff_jianpu = false;
+                    }
+                    self.mark_persist();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.staff_vibrato,
+                        bright(&tr.t("viz_staff_vibrato")),
+                    )
+                    .on_hover_text(tr.t("viz_staff_vibrato_tip"))
+                    .changed()
+                {
+                    self.mark_persist();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.staff_jianpu,
+                        bright(&tr.t("viz_staff_jianpu")),
+                    )
+                    .on_hover_text(tr.t("viz_staff_jianpu_tip"))
+                    .changed()
+                {
+                    if self.staff_jianpu {
+                        self.staff_notes = false;
+                    }
+                    self.mark_persist();
+                }
+            });
+            if self.staff_jianpu {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(bright(&tr.t("key_tonic")).small());
+                    let selected = match self.staff_key_override_pc {
+                        None => tr.t("key_auto"),
+                        Some(pc) => format!(
+                            "{} · {}",
+                            pitch_class_name(pc),
+                            if self.staff_key_override_minor {
+                                tr.t("key_minor")
+                            } else {
+                                tr.t("key_major")
+                            }
+                        ),
+                    };
+                    egui::ComboBox::from_id_salt("staff_key_tonic")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.staff_key_override_pc.is_none(),
+                                    bright(&tr.t("key_auto")),
+                                )
+                                .clicked()
+                            {
+                                self.staff_key_override_pc = None;
+                                self.staff_key_override_minor = false;
+                                self.mark_persist();
+                            }
+                            for pc in 0u8..12 {
+                                if ui
+                                    .selectable_label(
+                                        self.staff_key_override_pc == Some(pc),
+                                        pitch_class_name(pc),
+                                    )
+                                    .clicked()
+                                {
+                                    self.staff_key_override_pc = Some(pc);
+                                    self.mark_persist();
+                                }
+                            }
+                        });
+                    if self.staff_key_override_pc.is_some()
+                        && ui
+                            .checkbox(
+                                &mut self.staff_key_override_minor,
+                                bright(&tr.t("key_minor")),
+                            )
+                            .on_hover_text(tr.t("key_manual_hint"))
+                            .changed()
+                    {
+                        self.mark_persist();
+                    }
+                });
+                if self.staff_key_override_pc.is_some() {
+                    ui.label(bright(&tr.t("key_manual_hint")).small());
+                }
+            }
+        }
         ui.scope(|ui| {
-            ui.spacing_mut().slider_width = (ui.available_width() * 0.65).clamp(110.0, 280.0);
-            ui.label(bright(&tr.t("viz_f0_min")).small());
+            ui.label(bright(&tr.t("viz_f0_min")).size(12.0));
             let mut f0_min = self.f0_min_hz;
             if ui
                 .add(
@@ -5092,7 +5520,7 @@ impl HiFiApp {
                 self.f0_min_hz = f0_min;
                 self.apply_pitch();
             }
-            ui.label(bright(&tr.t("viz_f0_max")).small());
+            ui.label(bright(&tr.t("viz_f0_max")).size(12.0));
             let mut f0_max = self.f0_max_hz;
             if ui
                 .add(
@@ -5108,33 +5536,51 @@ impl HiFiApp {
         });
 
         ui.separator();
-        ui.label(bright(&tr.t("pitch_section")).strong());
+        ui.label(
+            bright(&tr.t("pitch_section"))
+                .strong()
+                .size(theme::palette().heading_pt - 1.0),
+        );
         ui.horizontal_wrapped(|ui| {
-            for (key, fmin, fmax, win, conf) in [
-                ("pitch_preset_male", 50.0, 900.0, 35.0, 0.25),
-                ("pitch_preset_female", 100.0, 1600.0, 25.0, 0.25),
-                ("pitch_preset_belcanto", 90.0, 1600.0, 20.0, 0.30),
-                ("pitch_preset_opera", 50.0, 1200.0, 25.0, 0.28),
-            ] {
-                let selected = (self.f0_min_hz - fmin).abs() < 0.5
-                    && (self.f0_max_hz - fmax).abs() < 0.5
-                    && (self.pitch_params.window_ms - win).abs() < 0.5
-                    && (self.pitch_params.min_conf - conf).abs() < 0.005;
+            for preset in VOICE_PRESETS {
+                let selected = (self.f0_min_hz - preset.f_min).abs() < 0.5
+                    && (self.f0_max_hz - preset.f_max).abs() < 0.5
+                    && (self.pitch_params.window_ms - preset.window_ms).abs() < 0.5
+                    && (self.pitch_params.min_conf - preset.min_conf).abs() < 0.005
+                    && (self.pitch_params.jump_semitones - preset.jump_semitones).abs() < 0.01;
+                let mut tip = if self.lang == Lang::En {
+                    format!(
+                        "F0 {:.0}–{:.0} Hz · staff {:.0}–{:.0} Hz",
+                        preset.f_min, preset.f_max, preset.staff_min_hz, preset.staff_max_hz
+                    )
+                } else {
+                    format!(
+                        "基频 {:.0}–{:.0} Hz · 五线谱 {:.0}–{:.0} Hz",
+                        preset.f_min, preset.f_max, preset.staff_min_hz, preset.staff_max_hz
+                    )
+                };
+                if preset.key == "pitch_preset_wide" {
+                    tip.push_str(" · ");
+                    tip.push_str(&tr.t("pitch_preset_wide_tip"));
+                }
                 if ui
-                    .selectable_label(selected, bright(&tr.t(key)))
+                    .selectable_label(selected, bright(&tr.t(preset.key)))
+                    .on_hover_text(tip)
                     .clicked()
                 {
-                    self.f0_min_hz = fmin;
-                    self.f0_max_hz = fmax;
-                    self.pitch_params.window_ms = win;
-                    self.pitch_params.min_conf = conf;
+                    self.f0_min_hz = preset.f_min;
+                    self.f0_max_hz = preset.f_max;
+                    self.pitch_params.window_ms = preset.window_ms;
+                    self.pitch_params.min_conf = preset.min_conf;
+                    self.pitch_params.jump_semitones = preset.jump_semitones;
+                    self.staff_min_hz = preset.staff_min_hz;
+                    self.staff_max_hz = preset.staff_max_hz;
                     self.apply_pitch();
                 }
             }
         });
         ui.scope(|ui| {
-            ui.spacing_mut().slider_width = (ui.available_width() * 0.65).clamp(110.0, 280.0);
-            ui.label(bright(&tr.t("pitch_window")).small())
+            ui.label(bright(&tr.t("pitch_window")).size(12.0))
                 .on_hover_text(tr.t("pitch_window_tip"));
             let mut win_ms = self.pitch_params.window_ms;
             if ui
@@ -5148,7 +5594,7 @@ impl HiFiApp {
                 self.pitch_params.window_ms = win_ms;
                 self.apply_pitch();
             }
-            ui.label(bright(&tr.t("pitch_conf")).small())
+            ui.label(bright(&tr.t("pitch_conf")).size(12.0))
                 .on_hover_text(tr.t("pitch_conf_tip"));
             let mut min_conf = self.pitch_params.min_conf;
             if ui
@@ -5187,7 +5633,7 @@ impl HiFiApp {
                     self.apply_pitch();
                 }
             });
-            ui.label(bright(&tr.t("pitch_frames")).small())
+            ui.label(bright(&tr.t("pitch_frames")).size(12.0))
                 .on_hover_text(tr.t("pitch_frames_tip"));
             let mut frames = self.pitch_params.jump_frames as i32;
             if ui
@@ -5197,12 +5643,12 @@ impl HiFiApp {
                 self.pitch_params.jump_frames = frames.clamp(1, 9) as u8;
                 self.apply_pitch();
             }
-            ui.label(bright(&tr.t("pitch_jump")).small())
+            ui.label(bright(&tr.t("pitch_jump")).size(12.0))
                 .on_hover_text(tr.t("pitch_jump_tip"));
             let mut jump = self.pitch_params.jump_semitones;
             if ui
                 .add(
-                    egui::Slider::new(&mut jump, 2.0..=12.0)
+                    egui::Slider::new(&mut jump, 2.0..=48.0)
                         .step_by(0.5)
                         .suffix(" st"),
                 )
@@ -5223,15 +5669,9 @@ impl HiFiApp {
     ) {
         let tr = self.tr();
         let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
+        compact_panel_style(ui);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label(bright(&tr.t("settings")).strong().size(theme::palette().heading_pt));
-            ui.horizontal(|ui| {
-                let help = if self.lang == Lang::En { "Help" } else { "帮助" };
-                if ui.small_button(help).clicked() {
-                    self.right_tab = RightTab::Help;
-                }
-            });
-            ui.add_space(4.0);
+            compact_panel_style(ui);
 
             // DSP / EQ first (merged from former DSP tab).
             ui.label(
@@ -5559,24 +5999,47 @@ impl HiFiApp {
             ui.label(bright(&tr.t("folders")));
             ui.label(bright(&tr.tf("library", self.library.tracks.len())).small());
             ui.horizontal(|ui| {
-                if ui.button(bright(&tr.t("clear_library"))).clicked() {
-                    self.library = Library::default();
-                    self.invalidate_list_view();
-                    self.selected = None;
-                    self.clear_cue();
-                    self.lib_filter = LibFilter::All;
-                    self.play_queue.clear();
-                    self.playlist_rows.clear();
-                    self.prime_following_track();
-                    self.cover_textures.clear();
-                    self.cover_decoded.clear();
-                    self.cover_miss.clear();
-                    self.cover_decode_miss.clear();
-                    self.cover_resolve_inflight.clear();
-                    self.cover_decode_inflight.clear();
-                    self.status_line = self.tr().t("ready");
-                    self.mark_persist();
-                    self.flush_persist_if_dirty();
+                if ui
+                    .button(bright(&tr.t("import_library")))
+                    .on_hover_text(tr.t("import_library_tip"))
+                    .clicked()
+                {
+                    self.import_library_dialog();
+                }
+                let clear_label = if self.confirm_clear_library {
+                    tr.t("clear_library_confirm")
+                } else {
+                    tr.t("clear_library")
+                };
+                if ui.button(bright(&clear_label)).clicked() {
+                    if self.confirm_clear_library {
+                        self.confirm_clear_library = false;
+                        self.library = Library::default();
+                        self.invalidate_list_view();
+                        self.selected = None;
+                        self.clear_cue();
+                        self.lib_filter = LibFilter::All;
+                        self.play_queue.clear();
+                        self.playlist_rows.clear();
+                        self.prime_following_track();
+                        self.cover_textures.clear();
+                        self.cover_decoded.clear();
+                        self.cover_miss.clear();
+                        self.cover_decode_miss.clear();
+                        self.cover_resolve_inflight.clear();
+                        self.cover_decode_inflight.clear();
+                        self.status_line = self.tr().t("ready");
+                        self.mark_persist();
+                        self.flush_persist_if_dirty();
+                    } else {
+                        self.confirm_clear_library = true;
+                        self.status_line = self.tr().t("clear_library_confirm_hint");
+                    }
+                }
+                if self.confirm_clear_library
+                    && ui.button(bright(&tr.t("sep_cancel"))).clicked()
+                {
+                    self.confirm_clear_library = false;
                 }
                 if ui.button(bright(&tr.t("clear_upnp_cache"))).clicked() {
                     let dir = crate::persist::data_dir().join("upnp-cache");
@@ -5889,8 +6352,12 @@ impl HiFiApp {
                 (pos + self.lyrics_offset_secs).max(0.0)
             };
             let active = lyrics::active_line_index(&self.lyrics, lyric_pos);
-            let active_size = self.lyrics_font_size.clamp(12.0, 36.0);
-            let inactive_size = (active_size - 2.0).max(11.0);
+            let base = self.lyrics_font_size.clamp(12.0, 36.0);
+            // All lyric text is one step larger than the stored setting. The
+            // active line is two steps larger than the others; in enhanced LRC
+            // the current word is another two steps larger than its siblings.
+            let inactive_size = (base + 1.0).min(36.0);
+            let active_size = (inactive_size + 2.0).min(38.0);
             egui::ScrollArea::vertical()
                 .id_salt("lyrics_scroll")
                 .max_height(height - 40.0)
@@ -5907,8 +6374,12 @@ impl HiFiApp {
                                     ui.spacing_mut().item_spacing.x = 0.0;
                                     for (j, w) in line.words.iter().enumerate() {
                                         let on = wi == Some(j);
-                                        let mut rt =
-                                            egui::RichText::new(&w.text).size(active_size);
+                                        let size = if on {
+                                            (active_size + 2.0).min(40.0)
+                                        } else {
+                                            active_size
+                                        };
+                                        let mut rt = egui::RichText::new(&w.text).size(size);
                                         if on {
                                             rt = rt.color(theme::ACCENT()).strong();
                                         } else {
@@ -6010,7 +6481,14 @@ impl eframe::App for HiFiApp {
             match rx.try_recv() {
                 Ok(pruned) => {
                     let n = pruned.tracks.len();
-                    if n != self.library.tracks.len() {
+                    let changed = n != self.library.tracks.len();
+                    let covers_changed = !changed
+                        && pruned
+                            .tracks
+                            .iter()
+                            .zip(&self.library.tracks)
+                            .any(|(a, b)| a.cover != b.cover);
+                    if changed {
                         self.status_line = self.tr().tf("library_restored", n);
                     }
                     let keep_path = self
@@ -6027,7 +6505,12 @@ impl eframe::App for HiFiApp {
                     // Allow cover resolve again after sidecar rescan (Cover.jpg on Z: etc.).
                     self.cover_miss.clear();
                     self.cover_decode_miss.clear();
-                    self.mark_persist();
+                    // Only save when the prune actually removed tracks. Saving on
+                    // every startup rotated the .bak copies even when nothing
+                    // changed, so an empty catalog could overwrite all backups.
+                    if changed || covers_changed {
+                        self.mark_persist();
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => {
                     self.library_prune_rx = Some(rx);
@@ -6040,6 +6523,7 @@ impl eframe::App for HiFiApp {
         self.poll_upnp();
         self.poll_output_device_list();
         let snap = self.engine.snapshot();
+        self.observe_key_page(&snap);
         if snap.endpoint_gen != self.seen_endpoint_gen {
             self.seen_endpoint_gen = snap.endpoint_gen;
             if !snap.endpoint_names.is_empty() {
@@ -6577,10 +7061,18 @@ impl eframe::App for HiFiApp {
                             1.0
                         };
                         let rate_tip = tr.tf("rate_tip", format!("{rate:.2}"));
-                        ui.horizontal(|ui| {
+                        let transport_pad = if self.transport_row_w > 0.0 {
+                            ((ui.available_width() - self.transport_row_w) * 0.5).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let transport_row = ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap_x;
-                            // The parent top_down(Center) layout already centres
-                            // this row; an extra pad here pushed it right.
+                            // Horizontal rows start at the left edge of their
+                            // container; the cached content width supplies an
+                            // exact half-leftover pad so it stays centred at any
+                            // window/fullscreen size.
+                            ui.add_space(transport_pad);
 
                             let icon_btn = |label: &str| {
                                 egui::Button::new(egui::RichText::new(label).size(16.0))
@@ -6732,6 +7224,11 @@ impl eframe::App for HiFiApp {
                                 }
                             }
                         });
+                        let transport_w =
+                            (transport_row.response.rect.width() - transport_pad).max(0.0);
+                        if transport_w > 0.0 {
+                            self.transport_row_w = transport_w;
+                        }
                         // Play modes — measure then pad so the whole chip row is centered.
                         let modes = [
                             (PlaybackMode::Sequential, tr.t("repeat_seq")),
@@ -6740,16 +7237,14 @@ impl eframe::App for HiFiApp {
                             (PlaybackMode::Shuffle, tr.t("shuffle")),
                         ];
                         let mode_gap = 8.0_f32;
-                        let approx_modes_w: f32 = modes
-                            .iter()
-                            .map(|(_, s)| s.chars().count() as f32 * 14.0 + 12.0)
-                            .sum::<f32>()
-                            + 40.0
-                            + mode_gap * (modes.len() as f32);
-                        ui.horizontal(|ui| {
+                        let modes_pad = if self.modes_row_w > 0.0 {
+                            ((ui.available_width() - self.modes_row_w) * 0.5).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        let modes_row = ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = mode_gap;
-                            let pad = ((col_w - approx_modes_w) * 0.5).max(0.0);
-                            ui.add_space(pad);
+                            ui.add_space(modes_pad);
                             for (m, label) in &modes {
                                 let selected = self.mode == *m;
                                 if ui
@@ -6780,6 +7275,11 @@ impl eframe::App for HiFiApp {
                                 }
                             }
                         });
+                        let measured_modes_w =
+                            (modes_row.response.rect.width() - modes_pad).max(0.0);
+                        if measured_modes_w > 0.0 {
+                            self.modes_row_w = measured_modes_w;
+                        }
                     },
                 );
 
@@ -7708,6 +8208,14 @@ impl eframe::App for HiFiApp {
                                     } else {
                                         &snap.pitch
                                     };
+                                    let jianpu_key = match self.staff_key_override_pc {
+                                        Some(pc) => Some(crate::engine::pitch::KeyEstimate {
+                                            tonic_pc: pc,
+                                            minor: self.staff_key_override_minor,
+                                            confidence: 1.0,
+                                        }),
+                                        None => self.key_estimate,
+                                    };
                                     draw_staff_band(
                                         ui,
                                         gram_rect,
@@ -7715,6 +8223,12 @@ impl eframe::App for HiFiApp {
                                         wave_progress,
                                         self.f0_min_hz,
                                         self.f0_max_hz,
+                                        self.staff_min_hz,
+                                        self.staff_max_hz,
+                                        self.staff_notes,
+                                        self.staff_vibrato,
+                                        self.staff_jianpu,
+                                        jianpu_key,
                                         inset_l,
                                         inset_r,
                                     );
@@ -7788,16 +8302,10 @@ impl eframe::App for HiFiApp {
         // Stop the device first so the audio threads start unwinding while the
         // library is written.
         self.engine.send(EngineCommand::Shutdown);
-        // An in-flight background save gets a short grace period, not the old
-        // two minutes. On a 55 MB catalog that wait is what made closing look
-        // like a hang. If it is still running, let it finish in its own thread:
-        // racing it with a second full write would share library.json.tmp.
-        if let Some(rx) = self.library_save_rx.take() {
-            if rx.recv_timeout(Duration::from_millis(800)).is_err() {
-                self.save_session_now();
-                return;
-            }
-        }
+        // Do not exit while a background save is still writing: an import or
+        // other recent edit would be lost. The wait is normally just the tail
+        // of one save; a second write is serialized by persist's save lock.
+        self.wait_for_library_save();
         self.save_session_now();
         // Only rewrite the whole catalog when something actually changed.
         if self.persist_dirty {
@@ -8368,6 +8876,22 @@ fn note_name_from_midi(midi: i32) -> String {
     )
 }
 
+fn pitch_class_name(pc: u8) -> &'static str {
+    const NAMES: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    NAMES[(pc % 12) as usize]
+}
+
+/// Jianpu degree in a major-key reference. Minor keys use the relative major
+/// (6 = minor tonic), so e.g. A minor has reference C: A → 6, C → 1.
+fn jianpu_degree(midi: i32, reference_pc: u8) -> String {
+    const DEGREES: [&str; 12] = [
+        "1", "#1", "2", "#2", "3", "4", "#4", "5", "#5", "6", "#6", "7",
+    ];
+    DEGREES[(midi - reference_pc as i32).rem_euclid(12) as usize].to_string()
+}
+
 /// Natural note name for a staff line (diatonic step, C4 = 28).
 fn staff_line_name(step: i32) -> String {
     const LETTERS: [&str; 7] = ["C", "D", "E", "F", "G", "A", "B"];
@@ -8378,10 +8902,31 @@ fn staff_line_name(step: i32) -> String {
     )
 }
 
-/// Treble-staff pitch band: absolute pitch against time, no rhythm notation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaffClef {
+    Treble,
+    Bass,
+}
+
+/// Pick the clef whose main five lines sit nearest the middle of the staff
+/// range. Low male ranges use bass clef; treble otherwise.
+fn staff_clef_for_range(min_hz: f32, max_hz: f32) -> StaffClef {
+    if min_hz <= 0.0 || max_hz <= min_hz {
+        return StaffClef::Treble;
+    }
+    let mid = (min_hz * max_hz).sqrt();
+    if mid < 261.63 {
+        StaffClef::Bass
+    } else {
+        StaffClef::Treble
+    }
+}
+
+/// Staff pitch band: absolute pitch against time, no rhythm notation.
 /// Snapped pitch segments sit on the staff, with the raw F0 curve overlaid so
 /// vibrato and intonation stay visible. The vertical window follows the voiced
-/// range of the current page.
+/// range set by the active voice preset, so the five lines stay fixed per type
+/// while using a much smaller area than the full F0 search range.
 fn draw_staff_band(
     ui: &mut egui::Ui,
     rect: egui::Rect,
@@ -8389,6 +8934,12 @@ fn draw_staff_band(
     progress: f32,
     f_min: f32,
     f_max: f32,
+    staff_min_hz: f32,
+    staff_max_hz: f32,
+    show_notes: bool,
+    smooth_vibrato: bool,
+    show_jianpu: bool,
+    key: Option<crate::engine::pitch::KeyEstimate>,
     inset_l: f32,
     inset_r: f32,
 ) {
@@ -8400,6 +8951,22 @@ fn draw_staff_band(
 
     let f_min = f_min.clamp(30.0, 500.0);
     let f_max = f_max.clamp(500.0, 4000.0);
+    let staff_min_hz = staff_min_hz.clamp(30.0, 4000.0);
+    let staff_max_hz = staff_max_hz.clamp(30.0, 4000.0);
+    let (staff_min_hz, staff_max_hz) = if staff_max_hz > staff_min_hz + 1.0 {
+        (staff_min_hz, staff_max_hz)
+    } else {
+        (f_min, f_max)
+    };
+    let labels_on = show_notes || show_jianpu;
+    let jianpu_ref_pc = key.map(|k| {
+        if k.minor {
+            (k.tonic_pc + 3) % 12
+        } else {
+            k.tonic_pc
+        }
+    });
+    let jianpu_active = show_jianpu && jianpu_ref_pc.is_some();
     let plot = viz_time_plot(rect, inset_l, inset_r);
     let n = contour.cols.max(1);
     let cols = contour.cols.min(contour.hz.len());
@@ -8412,11 +8979,12 @@ fn draw_staff_band(
         (hz > 0.0 && hz >= f_min && hz <= f_max && conf >= 0.25).then_some(hz)
     };
 
-    // Fixed staff geometry: the pitch search range (the F0 floor/ceiling
-    // sliders) doubles as the vertical view range, so the five lines never
-    // move from page to page.
-    let mut step_lo = staff_step_from_midi(midi_from_hz(f_min) - 0.5);
-    let mut step_hi = staff_step_from_midi(midi_from_hz(f_max) + 0.5);
+    // Fixed staff geometry for the selected voice type: the preset's staff
+    // range, not the (usually wider) F0 search range, so lines never move from
+    // page to page and space is not wasted on registers this voice type does
+    // not use.
+    let mut step_lo = staff_step_from_midi(midi_from_hz(staff_min_hz) - 0.5);
+    let mut step_hi = staff_step_from_midi(midi_from_hz(staff_max_hz) + 0.5);
     if step_hi - step_lo < 10.0 {
         let mid = (step_lo + step_hi) * 0.5;
         step_lo = mid - 5.0;
@@ -8428,11 +8996,16 @@ fn draw_staff_band(
         plot.top() + (step_hi - step) / (step_hi - step_lo) * plot.height()
     };
     let step_h = plot.height() / (step_hi - step_lo).max(1.0);
+    let clef = staff_clef_for_range(staff_min_hz, staff_max_hz);
+    let (main_lo, main_hi) = match clef {
+        StaffClef::Treble => (30, 38), // E4–F5
+        StaffClef::Bass => (18, 26),   // G2–A3
+    };
 
-    // Full staff grid over the fixed pitch range: the five treble lines
-    // (E4 G4 B4 D5 F5, steps 30..38) are solid and heavier; every further
-    // line above/below is dashed and still carries its note name, so notes
-    // outside the five main lines keep an absolute pitch reference.
+    // Full staff grid over the fixed pitch range: the five main lines for the
+    // selected clef are solid and heavier; every further line above/below is
+    // dashed and still carries its note name, so notes outside the five main
+    // lines keep an absolute pitch reference.
     let first_line = step_lo.ceil() as i32;
     let last_line = step_hi.floor() as i32;
     let mut last_label_y = f32::NAN;
@@ -8444,11 +9017,11 @@ fn draw_staff_band(
         if y < plot.top() - 0.5 || y > plot.bottom() + 0.5 {
             continue;
         }
-        if (30..=38).contains(&step) {
+        if (main_lo..=main_hi).contains(&step) {
             painter.hline(
                 plot.x_range(),
                 y,
-                egui::Stroke::new(1.5_f32, theme::BORDER()),
+                egui::Stroke::new(1.8_f32, theme::TEXT_DIM().gamma_multiply(0.75)),
             );
         } else {
             painter.extend(egui::Shape::dashed_line(
@@ -8456,21 +9029,76 @@ fn draw_staff_band(
                     egui::pos2(plot.left(), y),
                     egui::pos2(plot.right(), y),
                 ],
-                egui::Stroke::new(1.0_f32, theme::BORDER().gamma_multiply(0.65)),
-                5.0,
+                egui::Stroke::new(1.2_f32, theme::TEXT_DIM().gamma_multiply(0.5)),
+                6.0,
                 4.0,
             ));
         }
-        if last_label_y.is_finite() && (y - last_label_y).abs() < 10.0 {
-            continue;
+        if !labels_on {
+            if last_label_y.is_finite() && (y - last_label_y).abs() < 10.0 {
+                continue;
+            }
+            last_label_y = y;
+            painter.text(
+                egui::pos2(rect.left() + VIZ_EDGE_PAD, y),
+                egui::Align2::LEFT_CENTER,
+                staff_line_name(step),
+                viz_axis_font(),
+                theme::TEXT_DIM(),
+            );
         }
-        last_label_y = y;
+    }
+
+    if labels_on {
+        let glyph = match clef {
+            StaffClef::Treble => "\u{1D11E}", // 𝄞
+            StaffClef::Bass => "\u{1D122}",   // 𝄢
+        };
+        let clef_size = (step_h * 5.2).clamp(22.0, 56.0);
+        let center_step = (main_lo + main_hi) as f32 * 0.5;
         painter.text(
-            egui::pos2(rect.left() + VIZ_EDGE_PAD, y),
+            egui::pos2(rect.left() + VIZ_EDGE_PAD, y_for_step(center_step)),
             egui::Align2::LEFT_CENTER,
-            staff_line_name(step),
-            viz_axis_font(),
-            theme::TEXT_DIM(),
+            glyph,
+            egui::FontId::proportional(clef_size),
+            theme::TEXT_BRIGHT(),
+        );
+    }
+
+    if show_jianpu {
+        let key_text = match key {
+            Some(k) => {
+                let name = pitch_class_name(k.tonic_pc);
+                if k.minor {
+                    format!("6={name}")
+                } else {
+                    format!("1={name}")
+                }
+            }
+            None => "1=?".to_string(),
+        };
+        let anchor = egui::pos2(plot.right() - 4.0, plot.top() + 4.0);
+        let width = key_text.chars().count() as f32 * 8.0 + 10.0;
+        let bg = egui::Color32::from_rgba_unmultiplied(
+            theme::BG_PANEL().r(),
+            theme::BG_PANEL().g(),
+            theme::BG_PANEL().b(),
+            220,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(anchor.x - width, anchor.y - 1.0),
+                egui::vec2(width, 18.0),
+            ),
+            2.0,
+            bg,
+        );
+        painter.text(
+            anchor,
+            egui::Align2::RIGHT_TOP,
+            key_text,
+            egui::FontId::monospace(13.0),
+            theme::TEXT_BRIGHT(),
         );
     }
 
@@ -8485,12 +9113,38 @@ fn draw_staff_band(
     } else {
         // Quantize each frame to a semitone, but only switch after the new
         // note has held for a few frames; vibrato that crosses a boundary
-        // must not produce a string of semitone flicker.
+        // must not produce a string of semitone flicker. With "natural
+        // vibrato" enabled, smooth over a longer centered window and require a
+        // wider deadband + more confirmation frames before switching notes.
+        let frame_midi: Vec<Option<f32>> = (0..cols)
+            .map(|i| voiced_hz(i).map(midi_from_hz))
+            .collect();
+        let midi_at: Vec<Option<f32>> = if smooth_vibrato {
+            let radius = 4usize; // 9 frames ≈ 190 ms at the live page cadence
+            (0..cols)
+                .map(|i| {
+                    let lo = i.saturating_sub(radius);
+                    let hi = (i + radius).min(cols.saturating_sub(1));
+                    let mut vals: Vec<f32> = (lo..=hi).filter_map(|j| frame_midi[j]).collect();
+                    if vals.len() >= 3 {
+                        vals.sort_by(|a, b| {
+                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+                        });
+                        Some(vals[vals.len() / 2])
+                    } else {
+                        frame_midi[i]
+                    }
+                })
+                .collect()
+        } else {
+            frame_midi
+        };
+        let confirm_frames = if smooth_vibrato { 5 } else { 3 };
         let mut runs: Vec<(usize, usize, i32)> = Vec::new();
         let mut cur: Option<(i32, usize)> = None;
         let mut pending: Option<(i32, usize)> = None;
         for i in 0..cols {
-            let Some(hz) = voiced_hz(i) else {
+            let Some(midi) = midi_at[i] else {
                 if let Some((note, start)) = cur.take() {
                     if i > start {
                         runs.push((start, i, note));
@@ -8499,7 +9153,7 @@ fn draw_staff_band(
                 pending = None;
                 continue;
             };
-            let near = midi_from_hz(hz).round() as i32;
+            let near = midi.round() as i32;
             match cur {
                 None => {
                     cur = Some((near, i));
@@ -8508,12 +9162,16 @@ fn draw_staff_band(
                 Some((note, start)) => {
                     if near == note {
                         pending = None;
+                    } else if smooth_vibrato && (midi - note as f32).abs() < 0.75 {
+                        // Wider deadband: vibrato around a semitone boundary
+                        // must not flip the detected note.
+                        pending = None;
                     } else {
                         let moved = match pending {
                             Some((p, count)) if p == near => count + 1,
                             _ => 1,
                         };
-                        if moved >= 3 {
+                        if moved >= confirm_frames {
                             if i > start {
                                 runs.push((start, i, note));
                             }
@@ -8535,6 +9193,15 @@ fn draw_staff_band(
         let acc = theme::ACCENT();
         let fill = egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 105);
         let band_h = (step_h * 0.78).clamp(2.5, 9.0);
+        let label_font = egui::FontId::monospace(12.5);
+        let label_h = 16.0_f32;
+        let label_bg = egui::Color32::from_rgba_unmultiplied(
+            theme::BG_PANEL().r(),
+            theme::BG_PANEL().g(),
+            theme::BG_PANEL().b(),
+            225,
+        );
+        let mut last_label_x = [f32::NEG_INFINITY; 2];
         for (start, end, note) in runs.iter().filter(|r| r.1 - r.0 >= 2) {
             let step = staff_step_from_midi(*note as f32);
             let y = y_for_step(step);
@@ -8548,15 +9215,54 @@ fn draw_staff_band(
                 egui::pos2((x1 - 0.5).max(x0 + 1.0), y + band_h * 0.5),
             );
             painter.rect_filled(band, band_h * 0.5, fill);
-            let pc = note.rem_euclid(12);
-            if matches!(pc, 1 | 3 | 6 | 8 | 10) {
-                painter.text(
-                    egui::pos2(x0 - 3.0, y),
-                    egui::Align2::RIGHT_CENTER,
-                    "#",
-                    egui::FontId::monospace((band_h * 1.35).clamp(7.0, 11.0)),
-                    theme::TEXT_DIM(),
+            if labels_on {
+                let name = if jianpu_active {
+                    jianpu_degree(*note, jianpu_ref_pc.unwrap_or(0))
+                } else {
+                    note_name_from_midi(*note)
+                };
+                let label_w = name.chars().count() as f32 * 7.6 + 6.0;
+                let above_y = y - band_h * 0.5 - 2.0 - label_h;
+                let below_y = y + band_h * 0.5 + 2.0;
+                let can_above = above_y >= plot.top() + 1.0;
+                let can_below = below_y + label_h <= plot.bottom() - 1.0;
+                let mut lane = if can_above || !can_below { 0usize } else { 1usize };
+                if x0 < last_label_x[lane] + 2.0 {
+                    let other = 1 - lane;
+                    let other_ok = if other == 0 { can_above } else { can_below };
+                    if other_ok && x0 >= last_label_x[other] + 2.0 {
+                        lane = other;
+                    }
+                }
+                let label_x = x0.min(plot.right() - label_w).max(plot.left());
+                let label_y = if lane == 0 { above_y } else { below_y };
+                last_label_x[lane] = label_x + label_w;
+                painter.rect_filled(
+                    egui::Rect::from_min_size(
+                        egui::pos2(label_x, label_y),
+                        egui::vec2(label_w, label_h),
+                    ),
+                    2.0,
+                    label_bg,
                 );
+                painter.text(
+                    egui::pos2(label_x + 3.0, label_y + label_h * 0.5),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    label_font.clone(),
+                    theme::TEXT_BRIGHT(),
+                );
+            } else {
+                let pc = note.rem_euclid(12);
+                if matches!(pc, 1 | 3 | 6 | 8 | 10) {
+                    painter.text(
+                        egui::pos2(x0 - 3.0, y),
+                        egui::Align2::RIGHT_CENTER,
+                        "#",
+                        egui::FontId::monospace((band_h * 1.35).clamp(7.0, 11.0)),
+                        theme::TEXT_DIM(),
+                    );
+                }
             }
         }
 

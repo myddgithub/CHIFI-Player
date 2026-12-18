@@ -1,15 +1,16 @@
 name: HiFi Player Build
 
-# Local-first: packaging + Release 默认在本机完成（见 packaging/）。
-# 本仓库是公开库，手动 Run workflow 使用公开仓库的 Actions 额度。
-# 不在 push/tag 时自动构建，避免无意中消耗额度。
-# 需要云端构建时：Actions → 本工作流 → Run workflow。
-# This file must live on the default branch for Actions to list it.
+# 普通 push 不构建，避免每次提交都消耗公开库 Actions 额度。
+# 推送 hifi-player-v* 标签时构建 Windows、Windows ASIO、macOS arm64 与 Intel，并发布 GitHub Release。
+# 也可手动 Run workflow：只有勾选 publish_release 才发布。该入口的定义必须在默认分支上。
 on:
+  push:
+    tags:
+      - "hifi-player-v*"
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "Also publish GitHub Release (needs a hifi-player-v* tag checked out)"
+        description: "Also publish GitHub Release. Tag pushes always publish; this box is only for a manual run."
         type: boolean
         default: false
 
@@ -127,7 +128,7 @@ jobs:
     needs: [build-windows, build-windows-asio, build-macos]
     if: >-
       always()
-      && inputs.publish_release
+      && (github.event_name == 'push' || inputs.publish_release)
       && needs.build-windows.result == 'success'
       && needs.build-windows-asio.result == 'success'
       && needs.build-macos.result == 'success'

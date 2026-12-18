@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Create/update a GitHub Release from local dist/*.zip (no Actions minutes).
+# Create/update a GitHub Release from local dist/*.zip.
+# Pushing hifi-player-v* also starts the public-repo Actions build
+# (Windows, Windows ASIO, macOS arm64 and Intel) and publishes that Release.
 #   ./packaging/pack-macos.sh
 #   ./packaging/release-local.sh
 #   ./packaging/release-local.sh hifi-player-v0.2.7

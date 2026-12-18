@@ -234,6 +234,9 @@ mod imp {
 pub use imp::OsMedia;
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+use std::path::Path;
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub struct OsMedia;
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]

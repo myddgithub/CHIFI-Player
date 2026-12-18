@@ -38,6 +38,141 @@ pub struct ScoreFile {
     pub notes: Vec<ScoreNote>,
     #[serde(default)]
     pub vibrato: bool,
+    /// Wider window and deadband than `vibrato`, for voices that swing further.
+    #[serde(default)]
+    pub vibrato_strong: bool,
+    /// 0 off, 1 vibrato, 2 firmer, 3 strong, 4 strongest. Missing on older files.
+    #[serde(default)]
+    pub vibrato_level: Option<u8>,
+}
+
+impl ScoreFile {
+    /// Level stored in the file, or the older on/strong flags.
+    pub fn vibrato_strength(&self) -> VibratoStrength {
+        match self.vibrato_level {
+            Some(level) => VibratoStrength::from_level(level),
+            None => VibratoStrength::from_flags(self.vibrato, self.vibrato_strong),
+        }
+    }
+}
+
+/// How firmly the staff holds a note against vocal vibrato.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VibratoStrength {
+    Off,
+    /// Existing vibrato smoothing: 9-frame median.
+    Normal,
+    /// 15-frame average, a little firmer than [`Self::Normal`].
+    Firm,
+    /// 21-frame average.
+    Strong,
+    /// 27-frame average. Still follows a one-semitone step.
+    Wide,
+}
+
+impl VibratoStrength {
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Normal,
+        Self::Firm,
+        Self::Strong,
+        Self::Wide,
+    ];
+
+    pub fn level(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Normal => 1,
+            Self::Firm => 2,
+            Self::Strong => 3,
+            Self::Wide => 4,
+        }
+    }
+
+    pub fn from_level(level: u8) -> Self {
+        match level {
+            0 => Self::Off,
+            1 => Self::Normal,
+            2 => Self::Firm,
+            3 => Self::Strong,
+            _ => Self::Wide,
+        }
+    }
+
+    pub fn from_flags(vibrato: bool, strong: bool) -> Self {
+        if strong {
+            Self::Wide
+        } else if vibrato {
+            Self::Normal
+        } else {
+            Self::Off
+        }
+    }
+
+    /// Centered smoothing radius in frames. Zero keeps each frame as measured.
+    pub fn smooth_radius(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::Normal => 4,
+            Self::Firm => 7,
+            Self::Strong => 10,
+            Self::Wide => 13,
+        }
+    }
+
+    pub fn confirm_frames(self) -> usize {
+        match self {
+            Self::Off => 3,
+            Self::Normal => 5,
+            Self::Firm | Self::Strong => 6,
+            Self::Wide => 7,
+        }
+    }
+
+    /// True when `midi` is still the same sung note, only swinging with vibrato.
+    /// The band stays at or under one semitone so a real step still switches.
+    pub fn holds_pitch(self, midi: f32, note: i32) -> bool {
+        let band = match self {
+            Self::Off => return false,
+            Self::Normal => 0.75,
+            Self::Firm => 0.90,
+            Self::Strong => 0.95,
+            Self::Wide => 1.00,
+        };
+        (midi - note as f32).abs() < band
+    }
+
+    fn averages(self) -> bool {
+        matches!(self, Self::Firm | Self::Strong | Self::Wide)
+    }
+}
+
+/// Smooth frame pitches. Vibrato uses a median; the firmer levels average the
+/// window so the swing settles toward the sung note.
+pub fn smooth_frame_midi(frame_midi: &[Option<f32>], strength: VibratoStrength) -> Vec<Option<f32>> {
+    let radius = strength.smooth_radius();
+    if radius == 0 {
+        return frame_midi.to_vec();
+    }
+    let mean = strength.averages();
+    let cols = frame_midi.len();
+    (0..cols)
+        .map(|i| {
+            let lo = i.saturating_sub(radius);
+            let hi = (i + radius).min(cols.saturating_sub(1));
+            let mut vals: Vec<f32> = (lo..=hi).filter_map(|j| frame_midi[j]).collect();
+            if vals.len() >= 3 {
+                if mean {
+                    Some(vals.iter().sum::<f32>() / vals.len() as f32)
+                } else {
+                    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    Some(vals[vals.len() / 2])
+                }
+            } else {
+                frame_midi[i]
+            }
+        })
+        .collect()
 }
 
 impl ScoreFile {
@@ -95,7 +230,7 @@ pub fn analyze_track(
     start_secs: f64,
     end_secs: Option<f64>,
     params: PitchParams,
-    vibrato: bool,
+    vibrato: VibratoStrength,
 ) -> Result<ScoreFile, String> {
     let decoded = crate::separate::decode_range_44k(source, start_secs, end_secs)?;
     Ok(score_from_stereo(
@@ -110,7 +245,7 @@ pub fn score_from_stereo(
     samples: &[f32],
     sample_rate: u32,
     params: PitchParams,
-    vibrato: bool,
+    vibrato: VibratoStrength,
 ) -> ScoreFile {
     let frames = samples.len() / 2;
     let sr = sample_rate.max(1);
@@ -164,7 +299,9 @@ pub fn score_from_stereo(
         hz,
         conf,
         notes,
-        vibrato,
+        vibrato: vibrato != VibratoStrength::Off,
+        vibrato_strong: vibrato == VibratoStrength::Wide,
+        vibrato_level: Some(vibrato.level()),
     }
 }
 
@@ -190,47 +327,14 @@ fn estimate_from_contour(hz: &[f32], conf: &[f32], f_min: f32, f_max: f32) -> Op
     pitch::estimate_key(&hist)
 }
 
-/// Same confirmation rules as the live staff: a new pitch must hold before the note switches.
-pub fn quantize_notes(
-    hz: &[f32],
-    conf: &[f32],
-    hop_secs: f64,
-    f_min: f32,
-    f_max: f32,
-    vibrato: bool,
-) -> Vec<ScoreNote> {
-    let cols = hz.len();
-    let voiced = |i: usize| -> Option<f32> {
-        let freq = *hz.get(i)?;
-        let c = conf.get(i).copied().unwrap_or(0.0);
-        (freq > 0.0 && freq >= f_min && freq <= f_max && c >= 0.25).then_some(freq)
-    };
-    let frame_midi: Vec<Option<f32>> = (0..cols)
-        .map(|i| voiced(i).map(pitch::midi_from_hz))
-        .collect();
-    let midi_at: Vec<Option<f32>> = if vibrato {
-        let radius = 4usize;
-        (0..cols)
-            .map(|i| {
-                let lo = i.saturating_sub(radius);
-                let hi = (i + radius).min(cols.saturating_sub(1));
-                let mut vals: Vec<f32> = (lo..=hi).filter_map(|j| frame_midi[j]).collect();
-                if vals.len() >= 3 {
-                    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                    Some(vals[vals.len() / 2])
-                } else {
-                    frame_midi[i]
-                }
-            })
-            .collect()
-    } else {
-        frame_midi
-    };
-    let confirm = if vibrato { 5 } else { 3 };
-    let mut runs: Vec<(usize, usize, i32)> = Vec::new();
+/// Note runs from per-frame MIDI. A new pitch must hold before the note switches.
+pub fn note_runs(frame_midi: &[Option<f32>], strength: VibratoStrength) -> Vec<(usize, usize, i32)> {
+    let midi_at = smooth_frame_midi(frame_midi, strength);
+    let confirm = strength.confirm_frames();
+    let mut runs = Vec::new();
     let mut cur: Option<(i32, usize)> = None;
     let mut pending: Option<(i32, usize)> = None;
-    for i in 0..cols {
+    for i in 0..midi_at.len() {
         let Some(midi) = midi_at[i] else {
             if let Some((note, start)) = cur.take() {
                 if i > start {
@@ -247,9 +351,7 @@ pub fn quantize_notes(
                 pending = None;
             }
             Some((note, start)) => {
-                if near == note {
-                    pending = None;
-                } else if vibrato && (midi - note as f32).abs() < 0.75 {
+                if near == note || strength.holds_pitch(midi, note) {
                     pending = None;
                 } else {
                     let moved = match pending {
@@ -270,11 +372,32 @@ pub fn quantize_notes(
         }
     }
     if let Some((note, start)) = cur {
-        if cols > start {
-            runs.push((start, cols, note));
+        if midi_at.len() > start {
+            runs.push((start, midi_at.len(), note));
         }
     }
-    runs.into_iter()
+    runs
+}
+
+/// Same confirmation rules as the live staff: a new pitch must hold before the note switches.
+pub fn quantize_notes(
+    hz: &[f32],
+    conf: &[f32],
+    hop_secs: f64,
+    f_min: f32,
+    f_max: f32,
+    vibrato: VibratoStrength,
+) -> Vec<ScoreNote> {
+    let cols = hz.len();
+    let voiced = |i: usize| -> Option<f32> {
+        let freq = *hz.get(i)?;
+        let c = conf.get(i).copied().unwrap_or(0.0);
+        (freq > 0.0 && freq >= f_min && freq <= f_max && c >= 0.25).then_some(freq)
+    };
+    let frame_midi: Vec<Option<f32>> = (0..cols)
+        .map(|i| voiced(i).map(pitch::midi_from_hz))
+        .collect();
+    note_runs(&frame_midi, vibrato).into_iter()
         .filter(|run| run.1.saturating_sub(run.0) >= 2)
         .map(|(start, end, midi)| ScoreNote {
             start_secs: start as f64 * hop_secs,
@@ -366,10 +489,61 @@ mod tests {
         let hop = PAGE_SECS / PAGE_COLS as f64;
         let hz = vec![440.0f32; 40];
         let conf = vec![0.9f32; 40];
-        let notes = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, false);
+        let notes = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::Off);
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].midi, 69);
         assert_eq!(notes[0].detected_midi, 69);
+    }
+
+    #[test]
+    fn firmer_vibrato_holds_a_swing_that_the_normal_setting_splits() {
+        let hop = PAGE_SECS / PAGE_COLS as f64;
+        let mut hz = Vec::new();
+        let cycles = 6;
+        let frames_per_cycle = 10;
+        for i in 0..cycles * frames_per_cycle {
+            let phase = i as f32 / frames_per_cycle as f32 * std::f32::consts::TAU;
+            let semis = 1.2 * phase.sin();
+            hz.push(440.0 * 2f32.powf(semis / 12.0));
+        }
+        hz.extend(std::iter::repeat(440.0 * 2f32.powf(4.0 / 12.0)).take(30));
+        let conf = vec![0.9f32; hz.len()];
+        let firm = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::Firm);
+        let normal = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::Normal);
+        let swing = cycles * frames_per_cycle;
+        let firm_during = firm
+            .iter()
+            .filter(|note| note.start_secs < swing as f64 * hop)
+            .count();
+        let normal_during = normal
+            .iter()
+            .filter(|note| note.start_secs < swing as f64 * hop)
+            .count();
+        assert_eq!(firm_during, 1);
+        assert!(normal_during > firm_during);
+        assert!(firm.iter().any(|note| note.midi == 73));
+    }
+
+    #[test]
+    fn strongest_vibrato_still_follows_a_two_semitone_step() {
+        let hop = PAGE_SECS / PAGE_COLS as f64;
+        let mut hz = vec![440.0f32; 40];
+        hz.extend(std::iter::repeat(440.0 * 2f32.powf(2.0 / 12.0)).take(40));
+        let conf = vec![0.9f32; hz.len()];
+        let notes = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::Wide);
+        assert!(notes.iter().any(|note| note.midi == 69));
+        assert!(notes.iter().any(|note| note.midi == 71));
+    }
+
+    #[test]
+    fn older_score_flags_still_choose_a_vibrato_level() {
+        let mut score = ScoreFile::default();
+        score.vibrato = true;
+        assert_eq!(score.vibrato_strength(), VibratoStrength::Normal);
+        score.vibrato_strong = true;
+        assert_eq!(score.vibrato_strength(), VibratoStrength::Wide);
+        score.vibrato_level = Some(2);
+        assert_eq!(score.vibrato_strength(), VibratoStrength::Firm);
     }
 
     #[test]
@@ -392,6 +566,8 @@ mod tests {
                 detected_midi: 69,
             }],
             vibrato: false,
+            vibrato_strong: false,
+            vibrato_level: None,
         };
         score.notes[0].midi = 70;
         save(&path, &score).unwrap();

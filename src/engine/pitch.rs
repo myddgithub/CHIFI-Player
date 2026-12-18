@@ -508,6 +508,203 @@ pub fn staff_step_from_midi(midi: f32) -> f32 {
     exact(lo) as f32 + frac * (exact(lo + 1) - exact(lo)) as f32
 }
 
+/// Key signature written after the clef. Minor keys use the relative major.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeySignature {
+    pub count: u8,
+    pub flats: bool,
+    /// Alteration of C D E F G A B: -1 flat, 0 natural, 1 sharp.
+    pub alter: [i8; 7],
+}
+
+/// One MIDI pitch spelled for the staff, including the letter it sits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpelledPitch {
+    pub step: i32,
+    pub letter: u8,
+    pub alter: i8,
+    pub octave: i32,
+}
+
+const LETTER_PC: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+const SHARP_ORDER: [usize; 7] = [3, 0, 4, 1, 5, 2, 6];
+const FLAT_ORDER: [usize; 7] = [6, 2, 5, 1, 4, 0, 3];
+
+/// Signature for a tonic. Where the sharp and flat spellings differ, the one
+/// with fewer accidentals is used; a six-accidental tie stays in sharps.
+pub fn key_signature(tonic_pc: u8, minor: bool) -> KeySignature {
+    let major = if minor {
+        (tonic_pc + 3) % 12
+    } else {
+        tonic_pc % 12
+    };
+    let (flats, count) = match major {
+        7 => (false, 1),
+        2 => (false, 2),
+        9 => (false, 3),
+        4 => (false, 4),
+        11 => (false, 5),
+        6 => (false, 6),
+        5 => (true, 1),
+        10 => (true, 2),
+        3 => (true, 3),
+        8 => (true, 4),
+        1 => (true, 5),
+        _ => (false, 0),
+    };
+    let mut alter = [0i8; 7];
+    let order = if flats { FLAT_ORDER } else { SHARP_ORDER };
+    for letter in order.into_iter().take(count as usize) {
+        alter[letter] = if flats { -1 } else { 1 };
+    }
+    KeySignature {
+        count,
+        flats,
+        alter,
+    }
+}
+
+fn chromatic_spell(pc: i32, flats: bool) -> (u8, i8) {
+    for letter in 0..7u8 {
+        if LETTER_PC[letter as usize] == pc {
+            return (letter, 0);
+        }
+    }
+    if flats {
+        for letter in 0..7u8 {
+            if (LETTER_PC[letter as usize] - 1).rem_euclid(12) == pc {
+                return (letter, -1);
+            }
+        }
+    } else {
+        for letter in 0..7u8 {
+            if (LETTER_PC[letter as usize] + 1).rem_euclid(12) == pc {
+                return (letter, 1);
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// Spell a MIDI pitch in the key. With no key, black keys stay sharps.
+pub fn spell_midi(midi: i32, key: Option<KeyEstimate>) -> SpelledPitch {
+    let sig = key.map(|k| key_signature(k.tonic_pc, k.minor));
+    let pc = midi.rem_euclid(12);
+    let (letter, alter) = if let Some(sig) = sig {
+        let mut found = None;
+        for letter in 0..7u8 {
+            let alter = sig.alter[letter as usize];
+            if (LETTER_PC[letter as usize] + alter as i32).rem_euclid(12) == pc {
+                found = Some((letter, alter));
+                break;
+            }
+        }
+        found.unwrap_or_else(|| chromatic_spell(pc, sig.flats))
+    } else {
+        chromatic_spell(pc, false)
+    };
+    let natural_midi = midi - alter as i32;
+    let octave = natural_midi.div_euclid(12) - 1;
+    SpelledPitch {
+        step: octave * 7 + letter as i32,
+        letter,
+        alter,
+        octave,
+    }
+}
+
+/// Staff step that follows the key spelling, including between semitones.
+pub fn staff_step_in_key(midi: f32, key: Option<KeyEstimate>) -> f32 {
+    let lo = midi.floor() as i32;
+    let frac = midi - lo as f32;
+    let a = spell_midi(lo, key).step as f32;
+    let b = spell_midi(lo + 1, key).step as f32;
+    a + frac * (b - a)
+}
+
+/// Accidental to print beside a note. `None` when the key signature already says it.
+pub fn note_accidental(midi: i32, key: Option<KeyEstimate>) -> Option<i8> {
+    let spelled = spell_midi(midi, key);
+    let key_alter = key
+        .map(|k| key_signature(k.tonic_pc, k.minor).alter[spelled.letter as usize])
+        .unwrap_or(0);
+    (spelled.alter != key_alter).then_some(spelled.alter)
+}
+
+pub fn accidental_mark(alter: i8) -> &'static str {
+    match alter {
+        1 => "\u{266F}",
+        -1 => "\u{266D}",
+        _ => "\u{266E}",
+    }
+}
+
+/// Tonic name that matches the key signature: Bb, not A#, when the signature uses flats.
+pub fn tonic_name(tonic_pc: u8, minor: bool) -> &'static str {
+    const SHARP: [&str; 12] = [
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+    ];
+    const FLAT: [&str; 12] = [
+        "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B",
+    ];
+    let names = if key_signature(tonic_pc, minor).flats {
+        FLAT
+    } else {
+        SHARP
+    };
+    names[(tonic_pc % 12) as usize]
+}
+
+/// Jianpu degree. Flat keys use b2, b3, b5, b6, b7 instead of the sharp names.
+pub fn jianpu_degree(midi: i32, key: Option<KeyEstimate>) -> String {
+    const SHARP: [&str; 12] = [
+        "1", "#1", "2", "#2", "3", "4", "#4", "5", "#5", "6", "#6", "7",
+    ];
+    const FLAT: [&str; 12] = [
+        "1", "b2", "2", "b3", "3", "4", "b5", "5", "b6", "6", "b7", "7",
+    ];
+    let (reference, flats) = match key {
+        Some(k) => {
+            let reference = if k.minor {
+                (k.tonic_pc + 3) % 12
+            } else {
+                k.tonic_pc
+            };
+            (reference, key_signature(k.tonic_pc, k.minor).flats)
+        }
+        None => (0, false),
+    };
+    let names = if flats { FLAT } else { SHARP };
+    names[(midi - reference as i32).rem_euclid(12) as usize].to_string()
+}
+
+pub fn spelled_note_name(midi: i32, key: Option<KeyEstimate>) -> String {
+    const LETTERS: [&str; 7] = ["C", "D", "E", "F", "G", "A", "B"];
+    let spelled = spell_midi(midi, key);
+    let acc = match spelled.alter {
+        1 => "#",
+        -1 => "b",
+        _ => "",
+    };
+    format!("{}{}{}", LETTERS[spelled.letter as usize], acc, spelled.octave)
+}
+
+/// Staff steps of the key-signature accidentals, treble or bass, in writing order.
+pub fn key_signature_steps(sig: KeySignature, bass: bool) -> Vec<(i32, i8)> {
+    let steps: [i32; 7] = match (bass, sig.flats) {
+        (false, false) => [38, 35, 39, 36, 33, 37, 34],
+        (false, true) => [34, 37, 33, 36, 32, 35, 31],
+        (true, false) => [24, 21, 25, 22, 19, 23, 20],
+        (true, true) => [27, 23, 26, 22, 25, 21, 24],
+    };
+    let alter = if sig.flats { -1 } else { 1 };
+    steps
+        .into_iter()
+        .take(sig.count as usize)
+        .map(|step| (step, alter))
+        .collect()
+}
+
 fn lag_bounds(sr: f32, max_lag: usize, f_min: f32, f_max: f32) -> (usize, usize) {
     let lag_max = ((sr / f_min.max(20.0)) as usize).clamp(8, max_lag.max(8));
     let lag_min = ((sr / f_max.max(f_min + 20.0)) as usize).clamp(2, lag_max.saturating_sub(1));
@@ -612,6 +809,42 @@ mod tests {
         assert_eq!(staff_step_from_midi(67.0), 32.0); // G4
         assert_eq!(staff_step_from_midi(72.0), 35.0); // C5
         assert_eq!(staff_step_from_midi(59.5), 27.5); // between B3 and C4
+    }
+
+    #[test]
+    fn key_signature_keeps_in_key_accidentals_off_the_notes() {
+        use super::{
+            key_signature, key_signature_steps, note_accidental, spell_midi, staff_step_in_key,
+            KeyEstimate,
+        };
+        let g_major = Some(KeyEstimate {
+            tonic_pc: 7,
+            minor: false,
+            confidence: 1.0,
+        });
+        let f_major = Some(KeyEstimate {
+            tonic_pc: 5,
+            minor: false,
+            confidence: 1.0,
+        });
+        assert_eq!(key_signature(7, false).count, 1);
+        assert_eq!(key_signature_steps(key_signature(7, false), false), vec![(38, 1)]);
+        assert_eq!(note_accidental(66, g_major), None); // F# in G major
+        assert_eq!(note_accidental(65, g_major), Some(0)); // F natural needs a natural
+        assert_eq!(spell_midi(70, f_major).step, 34); // Bb4 sits on B4
+        assert_eq!(note_accidental(70, f_major), None);
+        assert_eq!(note_accidental(71, f_major), Some(0));
+        assert_eq!(staff_step_in_key(61.0, None), 28.0);
+        assert_eq!(spell_midi(70, None).alter, 1); // A# when no key is known
+        let bb = Some(KeyEstimate {
+            tonic_pc: 10,
+            minor: false,
+            confidence: 1.0,
+        });
+        assert_eq!(super::tonic_name(10, false), "Bb");
+        assert_eq!(super::jianpu_degree(66, bb), "b6");
+        assert_eq!(super::jianpu_degree(70, bb), "1");
+        assert_eq!(super::jianpu_degree(66, g_major), "7");
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
 use crate::media_keys::{MediaCmd, OsMedia};
 use crate::persist::{self, AppState, SpecRangePersist, VizModePersist};
 use crate::score::{self, ScoreFile};
+use crate::score_export::{self, StaffExport};
 use crate::queue::{CueQueueItem, PlayQueue, QueueItem, SleepPlan};
 use crate::separate::{self, SepSettings, StemKind, StemSet};
 use crate::theme::{self, ThemeId};
@@ -246,13 +247,25 @@ pub struct HiFiApp {
     staff_max_hz: f32,
     /// Show note names for every confirmed note in the Staff view.
     staff_notes: bool,
-    /// Suppress staff note flips caused by wide natural vibrato.
-    staff_vibrato: bool,
+    /// Staff vibrato level: 0 off, 1 vibrato, 2 firmer, 3 strong, 4 strongest.
+    staff_vibrato_level: u8,
     /// Numbered-notation labels plus estimated key in the Staff view.
     staff_jianpu: bool,
     /// Manual jianpu key override; None = use the automatic estimate.
     staff_key_override_pc: Option<u8>,
     staff_key_override_minor: bool,
+    /// Printed staff: seconds on each continuous row, 5–20.
+    score_export_secs: u8,
+    /// Printed row height. 100 is one quarter of the previous row.
+    score_export_height: u16,
+    /// Staff HTML export font size. None follows the default for the row count.
+    score_export_font: Option<f32>,
+    /// Time-scale font size. None follows two sizes under the note-name default.
+    score_export_time_font: Option<f32>,
+    /// Dashed ledger lines above the five solid staff lines, 0–4.
+    staff_ledger_above: u8,
+    /// Dashed ledger lines below the five solid staff lines, 0–4.
+    staff_ledger_below: u8,
     /// Accumulated pitch-class histogram and key estimate for the current track.
     key_track: Option<PathBuf>,
     key_pages: HashSet<u64>,
@@ -466,6 +479,16 @@ enum UpnpBrowseMsg {
     },
 }
 
+fn vibrato_level_key(level: u8) -> &'static str {
+    match level {
+        0 => "viz_staff_vibrato_off",
+        1 => "viz_staff_vibrato_normal",
+        2 => "viz_staff_vibrato_firm",
+        3 => "viz_staff_vibrato_strong",
+        _ => "viz_staff_vibrato_wide",
+    }
+}
+
 impl HiFiApp {
     /// Help lives in the right panel as its own tab: no floating window to close.
     fn draw_help_panel(&mut self, ui: &mut egui::Ui) {
@@ -507,7 +530,7 @@ impl HiFiApp {
                     ),
                     (
                         "Staff pitch band",
-                        "Staff plots the vocal fundamental as absolute pitch (A4 = 440 Hz) against time on a treble or bass staff: no stems, barlines, rests or rhythm — it is a pitch band, not a score, and is intended for monophonic vocals or solo instruments. Each pitch is quantized to the nearest semitone; a new note must hold for 3 frames before the band switches, so vibrato across a semitone boundary does not flicker; sharps are marked with #. With Note names checked, every confirmed note shows its full name (e.g. C#4) in a readable label and the left-hand line-name column becomes the clef symbol (treble or bass, chosen from the voice range); unchecked, only accidentals get #. The Vibrato checkbox smooths the staff quantization over a longer time window with a wider deadband when natural vibrato is wide, so notes stay steady but real note changes arrive a little later. The raw F0 curve is overlaid in the accent colour to show vibrato, slides and intonation. The staff geometry is fixed per voice preset (Male E2–E5, Female E3–F6, Child A3–D6, Bel canto C3–F6, Opera G2–D6; Wide range uses 50–4000 Hz): the five main lines of the selected clef (E4–F5 treble, G2–A3 bass) are heavy solid lines, every additional line above/below is dashed and labelled with its note name (C4, A3, C6 …), so pitches outside the staff keep an exact reference. In Staff mode the waveform row is removed and its height goes to the staff; the time labels move above the staff. The playhead readout gives the exact Hz / note / cents. Solfège replaces the note labels with numbered solfège (1–7, with sharps when needed) and shows an estimated key at the top-right — 1=X for major or 6=X for minor; the estimate accumulates pitch-class statistics from the played pages and can be less reliable for short excerpts or modulating songs. Use the Key dropdown under the Staff options to choose a tonic manually (and tick Minor) when the estimate is wrong; choose Auto to return to the estimate. Use the Vocals source in Shiyun for the cleanest result. A manual key is saved per track. Save score analyzes the whole track and writes pitch, notes and key beside the audio ('<title>.score.json', numbered per CUE/ISO track); the next open loads it. After reload, click a note and use down a semitone, up a semitone, or restore detected; the correction is written back.",
+                        "Staff plots the vocal fundamental as absolute pitch (A4 = 440 Hz) against time on a treble or bass staff: no stems, barlines, rests or rhythm — it is a pitch band, not a score, and is intended for monophonic vocals or solo instruments. Each pitch is quantized to the nearest semitone; a new note must hold for 3 frames before the band switches, so vibrato across a semitone boundary does not flicker; when a key is known, its sharps or flats are written once after the clef, and only notes that differ from that key signature get an accidental or a natural. With no key, black keys are still marked with #. With Note names checked, every confirmed note shows its full name (e.g. C#4 or Bb4) in a readable label and the left-hand line-name column becomes the clef symbol (treble or bass, chosen from the voice range); unchecked, only those passing accidentals are marked. The The Vibrato menu chooses how firmly a note is held: Off, Vibrato (9-frame median), Stronger (15-frame average), Strong (21-frame average), or Strongest (27-frame average). Higher levels steady the bars and delay a real note change slightly. A saved score redraws at the current level; save it again to store that result. The raw F0 curve is overlaid in the accent colour to show vibrato, slides and intonation. The staff geometry is fixed per voice preset (Male E2–E5, Female E3–F6, Child A3–D6, Bel canto C3–F6, Opera G2–D6; Wide range uses 50–4000 Hz): the five main lines of the selected clef (E4–F5 treble, G2–A3 bass) are heavy solid lines, every additional line above/below is dashed and labelled with its note name (C4, A3, C6 …), so pitches outside the staff keep an exact reference. In Staff mode the waveform row is removed and its height goes to the staff; the time labels move above the staff. The playhead readout gives the exact Hz / note / cents. Solfège replaces the note labels with numbered solfège (1–7, with sharps when needed) and shows an estimated key at the top-right — 1=X for major or 6=X for minor; the estimate accumulates pitch-class statistics from the played pages and can be less reliable for short excerpts or modulating songs. Use the Key dropdown under the Staff options to choose a tonic manually (and tick Minor) when the estimate is wrong; choose Auto to return to the estimate. Use the Vocals source in Shiyun for the cleanest result. A manual key is saved per track. Save score analyzes the whole track and writes pitch, notes and key beside the audio ('<title>.score.json', numbered per CUE/ISO track); the next open loads it. After reload, click a note and use down a semitone, up a semitone, or restore detected; the correction is written back. Export staff draws that saved score as a white pitch band with black ink. Each row is one continuous staff of 5 to 20 seconds; the clef and key signature are written on the staff lines, and a one-second time scale sits under the pitch lines. Row height defaults to one quarter of the previous row, with steps from 50 to 400: 100 is the default and 400 is the previous full height. Note names and solfège use an adjustable size from 5 to 20: 12 by default for a 5-second row, and 14 for a longer row. The time scale has its own size in the same range: 10 by default for a 5-second row, and 12 for a longer row. At row height 200 the staff lines and ledger dashes keep their current weight; shorter rows thin them in proportion. The exported page can hide note names, hide solfège, or hide both. Above and Below choose 0 to 4 dashed lines separately, for both playback and export. It writes HTML beside the audio ('<title>.score.html') and opens it in the browser.",
                     ),
                     (
                         "Network / UPnP and Chromecast",
@@ -554,7 +577,7 @@ impl HiFiApp {
                     ),
                     (
                         "五线谱音高带",
-                        "五线谱把人声基频按绝对音高（A4 = 440 Hz）随时间的分布画在高音或低音谱表上：没有符干、小节线、休止符和节奏——它是音高带，不是乐谱，适合单声部人声或独奏。音高量化到最近半音；新音高要连续保持 3 帧才切换，避免颤音跨过半音边界时来回抖；升降音前标 #。勾选「音名」后，每个确定的音都会显示完整音名（含升降号，如 C#4），左侧线位音名改为相应的高音或低音谱号；不勾选时只给升降音标 #。勾选「颤音」后，谱面会用更长的时间窗口和更宽的音高判定来稳定音符，真实换音会稍晚显示。叠一条原始 F0 曲线，可看颤音、滑音和音准。谱线位置按所选音域预设固定（男声 E2–E5、女声 E3–F6、童声 A3–D6、美声 C3–F6、戏曲 G2–D6；宽域 50–4000 Hz）：所选谱号的五条主线（高音 E4–F5、低音 G2–A3）是加粗实线，主线以外的每个线位都画虚线并标出音名（C4、A3、C6……），所以超出谱表的音也有准确的参照。五线谱模式下不显示波形，把波形高度让给谱表，时间标签移到谱表上方。播放头读数给出精确的 Hz / 音名 / 音分；勾选「唱名」后音符标签改用数字唱名（1–7，必要时带 #），右上角显示估计调式——大调为 1=X、小调为 6=X，调式由已播放页面的音高类别统计累积估计，短片段或转调的歌曲可能不够可靠；可在五线谱选项下的「调性」下拉里手动指定主音并勾选「小调」纠正，选择「自动」恢复估计；在拾韵切到人声轨分析最干净。手动调性按曲目保存。点「保存曲谱」会分析整首，把音高、音符和调性写到音频旁边（普通文件「曲名.score.json」，CUE / SACD 按轨编号）；下次打开自动读回。读回后点谱上的音，可用降半音、升半音或恢复原音来校准，改动会写回文件。",
+                        "五线谱把人声基频按绝对音高（A4 = 440 Hz）随时间的分布画在高音或低音谱表上：没有符干、小节线、休止符和节奏——它是音高带，不是乐谱，适合单声部人声或独奏。音高量化到最近半音；新音高要连续保持 3 帧才切换，避免颤音跨过半音边界时来回抖；有调性时，调号里的升降音画在每行谱号后面，谱上不再逐个重复；只有临时变化的音才标升降号或还原号。没有调性时，黑键仍按升号标出。勾选「音名」后，每个确定的音都会显示完整音名（含升降号，如 C#4、Bb4），左侧线位音名改为相应的高音或低音谱号；不勾选时只给临时升降音加记号。「颤音」下拉可选关、颤音、较强、强、很强。颤音用 9 帧中值，较强用 15 帧平均，再往上窗口逐步加长。档次越高横线越稳，真实换音稍晚。已经保存的曲谱会按当前档次重画，写进文件需要再保存一次。叠一条原始 F0 曲线，可看颤音、滑音和音准。谱线位置按所选音域预设固定（男声 E2–E5、女声 E3–F6、童声 A3–D6、美声 C3–F6、戏曲 G2–D6；宽域 50–4000 Hz）：所选谱号的五条主线（高音 E4–F5、低音 G2–A3）是加粗实线，主线以外的每个线位都画虚线并标出音名（C4、A3、C6……），所以超出谱表的音也有准确的参照。五线谱模式下不显示波形，把波形高度让给谱表，时间标签移到谱表上方。播放头读数给出精确的 Hz / 音名 / 音分；勾选「唱名」后音符标签改用数字唱名（1–7，必要时带 #），右上角显示估计调式——大调为 1=X、小调为 6=X，调式由已播放页面的音高类别统计累积估计，短片段或转调的歌曲可能不够可靠；可在五线谱选项下的「调性」下拉里手动指定主音并勾选「小调」纠正，选择「自动」恢复估计；在拾韵切到人声轨分析最干净。手动调性按曲目保存。点「保存曲谱」会分析整首，把音高、音符和调性写到音频旁边（普通文件「曲名.score.json」，CUE / SACD 按轨编号）；下次打开自动读回。读回后点谱上的音，可用降半音、升半音或恢复原音来校准，改动会写回文件。点「导出五线谱」会把这份曲谱画成白底黑字的音高带。每一行是一段连续的 5 到 20 秒，谱号和调号直接写在谱线上，时间刻度在谱线下方，每一秒一格。行高默认是原来的四分之一，可在 50 到 400 之间分档调整，100 为默认，400 为原来的高度。音名和唱名的字号可调，范围 5 到 20：每行 5 秒默认 12，更长的行默认 14。时间刻度的字号单独可调，同一范围：每行 5 秒默认 10，更长的行默认 12。行高 200 时五线和上下虚线保持现在的粗细，更矮的行按比例变细。导出页上可以关掉音名或唱名，也可以两个都不显示。五条实线的上方和下方虚线用「上加线」「下加线」分开选 0 到 4，播放和导出一致。文件写在音频旁边（普通文件「曲名.score.html」），并用浏览器打开。",
                     ),
                     (
                         "网络 / UPnP 与 Chromecast",
@@ -605,8 +628,59 @@ impl HiFiApp {
             .map(|s| s.spec_range)
             .unwrap_or_default();
         let staff_notes = saved.as_ref().map(|s| s.staff_notes).unwrap_or(false);
-        let staff_vibrato = saved.as_ref().map(|s| s.staff_vibrato).unwrap_or(false);
+        let staff_vibrato_level = saved
+            .as_ref()
+            .map(|s| {
+                s.staff_vibrato_level.unwrap_or(if s.staff_vibrato_strong {
+                    4
+                } else if s.staff_vibrato {
+                    1
+                } else {
+                    0
+                })
+            })
+            .unwrap_or(0)
+            .min(4);
         let staff_jianpu = saved.as_ref().map(|s| s.staff_jianpu).unwrap_or(false);
+        let legacy_cols = saved
+            .as_ref()
+            .map(|s| s.score_export_cols)
+            .unwrap_or(2);
+        let score_export_secs = score_export::clamp_row_secs(
+            saved
+                .as_ref()
+                .and_then(|s| s.score_export_secs)
+                .unwrap_or_else(|| score_export::row_secs_from_frames(legacy_cols)),
+        );
+        let score_export_height = score_export::clamp_row_height(
+            saved
+                .as_ref()
+                .map(|s| s.score_export_height)
+                .unwrap_or(100),
+        );
+        let score_export_font = saved
+            .as_ref()
+            .and_then(|s| s.score_export_font)
+            .map(score_export::clamp_export_font);
+        let score_export_time_font = saved
+            .as_ref()
+            .and_then(|s| s.score_export_time_font)
+            .map(score_export::clamp_export_font);
+        let staff_ledger = saved
+            .as_ref()
+            .map(|s| s.staff_ledger)
+            .unwrap_or(2)
+            .clamp(0, 4);
+        let staff_ledger_above = saved
+            .as_ref()
+            .and_then(|s| s.staff_ledger_above)
+            .unwrap_or(staff_ledger)
+            .clamp(0, 4);
+        let staff_ledger_below = saved
+            .as_ref()
+            .and_then(|s| s.staff_ledger_below)
+            .unwrap_or(staff_ledger)
+            .clamp(0, 4);
         // Manual key is stored per track in the score sidecar, not as one global override.
         let staff_key_override_pc = None;
         let staff_key_override_minor = false;
@@ -906,10 +980,16 @@ impl HiFiApp {
             staff_min_hz,
             staff_max_hz,
             staff_notes,
-            staff_vibrato,
+            staff_vibrato_level,
             staff_jianpu,
             staff_key_override_pc,
             staff_key_override_minor,
+            score_export_secs,
+            score_export_height,
+            score_export_font,
+            score_export_time_font,
+            staff_ledger_above,
+            staff_ledger_below,
             key_track: None,
             key_pages: HashSet::new(),
             key_hist: [0.0; 12],
@@ -1139,10 +1219,20 @@ impl HiFiApp {
             staff_min_hz: self.staff_min_hz,
             staff_max_hz: self.staff_max_hz,
             staff_notes: self.staff_notes,
-            staff_vibrato: self.staff_vibrato,
+            staff_vibrato: self.staff_vibrato_level >= 1,
+            staff_vibrato_strong: self.staff_vibrato_level >= 4,
+            staff_vibrato_level: Some(self.staff_vibrato_level.min(4)),
             staff_jianpu: self.staff_jianpu,
             staff_key_override_pc: self.staff_key_override_pc,
             staff_key_override_minor: self.staff_key_override_minor,
+            score_export_cols: (self.score_export_secs / 5).clamp(1, 4),
+            score_export_secs: Some(self.score_export_secs),
+            score_export_height: self.score_export_height,
+            score_export_font: self.score_export_font,
+            score_export_time_font: self.score_export_time_font,
+            staff_ledger: self.staff_ledger_above,
+            staff_ledger_above: Some(self.staff_ledger_above),
+            staff_ledger_below: Some(self.staff_ledger_below),
             dsp: self.dsp.clone(),
             eq_preset: self.eq_preset.map(|s| s.to_string()),
             last_track_path: self
@@ -3971,6 +4061,47 @@ impl HiFiApp {
         }
     }
 
+    fn export_saved_staff(&mut self) {
+        let Some(score) = self.score.as_ref().filter(|score| score.has_notes()) else {
+            self.score_status = self.tr().t("score_export_need");
+            return;
+        };
+        let Some(json_path) = self.score_path.clone() else {
+            self.score_status = self.tr().t("score_export_need");
+            return;
+        };
+        let html_path = score_export::html_path(&json_path);
+        let title = html_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "score".into());
+        let opts = StaffExport {
+            title,
+            f_min: self.f0_min_hz,
+            f_max: self.f0_max_hz,
+            staff_min_hz: self.staff_min_hz,
+            staff_max_hz: self.staff_max_hz,
+            show_notes: self.staff_notes,
+            show_jianpu: self.staff_jianpu,
+            row_secs: self.score_export_secs,
+            row_height: self.score_export_height,
+            ledger_above: self.staff_ledger_above,
+            ledger_below: self.staff_ledger_below,
+            font_size: self
+                .score_export_font
+                .unwrap_or_else(|| score_export::default_export_font(self.score_export_secs)),
+            font_custom: self.score_export_font.is_some(),
+            time_font_size: self.score_export_time_font,
+        };
+        match score_export::write_html(&html_path, score, &opts) {
+            Ok(()) => {
+                self.score_status = self.tr().t("score_exported");
+                Self::open_path_in_os(&html_path);
+            }
+            Err(err) => self.score_status = err,
+        }
+    }
+
     fn persist_score(&mut self) {
         let Some(path) = self.score_path.clone() else {
             return;
@@ -4005,6 +4136,10 @@ impl HiFiApp {
         self.persist_score();
     }
 
+    fn vibrato_strength(&self) -> crate::score::VibratoStrength {
+        crate::score::VibratoStrength::from_level(self.staff_vibrato_level)
+    }
+
     fn start_score_save(&mut self) {
         if self.score_job.is_some() {
             return;
@@ -4024,7 +4159,7 @@ impl HiFiApp {
             (path, 0.0, None)
         };
         let params = self.pitch_params;
-        let vibrato = self.staff_vibrato;
+        let vibrato = self.vibrato_strength();
         let (tx, rx) = mpsc::channel();
         self.score_job = Some(rx);
         self.score_status = self.tr().t("score_working");
@@ -5663,14 +5798,67 @@ impl HiFiApp {
                     }
                     self.mark_persist();
                 }
-                if ui
-                    .checkbox(
-                        &mut self.staff_vibrato,
-                        bright(&tr.t("viz_staff_vibrato")),
-                    )
-                    .on_hover_text(tr.t("viz_staff_vibrato_tip"))
-                    .changed()
-                {
+                ui.label(bright(&tr.t("viz_staff_vibrato")).small())
+                    .on_hover_text(tr.t("viz_staff_vibrato_tip"));
+                let vibrato_before = self.staff_vibrato_level;
+                egui::ComboBox::from_id_salt("staff_vibrato")
+                    .selected_text(bright(&tr.t(vibrato_level_key(vibrato_before))))
+                    .width(72.0)
+                    .show_ui(ui, |ui| {
+                        for level in 0u8..=4 {
+                            ui.selectable_value(
+                                &mut self.staff_vibrato_level,
+                                level,
+                                bright(&tr.t(vibrato_level_key(level))),
+                            )
+                            .on_hover_text(tr.t("viz_staff_vibrato_tip"));
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr.t("viz_staff_vibrato_tip"));
+                if self.staff_vibrato_level != vibrato_before {
+                    self.mark_persist();
+                }
+                ui.label(bright(&tr.t("viz_staff_ledger_above")).small())
+                    .on_hover_text(tr.t("viz_staff_ledger_above_tip"));
+                let above_before = self.staff_ledger_above;
+                egui::ComboBox::from_id_salt("staff_ledger_above")
+                    .selected_text(bright(&above_before.to_string()))
+                    .width(48.0)
+                    .show_ui(ui, |ui| {
+                        for n in 0u8..=4 {
+                            ui.selectable_value(
+                                &mut self.staff_ledger_above,
+                                n,
+                                bright(&n.to_string()),
+                            )
+                            .on_hover_text(tr.t("viz_staff_ledger_above_tip"));
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr.t("viz_staff_ledger_above_tip"));
+                if self.staff_ledger_above != above_before {
+                    self.mark_persist();
+                }
+                ui.label(bright(&tr.t("viz_staff_ledger_below")).small())
+                    .on_hover_text(tr.t("viz_staff_ledger_below_tip"));
+                let below_before = self.staff_ledger_below;
+                egui::ComboBox::from_id_salt("staff_ledger_below")
+                    .selected_text(bright(&below_before.to_string()))
+                    .width(48.0)
+                    .show_ui(ui, |ui| {
+                        for n in 0u8..=4 {
+                            ui.selectable_value(
+                                &mut self.staff_ledger_below,
+                                n,
+                                bright(&n.to_string()),
+                            )
+                            .on_hover_text(tr.t("viz_staff_ledger_below_tip"));
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr.t("viz_staff_ledger_below_tip"));
+                if self.staff_ledger_below != below_before {
                     self.mark_persist();
                 }
             });
@@ -5740,6 +5928,108 @@ impl HiFiApp {
                     .clicked()
                 {
                     self.start_score_save();
+                }
+                let can_export = !busy
+                    && self
+                        .score
+                        .as_ref()
+                        .is_some_and(|score| score.has_notes());
+                if ui
+                    .add_enabled(can_export, egui::Button::new(bright(&tr.t("score_export"))))
+                    .on_hover_text(tr.t("score_export_tip"))
+                    .clicked()
+                {
+                    self.export_saved_staff();
+                }
+                ui.label(bright(&tr.t("score_export_secs")).small())
+                    .on_hover_text(tr.t("score_export_secs_tip"));
+                let secs_before = self.score_export_secs;
+                egui::ComboBox::from_id_salt("score_export_secs")
+                    .selected_text(bright(&format!("{} 秒", self.score_export_secs)))
+                    .width(72.0)
+                    .show_ui(ui, |ui| {
+                        for secs in score_export::ROW_SECS_MIN..=score_export::ROW_SECS_MAX {
+                            ui.selectable_value(
+                                &mut self.score_export_secs,
+                                secs,
+                                bright(&format!("{secs}")),
+                            )
+                            .on_hover_text(tr.t("score_export_secs_tip"));
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr.t("score_export_secs_tip"));
+                if self.score_export_secs != secs_before {
+                    self.mark_persist();
+                }
+                ui.label(bright(&tr.t("score_export_height")).small())
+                    .on_hover_text(tr.t("score_export_height_tip"));
+                let height_before = self.score_export_height;
+                egui::ComboBox::from_id_salt("score_export_height")
+                    .selected_text(bright(&self.score_export_height.to_string()))
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        for height in score_export::ROW_HEIGHT_CHOICES {
+                            ui.selectable_value(
+                                &mut self.score_export_height,
+                                height,
+                                bright(&height.to_string()),
+                            )
+                            .on_hover_text(tr.t("score_export_height_tip"));
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr.t("score_export_height_tip"));
+                if self.score_export_height != height_before {
+                    self.mark_persist();
+                }
+                ui.label(bright(&tr.t("score_export_font")).small())
+                    .on_hover_text(tr.t("score_export_font_tip"));
+                let font_shown = self
+                    .score_export_font
+                    .unwrap_or_else(|| score_export::default_export_font(self.score_export_secs));
+                let font_before = self.score_export_font;
+                egui::ComboBox::from_id_salt("score_export_font")
+                    .selected_text(bright(&format!("{font_shown:.0}")))
+                    .width(56.0)
+                    .show_ui(ui, |ui| {
+                        for size in score_export::EXPORT_FONT_CHOICES {
+                            ui.selectable_value(
+                                &mut self.score_export_font,
+                                Some(size),
+                                bright(&format!("{size:.0}")),
+                            )
+                            .on_hover_text(tr.t("score_export_font_tip"));
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr.t("score_export_font_tip"));
+                if self.score_export_font != font_before {
+                    self.mark_persist();
+                }
+                ui.label(bright(&tr.t("score_export_time_font")).small())
+                    .on_hover_text(tr.t("score_export_time_font_tip"));
+                let time_shown = self.score_export_time_font.unwrap_or_else(|| {
+                    score_export::default_time_font(self.score_export_secs)
+                });
+                let time_before = self.score_export_time_font;
+                egui::ComboBox::from_id_salt("score_export_time_font")
+                    .selected_text(bright(&format!("{time_shown:.0}")))
+                    .width(56.0)
+                    .show_ui(ui, |ui| {
+                        for size in score_export::EXPORT_FONT_CHOICES {
+                            ui.selectable_value(
+                                &mut self.score_export_time_font,
+                                Some(size),
+                                bright(&format!("{size:.0}")),
+                            )
+                            .on_hover_text(tr.t("score_export_time_font_tip"));
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr.t("score_export_time_font_tip"));
+                if self.score_export_time_font != time_before {
+                    self.mark_persist();
                 }
                 let status = if self.score_status.is_empty() {
                     if self.score.as_ref().is_some_and(|score| score.has_notes()) {
@@ -8385,6 +8675,7 @@ impl eframe::App for HiFiApp {
                             progress
                         };
                         let (inset_l, inset_r) = viz_time_insets(ui);
+                        let mut plot_inset_l = inset_l;
                         if wave_h > 0.0 {
                             let (wave_rect, wave_resp) = ui.allocate_exact_size(
                                 egui::vec2(bar_w, wave_h),
@@ -8503,14 +8794,18 @@ impl eframe::App for HiFiApp {
                                             score::PAGE_COLS,
                                         )
                                     });
-                                    let saved_runs = saved.map(|score| {
-                                        score::runs_window(
-                                            score,
-                                            page_start,
-                                            page_secs,
-                                            score::PAGE_COLS,
-                                        )
-                                    });
+                                    let saved_runs = saved
+                                        .filter(|score| {
+                                            score.vibrato_strength() == self.vibrato_strength()
+                                        })
+                                        .map(|score| {
+                                            score::runs_window(
+                                                score,
+                                                page_start,
+                                                page_secs,
+                                                score::PAGE_COLS,
+                                            )
+                                        });
                                     let contour = if let Some(contour) = saved_contour.as_ref() {
                                         contour
                                     } else if live && !snap.live_pitch.hz.is_empty() {
@@ -8526,6 +8821,27 @@ impl eframe::App for HiFiApp {
                                         }),
                                         None => self.key_estimate,
                                     };
+                                    let sig_count = jianpu_key
+                                        .map(|k| {
+                                            crate::engine::pitch::key_signature(k.tonic_pc, k.minor)
+                                                .count
+                                        })
+                                        .unwrap_or(0);
+                                    if self.staff_notes || self.staff_jianpu || sig_count > 0 {
+                                        plot_inset_l = staff_clef_inset(
+                                            ui,
+                                            gram_rect,
+                                            self.f0_min_hz,
+                                            self.f0_max_hz,
+                                            self.staff_min_hz,
+                                            self.staff_max_hz,
+                                            self.staff_ledger_above,
+                                            self.staff_ledger_below,
+                                            sig_count,
+                                            self.staff_notes || self.staff_jianpu,
+                                        )
+                                        .max(inset_l);
+                                    }
                                     draw_staff_band(
                                         ui,
                                         gram_rect,
@@ -8536,20 +8852,22 @@ impl eframe::App for HiFiApp {
                                         self.staff_min_hz,
                                         self.staff_max_hz,
                                         self.staff_notes,
-                                        self.staff_vibrato,
+                                        self.vibrato_strength(),
                                         self.staff_jianpu,
                                         jianpu_key,
-                                        inset_l,
+                                        plot_inset_l,
                                         inset_r,
                                         saved_runs.as_deref(),
                                         self.score_selected,
+                                        self.staff_ledger_above,
+                                        self.staff_ledger_below,
                                     );
                                 }
                             }
                             if gram_resp.clicked() || gram_resp.dragged() {
                                 if let Some(pos) = gram_resp.interact_pointer_pos() {
-                                    let frac = ((pos.x - gram_rect.left() - inset_l)
-                                        / (gram_rect.width() - inset_l - inset_r).max(1.0))
+                                    let frac = ((pos.x - gram_rect.left() - plot_inset_l)
+                                        / (gram_rect.width() - plot_inset_l - inset_r).max(1.0))
                                     .clamp(0.0, 1.0)
                                         as f64;
                                     let seek = if live {
@@ -9258,15 +9576,6 @@ fn pitch_class_name(pc: u8) -> &'static str {
     NAMES[(pc % 12) as usize]
 }
 
-/// Jianpu degree in a major-key reference. Minor keys use the relative major
-/// (6 = minor tonic), so e.g. A minor has reference C: A → 6, C → 1.
-fn jianpu_degree(midi: i32, reference_pc: u8) -> String {
-    const DEGREES: [&str; 12] = [
-        "1", "#1", "2", "#2", "3", "4", "#4", "5", "#5", "6", "#6", "7",
-    ];
-    DEGREES[(midi - reference_pc as i32).rem_euclid(12) as usize].to_string()
-}
-
 /// Natural note name for a staff line (diatonic step, C4 = 28).
 fn staff_line_name(step: i32) -> String {
     const LETTERS: [&str; 7] = ["C", "D", "E", "F", "G", "A", "B"];
@@ -9297,6 +9606,69 @@ fn staff_clef_for_range(min_hz: f32, max_hz: f32) -> StaffClef {
     }
 }
 
+/// Left space that keeps the clef clear of the staff lines.
+fn staff_clef_inset(
+    _ui: &egui::Ui,
+    rect: egui::Rect,
+    f_min: f32,
+    f_max: f32,
+    staff_min_hz: f32,
+    staff_max_hz: f32,
+    ledger_above: u8,
+    ledger_below: u8,
+    sig_count: u8,
+    draw_clef: bool,
+) -> f32 {
+    let staff_min_hz = staff_min_hz.clamp(30.0, 4000.0);
+    let staff_max_hz = staff_max_hz.clamp(30.0, 4000.0);
+    let (staff_min_hz, staff_max_hz) = if staff_max_hz > staff_min_hz + 1.0 {
+        (staff_min_hz, staff_max_hz)
+    } else {
+        (f_min.clamp(30.0, 500.0), f_max.clamp(500.0, 4000.0))
+    };
+    let clef = staff_clef_for_range(staff_min_hz, staff_max_hz);
+    let (main_lo, main_hi) = match clef {
+        StaffClef::Treble => (30, 38),
+        StaffClef::Bass => (18, 26),
+    };
+    let above = (ledger_above as i32).clamp(0, 4);
+    let below = (ledger_below as i32).clamp(0, 4);
+    let step_lo = (main_lo - below * 2) as f32 - 0.8;
+    let step_hi = (main_hi + above * 2) as f32 + 0.8;
+    let plot_h = (rect.height() - 2.0).max(1.0);
+    let step_h = plot_h / (step_hi - step_lo).max(1.0);
+    let clef_px = player_clef_px(step_h);
+    let glyph = match clef {
+        StaffClef::Treble => "\u{1D11E}",
+        StaffClef::Bass => "\u{1D122}",
+    };
+    let clef_w = if draw_clef {
+        _ui.fonts(|fonts| {
+            fonts
+                .layout_no_wrap(
+                    glyph.to_owned(),
+                    egui::FontId::proportional(clef_px),
+                    egui::Color32::WHITE,
+                )
+                .rect
+                .width()
+        })
+    } else {
+        0.0
+    };
+    let sig_w = sig_count as f32 * player_sig_px(step_h) * 0.62;
+    (VIZ_EDGE_PAD + clef_w + sig_w + 6.0).ceil()
+}
+
+/// Live staff keeps the earlier compact clef so the pitch plot keeps its width.
+fn player_clef_px(step_h: f32) -> f32 {
+    (step_h * 5.2).clamp(22.0, 56.0)
+}
+
+fn player_sig_px(step_h: f32) -> f32 {
+    (step_h * 1.35).clamp(9.0, 14.0)
+}
+
 /// Staff pitch band: absolute pitch against time, no rhythm notation.
 /// Snapped pitch segments sit on the staff, with the raw F0 curve overlaid so
 /// vibrato and intonation stay visible. The vertical window follows the voiced
@@ -9312,15 +9684,20 @@ fn draw_staff_band(
     staff_min_hz: f32,
     staff_max_hz: f32,
     show_notes: bool,
-    smooth_vibrato: bool,
+    vibrato: crate::score::VibratoStrength,
     show_jianpu: bool,
     key: Option<crate::engine::pitch::KeyEstimate>,
     inset_l: f32,
     inset_r: f32,
     saved_runs: Option<&[(usize, usize, i32, usize)]>,
     selected_note: Option<usize>,
+    ledger_above: u8,
+    ledger_below: u8,
 ) {
-    use crate::engine::pitch::{midi_from_hz, staff_step_from_midi};
+    use crate::engine::pitch::{
+        accidental_mark, key_signature, key_signature_steps, midi_from_hz, note_accidental,
+        spelled_note_name, staff_step_in_key,
+    };
 
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, theme::BG_PANEL());
@@ -9356,27 +9733,29 @@ fn draw_staff_band(
         (hz > 0.0 && hz >= f_min && hz <= f_max && conf >= 0.25).then_some(hz)
     };
 
-    // Fixed staff geometry for the selected voice type: the preset's staff
-    // range, not the (usually wider) F0 search range, so lines never move from
-    // page to page and space is not wasted on registers this voice type does
-    // not use.
-    let mut step_lo = staff_step_from_midi(midi_from_hz(staff_min_hz) - 0.5);
-    let mut step_hi = staff_step_from_midi(midi_from_hz(staff_max_hz) + 0.5);
-    if step_hi - step_lo < 10.0 {
-        let mid = (step_lo + step_hi) * 0.5;
-        step_lo = mid - 5.0;
-        step_hi = mid + 5.0;
-    }
-    step_lo -= 0.5;
-    step_hi += 0.5;
-    let y_for_step = |step: f32| -> f32 {
-        plot.top() + (step_hi - step) / (step_hi - step_lo) * plot.height()
-    };
-    let step_h = plot.height() / (step_hi - step_lo).max(1.0);
+    // Five solid lines for the clef, plus separate dashed ledger counts above
+    // and below. The window follows those lines, not the whole voice range.
     let clef = staff_clef_for_range(staff_min_hz, staff_max_hz);
     let (main_lo, main_hi) = match clef {
         StaffClef::Treble => (30, 38), // E4–F5
         StaffClef::Bass => (18, 26),   // G2–A3
+    };
+    let above = (ledger_above as i32).clamp(0, 4);
+    let below = (ledger_below as i32).clamp(0, 4);
+    let step_lo = (main_lo - below * 2) as f32 - 0.8;
+    let step_hi = (main_hi + above * 2) as f32 + 0.8;
+    let y_for_step = |step: f32| -> f32 {
+        plot.top() + (step_hi - step) / (step_hi - step_lo) * plot.height()
+    };
+    let step_h = plot.height() / (step_hi - step_lo).max(1.0);
+    let sig_on_staff = key
+        .map(|k| key_signature(k.tonic_pc, k.minor).count > 0)
+        .unwrap_or(false);
+    // Lines run under the clef and key signature, as on a written staff.
+    let staff_left = if labels_on || sig_on_staff {
+        rect.left() + VIZ_EDGE_PAD
+    } else {
+        plot.left()
     };
 
     // Full staff grid over the fixed pitch range: the five main lines for the
@@ -9396,14 +9775,14 @@ fn draw_staff_band(
         }
         if (main_lo..=main_hi).contains(&step) {
             painter.hline(
-                plot.x_range(),
+                staff_left..=plot.right(),
                 y,
                 egui::Stroke::new(1.8_f32, theme::TEXT_DIM().gamma_multiply(0.75)),
             );
         } else {
             painter.extend(egui::Shape::dashed_line(
                 &[
-                    egui::pos2(plot.left(), y),
+                    egui::pos2(staff_left, y),
                     egui::pos2(plot.right(), y),
                 ],
                 egui::Stroke::new(1.2_f32, theme::TEXT_DIM().gamma_multiply(0.5)),
@@ -9426,26 +9805,70 @@ fn draw_staff_band(
         }
     }
 
+    let clef_px = player_clef_px(step_h);
     if labels_on {
         let glyph = match clef {
             StaffClef::Treble => "\u{1D11E}", // 𝄞
             StaffClef::Bass => "\u{1D122}",   // 𝄢
         };
-        let clef_size = (step_h * 5.2).clamp(22.0, 56.0);
-        let center_step = (main_lo + main_hi) as f32 * 0.5;
+        let clef_draw = score_export::clef_layout(matches!(clef, StaffClef::Bass), step_h, main_lo);
+        let staff_y = y_for_step(clef_draw.anchor_step);
+        let galley = ui.fonts(|fonts| {
+            fonts.layout_no_wrap(
+                glyph.to_owned(),
+                egui::FontId::proportional(clef_px),
+                egui::Color32::WHITE,
+            )
+        });
+        let baseline = galley
+            .rows
+            .first()
+            .and_then(|row| row.glyphs.first())
+            .map(|glyph| glyph.pos.y)
+            .unwrap_or(galley.rect.height() * 0.5);
+        let anchor_from_top = baseline - clef_draw.center_em * clef_px;
         painter.text(
-            egui::pos2(rect.left() + VIZ_EDGE_PAD, y_for_step(center_step)),
+            egui::pos2(
+                rect.left() + VIZ_EDGE_PAD,
+                staff_y + galley.rect.height() * 0.5 - anchor_from_top,
+            ),
             egui::Align2::LEFT_CENTER,
             glyph,
-            egui::FontId::proportional(clef_size),
+            egui::FontId::proportional(clef_px),
             theme::TEXT_BRIGHT(),
         );
+    }
+
+    if let Some(k) = key {
+        let sig = key_signature(k.tonic_pc, k.minor);
+        let marks = key_signature_steps(sig, matches!(clef, StaffClef::Bass));
+        if !marks.is_empty() {
+            let size = player_sig_px(step_h);
+            let acc_step = size * 0.62;
+            let start_x = if labels_on {
+                rect.left() + VIZ_EDGE_PAD + clef_px * 0.55 + 2.0
+            } else {
+                plot.left() - marks.len() as f32 * acc_step - 2.0
+            };
+            for (i, (step, alter)) in marks.iter().enumerate() {
+                painter.text(
+                    egui::pos2(
+                        start_x + i as f32 * acc_step,
+                        y_for_step(*step as f32),
+                    ),
+                    egui::Align2::LEFT_CENTER,
+                    accidental_mark(*alter),
+                    egui::FontId::proportional(size),
+                    theme::TEXT_BRIGHT(),
+                );
+            }
+        }
     }
 
     if show_jianpu {
         let key_text = match key {
             Some(k) => {
-                let name = pitch_class_name(k.tonic_pc);
+                let name = crate::engine::pitch::tonic_name(k.tonic_pc, k.minor);
                 if k.minor {
                     format!("6={name}")
                 } else {
@@ -9496,76 +9919,13 @@ fn draw_staff_band(
         let frame_midi: Vec<Option<f32>> = (0..cols)
             .map(|i| voiced_hz(i).map(midi_from_hz))
             .collect();
-        let midi_at: Vec<Option<f32>> = if smooth_vibrato {
-            let radius = 4usize; // 9 frames ≈ 190 ms at the live page cadence
-            (0..cols)
-                .map(|i| {
-                    let lo = i.saturating_sub(radius);
-                    let hi = (i + radius).min(cols.saturating_sub(1));
-                    let mut vals: Vec<f32> = (lo..=hi).filter_map(|j| frame_midi[j]).collect();
-                    if vals.len() >= 3 {
-                        vals.sort_by(|a, b| {
-                            a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                        Some(vals[vals.len() / 2])
-                    } else {
-                        frame_midi[i]
-                    }
-                })
-                .collect()
-        } else {
-            frame_midi
-        };
-        let confirm_frames = if smooth_vibrato { 5 } else { 3 };
-        let mut runs: Vec<(usize, usize, i32, Option<usize>)> = Vec::new();
-        let mut cur: Option<(i32, usize)> = None;
-        let mut pending: Option<(i32, usize)> = None;
-        for i in 0..cols {
-            let Some(midi) = midi_at[i] else {
-                if let Some((note, start)) = cur.take() {
-                    if i > start {
-                        runs.push((start, i, note, None));
-                    }
-                }
-                pending = None;
-                continue;
-            };
-            let near = midi.round() as i32;
-            match cur {
-                None => {
-                    cur = Some((near, i));
-                    pending = None;
-                }
-                Some((note, start)) => {
-                    if near == note {
-                        pending = None;
-                    } else if smooth_vibrato && (midi - note as f32).abs() < 0.75 {
-                        // Wider deadband: vibrato around a semitone boundary
-                        // must not flip the detected note.
-                        pending = None;
-                    } else {
-                        let moved = match pending {
-                            Some((p, count)) if p == near => count + 1,
-                            _ => 1,
-                        };
-                        if moved >= confirm_frames {
-                            if i > start {
-                                runs.push((start, i, note, None));
-                            }
-                            cur = Some((near, i));
-                            pending = None;
-                        } else {
-                            pending = Some((near, moved));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some((note, start)) = cur {
-            if cols > start {
-                runs.push((start, cols, note, None));
-            }
-        }
+        let mut runs: Vec<(usize, usize, i32, Option<usize>)> = crate::score::note_runs(
+            &frame_midi,
+            vibrato,
+        )
+        .into_iter()
+        .map(|(start, end, note)| (start, end, note, None))
+        .collect();
         if let Some(saved) = saved_runs {
             runs = saved
                 .iter()
@@ -9574,7 +9934,7 @@ fn draw_staff_band(
         }
 
         let acc = theme::ACCENT();
-        let fill = egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 105);
+        let fill = egui::Color32::from_rgba_unmultiplied(acc.r(), acc.g(), acc.b(), 245);
         let band_h = (step_h * 0.78).clamp(2.5, 9.0);
         let label_font = egui::FontId::monospace(12.5);
         let label_h = 16.0_f32;
@@ -9586,7 +9946,7 @@ fn draw_staff_band(
         );
         let mut last_label_x = [f32::NEG_INFINITY; 2];
         for (start, end, note, index) in runs.iter().filter(|r| r.1 > r.0 && (saved_runs.is_some() || r.1 - r.0 >= 2)) {
-            let step = staff_step_from_midi(*note as f32);
+            let step = staff_step_in_key(*note as f32, key);
             let y = y_for_step(step);
             if y < plot.top() - 1.0 || y > plot.bottom() + 1.0 {
                 continue;
@@ -9607,9 +9967,9 @@ fn draw_staff_band(
             }
             if labels_on {
                 let name = if jianpu_active {
-                    jianpu_degree(*note, jianpu_ref_pc.unwrap_or(0))
+                    crate::engine::pitch::jianpu_degree(*note, key)
                 } else {
-                    note_name_from_midi(*note)
+                    spelled_note_name(*note, key)
                 };
                 let label_w = name.chars().count() as f32 * 7.6 + 6.0;
                 let above_y = y - band_h * 0.5 - 2.0 - label_h;
@@ -9642,17 +10002,14 @@ fn draw_staff_band(
                     label_font.clone(),
                     theme::TEXT_BRIGHT(),
                 );
-            } else {
-                let pc = note.rem_euclid(12);
-                if matches!(pc, 1 | 3 | 6 | 8 | 10) {
-                    painter.text(
-                        egui::pos2(x0 - 3.0, y),
-                        egui::Align2::RIGHT_CENTER,
-                        "#",
-                        egui::FontId::monospace((band_h * 1.35).clamp(7.0, 11.0)),
-                        theme::TEXT_DIM(),
-                    );
-                }
+            } else if let Some(alter) = note_accidental(*note, key) {
+                painter.text(
+                    egui::pos2(x0 - 2.0, y),
+                    egui::Align2::RIGHT_CENTER,
+                    accidental_mark(alter),
+                    egui::FontId::proportional((band_h * 1.35).clamp(7.0, 11.0)),
+                    theme::TEXT_DIM(),
+                );
             }
         }
 
@@ -9667,7 +10024,7 @@ fn draw_staff_band(
                 prev = None;
                 continue;
             };
-            let step = staff_step_from_midi(midi_from_hz(hz));
+            let step = staff_step_in_key(midi_from_hz(hz), key);
             let y = y_for_step(step);
             if y < plot.top() || y > plot.bottom() {
                 prev = None;
@@ -9679,6 +10036,32 @@ fn draw_staff_band(
                 painter.line_segment([q, p], stroke);
             }
             prev = Some(p);
+        }
+
+        // Straightened note bars sit on top of the raw F0 curve and stay dark
+        // enough to read against it.
+        let bar = egui::Color32::from_rgba_unmultiplied(
+            acc.r().saturating_sub(30),
+            acc.g().saturating_sub(30),
+            acc.b().saturating_sub(20),
+            250,
+        );
+        for (start, end, note, _) in runs
+            .iter()
+            .filter(|r| r.1 > r.0 && (saved_runs.is_some() || r.1 - r.0 >= 2))
+        {
+            let step = staff_step_in_key(*note as f32, key);
+            let y = y_for_step(step);
+            if y < plot.top() - 1.0 || y > plot.bottom() + 1.0 {
+                continue;
+            }
+            let x0 = plot.left() + (*start as f32 / n as f32) * plot.width();
+            let x1 = plot.left() + (*end as f32 / n as f32) * plot.width();
+            let band = egui::Rect::from_min_max(
+                egui::pos2(x0, y - band_h * 0.55),
+                egui::pos2((x1 - 0.5).max(x0 + 1.0), y + band_h * 0.55),
+            );
+            painter.rect_filled(band, 1.0, bar);
         }
 
         // Readout at the playhead, same wording as the pitch plot.

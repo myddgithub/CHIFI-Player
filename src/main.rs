@@ -18,6 +18,7 @@ mod media_keys;
 mod network;
 mod persist;
 mod score;
+mod score_export;
 mod queue;
 mod separate;
 mod textfix;
@@ -34,6 +35,28 @@ use engine::{EngineCommand, PlaybackEngine};
 use std::fs;
 use std::io::Write;
 use std::time::Instant;
+
+fn export_score_cli(score_json: &str) -> Result<std::path::PathBuf, String> {
+    let path = std::path::PathBuf::from(score_json);
+    let score = score::load(&path)?.ok_or_else(|| format!("missing {}", path.display()))?;
+    let html = score_export::html_path(&path);
+    let title = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "score".into());
+    score_export::write_html(
+        &html,
+        &score,
+        &score_export::StaffExport {
+            title,
+            show_notes: true,
+            show_jianpu: false,
+            row_secs: 10,
+            ..score_export::StaffExport::default()
+        },
+    )?;
+    Ok(html)
+}
 
 fn startup_log(msg: &str) {
     let dir = persist::data_dir();
@@ -66,6 +89,20 @@ fn load_app_icon() -> Option<eframe::egui::IconData> {
 }
 
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 3 && args[1] == "--export-score" {
+        match export_score_cli(&args[2]) {
+            Ok(path) => {
+                println!("{}", path.display());
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let t0 = Instant::now();
     // `panic = "abort"` in release: a panic otherwise exits without a trace.
     std::panic::set_hook(Box::new(|info| {

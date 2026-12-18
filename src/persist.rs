@@ -95,6 +95,13 @@ pub struct AppState {
     /// Smooth the staff note quantization against natural vocal vibrato.
     #[serde(default)]
     pub staff_vibrato: bool,
+    /// Wider vibrato smoothing, for a larger vocal swing.
+    #[serde(default)]
+    pub staff_vibrato_strong: bool,
+    /// Staff vibrato level: 0 off, 1 vibrato, 2 firmer, 3 strong, 4 strongest.
+    /// Missing in older saves; the two flags above then choose the level.
+    #[serde(default)]
+    pub staff_vibrato_level: Option<u8>,
     /// Show numbered notation (jianpu) labels and the estimated key on Staff.
     #[serde(default)]
     pub staff_jianpu: bool,
@@ -103,6 +110,30 @@ pub struct AppState {
     pub staff_key_override_pc: Option<u8>,
     #[serde(default)]
     pub staff_key_override_minor: bool,
+    /// Older export setting: 1–4 frames of 5 seconds. Used when seconds are absent.
+    #[serde(default = "default_score_export_cols")]
+    pub score_export_cols: u8,
+    /// Printed staff: seconds on each row, 5–20.
+    #[serde(default)]
+    pub score_export_secs: Option<u8>,
+    /// Printed row height. 100 is one quarter of the previous row; 400 is that height.
+    #[serde(default = "default_row_height")]
+    pub score_export_height: u16,
+    /// Staff HTML export font size. None means the default for the row count.
+    #[serde(default)]
+    pub score_export_font: Option<f32>,
+    /// Time-scale font size. None means two sizes under the note-name default.
+    #[serde(default)]
+    pub score_export_time_font: Option<f32>,
+    /// Older combined ledger count. Used when the split fields are absent.
+    #[serde(default = "default_staff_ledger")]
+    pub staff_ledger: u8,
+    /// Dashed lines above the five solid staff lines, 0–4.
+    #[serde(default)]
+    pub staff_ledger_above: Option<u8>,
+    /// Dashed lines below the five solid staff lines, 0–4.
+    #[serde(default)]
+    pub staff_ledger_below: Option<u8>,
     /// Vocal separation command template and model. Missing in old libraries.
     #[serde(default)]
     pub separator: crate::separate::SepSettings,
@@ -132,6 +163,18 @@ fn default_true() -> bool {
 
 fn default_lyrics_font_size() -> f32 {
     15.0
+}
+
+fn default_score_export_cols() -> u8 {
+    2
+}
+
+fn default_row_height() -> u16 {
+    100
+}
+
+fn default_staff_ledger() -> u8 {
+    2
 }
 
 fn default_f0_min_hz() -> f32 {
@@ -702,9 +745,19 @@ mod tests {
             staff_max_hz: 0.0,
             staff_notes: false,
             staff_vibrato: false,
+            staff_vibrato_strong: false,
+            staff_vibrato_level: None,
             staff_jianpu: false,
             staff_key_override_pc: None,
             staff_key_override_minor: false,
+            score_export_cols: 2,
+            score_export_secs: None,
+            score_export_height: 100,
+            score_export_font: None,
+            score_export_time_font: None,
+            staff_ledger: 2,
+            staff_ledger_above: None,
+            staff_ledger_below: None,
             separator: crate::separate::SepSettings::default(),
             pitch: crate::engine::pitch::PitchParams::default(),
         };
@@ -756,9 +809,19 @@ mod tests {
             staff_max_hz: 0.0,
             staff_notes: false,
             staff_vibrato: false,
+            staff_vibrato_strong: false,
+            staff_vibrato_level: None,
             staff_jianpu: false,
             staff_key_override_pc: None,
             staff_key_override_minor: false,
+            score_export_cols: 2,
+            score_export_secs: None,
+            score_export_height: 100,
+            score_export_font: None,
+            score_export_time_font: None,
+            staff_ledger: 2,
+            staff_ledger_above: None,
+            staff_ledger_below: None,
             separator: crate::separate::SepSettings::default(),
             pitch: crate::engine::pitch::PitchParams::default(),
         };

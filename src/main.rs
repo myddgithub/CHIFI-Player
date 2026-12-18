@@ -17,6 +17,7 @@ mod m3u;
 mod media_keys;
 mod network;
 mod persist;
+mod score;
 mod queue;
 mod separate;
 mod textfix;

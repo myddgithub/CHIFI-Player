@@ -25,6 +25,9 @@ pub struct AppState {
     /// When lyrics are hidden: spectrogram vs melody pitch contour in that slot.
     #[serde(default)]
     pub viz_mode: VizModePersist,
+    /// Ceiling for the spectrogram and spectrum. Missing in older libraries.
+    #[serde(default)]
+    pub spec_range: SpecRangePersist,
     /// Active lyric line font size (points). Inactive lines use size − 2.
     #[serde(default = "default_lyrics_font_size")]
     pub lyrics_font_size: f32,
@@ -148,6 +151,45 @@ pub enum VizModePersist {
     Pitch,
     /// Time-aligned staff pitch band (absolute pitch only, no rhythm).
     Staff,
+}
+
+/// Manual ceiling shared by the spectrogram and the spectrum bars.
+/// `Auto` follows the file up to Nyquist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpecRangePersist {
+    #[default]
+    Auto,
+    #[serde(rename = "20k")]
+    K20,
+    #[serde(rename = "24k")]
+    K24,
+    #[serde(rename = "48k")]
+    K48,
+    #[serde(rename = "96k")]
+    K96,
+}
+
+impl SpecRangePersist {
+    pub fn ceiling_hz(self) -> Option<f32> {
+        match self {
+            Self::Auto => None,
+            Self::K20 => Some(20_000.0),
+            Self::K24 => Some(24_000.0),
+            Self::K48 => Some(48_000.0),
+            Self::K96 => Some(96_000.0),
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Auto => "viz_spec_range_auto",
+            Self::K20 => "viz_spec_range_20",
+            Self::K24 => "viz_spec_range_24",
+            Self::K48 => "viz_spec_range_48",
+            Self::K96 => "viz_spec_range_96",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -638,6 +680,7 @@ mod tests {
             theme: ThemePersist::default(),
             show_lyrics: true,
             viz_mode: VizModePersist::default(),
+            spec_range: SpecRangePersist::default(),
             lyrics_font_size: 15.0,
             dsp: crate::engine::dsp::DspSettings::default(),
             eq_preset: None,
@@ -684,6 +727,7 @@ mod tests {
             theme: ThemePersist::default(),
             show_lyrics: true,
             viz_mode: VizModePersist::default(),
+            spec_range: SpecRangePersist::default(),
             lyrics_font_size: 15.0,
             dsp: crate::engine::dsp::DspSettings::default(),
             eq_preset: None,
@@ -725,12 +769,14 @@ mod tests {
         obj.remove("active_profile");
         obj.remove("f0_min_hz");
         obj.remove("f0_max_hz");
+        obj.remove("spec_range");
         let back: AppState = serde_json::from_value(value).unwrap();
         assert!(!back.prefer_exclusive);
         assert!(back.profiles.is_empty());
         assert!(back.active_profile.is_empty());
         assert_eq!(back.f0_min_hz, 80.0);
         assert_eq!(back.f0_max_hz, 1600.0);
+        assert_eq!(back.spec_range, SpecRangePersist::Auto);
     }
 
     /// The save path streams to a temp file, syncs, then rotates the previous

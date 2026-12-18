@@ -224,6 +224,75 @@ pub fn mapped_freq_marks(sample_rate: u32, fft_n: usize, curve: f32) -> Vec<(f32
     out
 }
 
+/// How much of the log axis to show. `None` keeps the automatic Nyquist view.
+pub struct FreqView {
+    pub max_hz: f32,
+    /// Fraction of the full log axis that remains visible (1 = whole Nyquist).
+    pub t_cap: f32,
+}
+
+pub fn freq_view(
+    sample_rate: u32,
+    fft_n: usize,
+    curve: f32,
+    ceiling_hz: Option<f32>,
+) -> FreqView {
+    let full = axis_max_hz(sample_rate, fft_n);
+    if full < 1000.0 {
+        return FreqView {
+            max_hz: full,
+            t_cap: 1.0,
+        };
+    }
+    let capped = match ceiling_hz {
+        Some(c) if c.is_finite() && c >= 1000.0 && c + 50.0 < full => c,
+        _ => full,
+    };
+    if capped >= full * 0.985 {
+        return FreqView {
+            max_hz: full,
+            t_cap: 1.0,
+        };
+    }
+    let t_cap = log_freq_t(capped, sample_rate, fft_n, curve)
+        .unwrap_or(1.0)
+        .clamp(0.08, 1.0);
+    FreqView {
+        max_hz: capped,
+        t_cap,
+    }
+}
+
+/// Same as [`mapped_freq_marks`], but a manual ceiling below Nyquist crops the
+/// axis and pins that ceiling to `t = 1`. A ceiling at or above Nyquist is ignored.
+pub fn mapped_freq_marks_limited(
+    sample_rate: u32,
+    fft_n: usize,
+    curve: f32,
+    ceiling_hz: Option<f32>,
+) -> Vec<(f32, f32)> {
+    let view = freq_view(sample_rate, fft_n, curve, ceiling_hz);
+    if view.t_cap >= 0.999 {
+        return mapped_freq_marks(sample_rate, fft_n, curve);
+    }
+    let marks = freq_axis_marks(view.max_hz);
+    let mut out = Vec::with_capacity(marks.len());
+    for (i, &hz) in marks.iter().enumerate() {
+        let at_top = i + 1 == marks.len();
+        if let Some(full_t) = log_freq_t(hz, sample_rate, fft_n, curve) {
+            let t = if at_top {
+                1.0
+            } else {
+                (full_t / view.t_cap).clamp(0.0, 1.0)
+            };
+            out.push((hz, t));
+        } else if at_top {
+            out.push((hz, 1.0));
+        }
+    }
+    out
+}
+
 /// Normalized position `t` in 0..1 (0 = low) for `hz` on a log-frequency axis.
 /// `None` when the tone sits outside the bins that were drawn.
 pub fn log_freq_t(hz: f32, sample_rate: u32, fft_n: usize, curve: f32) -> Option<f32> {
@@ -412,6 +481,33 @@ mod tests {
         let spec = build_from_mono(&vec![0.0; 8192], 16, 32, 192_000);
         assert_eq!(spec.sample_rate, 192_000);
         assert!(axis_max_hz(spec.sample_rate, spec.fft_n) > 80_000.0);
+    }
+
+    #[test]
+    fn manual_20k_caps_192k_axis() {
+        let fft = spectrogram_fft_n(192_000);
+        let view = freq_view(192_000, fft, SPECTROGRAM_CURVE, Some(20_000.0));
+        assert!((view.max_hz - 20_000.0).abs() < 1.0);
+        assert!(view.t_cap < 0.9, "t_cap {}", view.t_cap);
+        let marks = mapped_freq_marks_limited(
+            192_000,
+            fft,
+            SPECTROGRAM_CURVE,
+            Some(20_000.0),
+        );
+        let (hz, t) = marks.last().copied().unwrap();
+        assert!((hz - 20_000.0).abs() < 1.0, "top label {hz}");
+        assert!((t - 1.0).abs() < 1e-3);
+        assert!(marks.iter().all(|(m, _)| *m <= 20_050.0));
+    }
+
+    #[test]
+    fn manual_above_nyquist_stays_full() {
+        let fft = spectrogram_fft_n(44_100);
+        let auto = freq_view(44_100, fft, SPECTROGRAM_CURVE, None);
+        let high = freq_view(44_100, fft, SPECTROGRAM_CURVE, Some(96_000.0));
+        assert!((auto.max_hz - high.max_hz).abs() < 1.0);
+        assert!((high.t_cap - 1.0).abs() < 1e-3);
     }
 }
 

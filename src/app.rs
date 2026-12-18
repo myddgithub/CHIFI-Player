@@ -15,7 +15,7 @@ use crate::library::{search_text, FolderNode, Library};
 use crate::m3u;
 use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
 use crate::media_keys::{MediaCmd, OsMedia};
-use crate::persist::{self, AppState, VizModePersist};
+use crate::persist::{self, AppState, SpecRangePersist, VizModePersist};
 use crate::queue::{CueQueueItem, PlayQueue, QueueItem, SleepPlan};
 use crate::separate::{self, SepSettings, StemKind, StemSet};
 use crate::theme::{self, ThemeId};
@@ -235,6 +235,8 @@ pub struct HiFiApp {
     /// Help window with usage and the detailed settings explanation.
     /// Spectrogram vs pitch contour in the lyrics-off meter slot.
     viz_mode: VizModePersist,
+    /// Shared spectrogram / spectrum ceiling. Auto follows Nyquist.
+    spec_range: SpecRangePersist,
     /// Pitch-plot floor (50–100 Hz) and ceiling (500–3500 Hz).
     f0_min_hz: f32,
     f0_max_hz: f32,
@@ -493,11 +495,11 @@ impl HiFiApp {
                     ),
                     (
                         "Visualization",
-                        "When lyrics are off, the center panel shows the selected view: Spectrogram, Pitch or Staff. Spectrogram and Pitch share the 4-second page time axis with the waveform; Staff replaces the waveform row and uses its height for a fixed treble staff. Click or drag the time plot to seek. Spectrum bars have dB marks and align with the plot. The spectrogram and spectrum frequency range follows the track up to Nyquist (48 kHz for 96 kHz audio, 96 kHz for 192 kHz), and the Hz ticks extend with that range instead of stopping at 20 kHz. Choose the view and the pitch floor/ceiling in Shiyun → Visualization; the F0 range is the search range and the Pitch view axis, while Staff uses the selected voice preset's own display range. Direct DSD hides these graphs and gives the space to lyrics.",
+                        "When lyrics are off, the center panel shows the selected view: Spectrogram, Pitch or Staff. Spectrogram and Pitch share the 4-second page time axis with the waveform; Staff replaces the waveform row and uses its height for a fixed treble staff. Click or drag the time plot to seek. Spectrum bars have dB marks and align with the plot. The spectrogram and spectrum default to the track's Nyquist (48 kHz for 96 kHz audio, 96 kHz for 192 kHz). Frequency range under Spectrogram offers Auto or 20 / 24 / 48 / 96 kHz; a manual ceiling crops both plots and their Hz ticks, and never goes past the file's own Nyquist. Choose the view and the pitch floor/ceiling in Shiyun → Visualization; the F0 range is the search range and the Pitch view axis, while Staff uses the selected voice preset's own display range. Direct DSD hides these graphs and gives the space to lyrics.",
                     ),
                     (
                         "Staff pitch band",
-                        "Staff plots the vocal fundamental as absolute pitch (A4 = 440 Hz) against time on a treble or bass staff: no stems, barlines, rests or rhythm — it is a pitch band, not a score, and is intended for monophonic vocals or solo instruments. Each pitch is quantized to the nearest semitone; a new note must hold for 3 frames before the band switches, so vibrato across a semitone boundary does not flicker; sharps are marked with #. With Notes checked, every confirmed note shows its full name (e.g. C#4) in a readable label and the left-hand line-name column becomes the clef symbol (treble or bass, chosen from the voice range); unchecked, only accidentals get #. The Natural vibrato checkbox smooths the staff quantization over a longer time window with a wider deadband when natural vibrato is wide, so notes stay steady but real note changes arrive a little later. The raw F0 curve is overlaid in the accent colour to show vibrato, slides and intonation. The staff geometry is fixed per voice preset (Male E2–E5, Female E3–F6, Child A3–D6, Bel canto C3–F6, Opera G2–D6; Wide range uses 50–4000 Hz): the five main lines of the selected clef (E4–F5 treble, G2–A3 bass) are heavy solid lines, every additional line above/below is dashed and labelled with its note name (C4, A3, C6 …), so pitches outside the staff keep an exact reference. In Staff mode the waveform row is removed and its height goes to the staff; the time labels move above the staff. The playhead readout gives the exact Hz / note / cents. Jianpu replaces the note labels with numbered solfège (1–7, with sharps when needed) and shows an estimated key at the top-right — 1=X for major or 6=X for minor; the estimate accumulates pitch-class statistics from the played pages and can be less reliable for short excerpts or modulating songs. Use the Key dropdown under the Staff options to choose a tonic manually (and tick Minor) when the estimate is wrong; choose Auto to return to the estimate. Use the Vocals source in Shiyun for the cleanest result.",
+                        "Staff plots the vocal fundamental as absolute pitch (A4 = 440 Hz) against time on a treble or bass staff: no stems, barlines, rests or rhythm — it is a pitch band, not a score, and is intended for monophonic vocals or solo instruments. Each pitch is quantized to the nearest semitone; a new note must hold for 3 frames before the band switches, so vibrato across a semitone boundary does not flicker; sharps are marked with #. With Note names checked, every confirmed note shows its full name (e.g. C#4) in a readable label and the left-hand line-name column becomes the clef symbol (treble or bass, chosen from the voice range); unchecked, only accidentals get #. The Vibrato checkbox smooths the staff quantization over a longer time window with a wider deadband when natural vibrato is wide, so notes stay steady but real note changes arrive a little later. The raw F0 curve is overlaid in the accent colour to show vibrato, slides and intonation. The staff geometry is fixed per voice preset (Male E2–E5, Female E3–F6, Child A3–D6, Bel canto C3–F6, Opera G2–D6; Wide range uses 50–4000 Hz): the five main lines of the selected clef (E4–F5 treble, G2–A3 bass) are heavy solid lines, every additional line above/below is dashed and labelled with its note name (C4, A3, C6 …), so pitches outside the staff keep an exact reference. In Staff mode the waveform row is removed and its height goes to the staff; the time labels move above the staff. The playhead readout gives the exact Hz / note / cents. Solfège replaces the note labels with numbered solfège (1–7, with sharps when needed) and shows an estimated key at the top-right — 1=X for major or 6=X for minor; the estimate accumulates pitch-class statistics from the played pages and can be less reliable for short excerpts or modulating songs. Use the Key dropdown under the Staff options to choose a tonic manually (and tick Minor) when the estimate is wrong; choose Auto to return to the estimate. Use the Vocals source in Shiyun for the cleanest result.",
                     ),
                     (
                         "Network / UPnP and Chromecast",
@@ -512,7 +514,7 @@ impl HiFiApp {
                 &[
                     (
                         "播放、队列与睡眠",
-                        "双击曲目开始播放。点击或拖动时间图（波形、语图、音高或五线谱）即可跳转。快捷键：空格 播放/暂停；←/→ 快退/快进（Shift 加大步长）；↑/↓ 音量；N/P 上一首/下一首；S 停止；J/L 微调；=/- 音量。底部按钮：⏪/⏩ 后退/前进 10 秒，⏮/⏭ 上一首/下一首，⏹ 停止，慢/快 变速不变调。点窗口关闭会收进托盘并继续播放，托盘菜单里的「退出」才结束程序。「队列」页保存右键「加入队列 / 下一首播放」的曲目，队列只在本次运行有效。睡眠定时支持 15/30/45/60/90 分钟，或本曲结束后暂停。",
+                        "双击曲目开始播放。点击或拖动时间图（波形、声谱、音高或五线谱）即可跳转。快捷键：空格 播放/暂停；←/→ 快退/快进（Shift 加大步长）；↑/↓ 音量；N/P 上一首/下一首；S 停止；J/L 微调；=/- 音量。底部按钮：⏪/⏩ 后退/前进 10 秒，⏮/⏭ 上一首/下一首，⏹ 停止，慢/快 变速不变调。点窗口关闭会收进托盘并继续播放，托盘菜单里的「退出」才结束程序。「队列」页保存右键「加入队列 / 下一首播放」的曲目，队列只在本次运行有效。睡眠定时支持 15/30/45/60/90 分钟，或本曲结束后暂停。",
                     ),
                     (
                         "输出与格式",
@@ -520,7 +522,7 @@ impl HiFiApp {
                     ),
                     (
                         "波形与电平",
-                        "波形、语图和音高/五线谱按 4 秒分页，共用同一条时间轴：一页不动，播放线从左走到右，走完换下一页。1-bit DSD / DoP 的波形由码流密度解调，不做 PCM 解码，按文件缓存；SACD 首次扫描时边扫边显示，双声道电平按播放游标实时解调。直推 DSD 时收起这些图，把高度留给歌词。",
+                        "波形、声谱和音高/五线谱按 4 秒分页，共用同一条时间轴：一页不动，播放线从左走到右，走完换下一页。1-bit DSD / DoP 的波形由码流密度解调，不做 PCM 解码，按文件缓存；SACD 首次扫描时边扫边显示，双声道电平按播放游标实时解调。直推 DSD 时收起这些图，把高度留给歌词。",
                     ),
                     (
                         "资料库、列表与标签",
@@ -528,7 +530,7 @@ impl HiFiApp {
                     ),
                     (
                         "拾韵 · 人声分离",
-                        "右侧「拾韵」页点「分离当前曲目」，Demucs 在后台运行；命令、模型和路径可在同页修改。检测不到本地环境时，点「安装 / 修复分离环境」会在应用数据目录建立 venv 并安装 Demucs 与 PyTorch（可选 CUDA）。模型：htdemucs（默认）、htdemucs_ft、htdemucs_6s、mdx_extra、mdx_extra_q。Windows 检测到 CUDA 会自动用 GPU，macOS 仅 CPU。完成后可在同一播放位置切换原曲 / 人声 / 伴奏；波形、语图和音高/五线谱跟随当前音源，所以人声视图没有伴奏。长音频（CUE / SACD ISO）只分离当前曲目；DSD 会先转 44.1 kHz PCM。勾选「人声含原曲高频」会把分频点（12 dB/oct 高通，默认 8 kHz）以上的原曲按混合量（默认 100%）叠加到人声轨，找回气声和海豚音谐波，但伴奏高频也会回来；改分频点或混合量后点「重新混合」即可，不用重跑 Demucs。「导出人声…」复制成「曲名 - vocals.wav」；「打开缓存目录」可查看分离结果（每轨约两份 WAV）。同名文件选项还会查找「曲名.vocals.wav」。人声视图播放缓存 WAV，直出 DSD / bit-perfect 不适用。",
+                        "右侧「拾韵」页点「分离当前曲目」，Demucs 在后台运行；命令、模型和路径可在同页修改。检测不到本地环境时，点「安装 / 修复分离环境」会在应用数据目录建立 venv 并安装 Demucs 与 PyTorch（可选 CUDA）。模型：htdemucs（默认）、htdemucs_ft、htdemucs_6s、mdx_extra、mdx_extra_q。Windows 检测到 CUDA 会自动用 GPU，macOS 仅 CPU。完成后可在同一播放位置切换原曲 / 人声 / 伴奏；波形、声谱和音高/五线谱跟随当前音源，所以人声视图没有伴奏。长音频（CUE / SACD ISO）只分离当前曲目；DSD 会先转 44.1 kHz PCM。勾选「人声含原曲高频」会把分频点（12 dB/oct 高通，默认 8 kHz）以上的原曲按混合量（默认 100%）叠加到人声轨，找回气声和海豚音谐波，但伴奏高频也会回来；改分频点或混合量后点「重新混合」即可，不用重跑 Demucs。「导出人声…」复制成「曲名 - vocals.wav」；「打开缓存目录」可查看分离结果（每轨约两份 WAV）。同名文件选项还会查找「曲名.vocals.wav」。人声视图播放缓存 WAV，直出 DSD / bit-perfect 不适用。",
                     ),
                     (
                         "音高提取",
@@ -540,11 +542,11 @@ impl HiFiApp {
                     ),
                     (
                         "可视化",
-                        "关歌词时，中间面板显示所选视图：语图、音高或五线谱。语图和音高与波形共用 4 秒分页时间轴；五线谱模式会去掉波形，把波形高度让给固定谱表。点击或拖动时间图可跳转。频谱条带 dB 刻度并与图对齐。语图和频谱的频率范围跟当前曲目走到奈奎斯特（96 kHz 到 48 kHz，192 kHz 到 96 kHz），Hz 刻度随之延伸，不再停在 20 kHz。视图选择和音高下限/上限都在「拾韵 → 可视化」；F0 范围是搜索范围和音高图纵轴，五线谱则使用所选音域预设自己的显示范围。直推 DSD 时这些图会收起，空间留给歌词。",
+                        "关歌词时，中间面板显示所选视图：声谱、音高或五线谱。声谱和音高与波形共用 4 秒分页时间轴；五线谱模式会去掉波形，把波形高度让给固定谱表。点击或拖动时间图可跳转。频谱条带 dB 刻度并与图对齐。声谱和频谱默认按采样率显示到奈奎斯特（96 kHz 到 48 kHz，192 kHz 到 96 kHz）。「声谱」下的频率范围可选自动、20 / 24 / 48 / 96 kHz；手动上限同时作用于声谱和频谱，刻度跟着变，且不会超过曲目本身的奈奎斯特。视图选择和音高下限/上限都在「拾韵 → 可视化」；F0 范围是搜索范围和音高图纵轴，五线谱则使用所选音域预设自己的显示范围。直推 DSD 时这些图会收起，空间留给歌词。",
                     ),
                     (
                         "五线谱音高带",
-                        "五线谱把人声基频按绝对音高（A4 = 440 Hz）随时间的分布画在高音或低音谱表上：没有符干、小节线、休止符和节奏——它是音高带，不是乐谱，适合单声部人声或独奏。音高量化到最近半音；新音高要连续保持 3 帧才切换，避免颤音跨过半音边界时来回抖；升降音前标 #。勾选「音符」后，每个确定的音都会显示完整音名（含升降号，如 C#4），左侧线位音名改为相应的高音或低音谱号；不勾选时只给升降音标 #。勾选「嗓音自然抖动」后，谱面会用更长的时间窗口和更宽的音高判定来稳定音符，真实换音会稍晚显示。叠一条原始 F0 曲线，可看颤音、滑音和音准。谱线位置按所选音域预设固定（男声 E2–E5、女声 E3–F6、童声 A3–D6、美声 C3–F6、戏曲 G2–D6；宽域 50–4000 Hz）：所选谱号的五条主线（高音 E4–F5、低音 G2–A3）是加粗实线，主线以外的每个线位都画虚线并标出音名（C4、A3、C6……），所以超出谱表的音也有准确的参照。五线谱模式下不显示波形，把波形高度让给谱表，时间标签移到谱表上方。播放头读数给出精确的 Hz / 音名 / 音分；勾选「简谱」后音符标签改用数字唱名（1–7，必要时带 #），右上角显示估计调式——大调为 1=X、小调为 6=X，调式由已播放页面的音高类别统计累积估计，短片段或转调的歌曲可能不够可靠；可在五线谱选项下的「调性」下拉里手动指定主音并勾选「小调」纠正，选择「自动」恢复估计；在拾韵切到人声轨分析最干净。",
+                        "五线谱把人声基频按绝对音高（A4 = 440 Hz）随时间的分布画在高音或低音谱表上：没有符干、小节线、休止符和节奏——它是音高带，不是乐谱，适合单声部人声或独奏。音高量化到最近半音；新音高要连续保持 3 帧才切换，避免颤音跨过半音边界时来回抖；升降音前标 #。勾选「音名」后，每个确定的音都会显示完整音名（含升降号，如 C#4），左侧线位音名改为相应的高音或低音谱号；不勾选时只给升降音标 #。勾选「颤音」后，谱面会用更长的时间窗口和更宽的音高判定来稳定音符，真实换音会稍晚显示。叠一条原始 F0 曲线，可看颤音、滑音和音准。谱线位置按所选音域预设固定（男声 E2–E5、女声 E3–F6、童声 A3–D6、美声 C3–F6、戏曲 G2–D6；宽域 50–4000 Hz）：所选谱号的五条主线（高音 E4–F5、低音 G2–A3）是加粗实线，主线以外的每个线位都画虚线并标出音名（C4、A3、C6……），所以超出谱表的音也有准确的参照。五线谱模式下不显示波形，把波形高度让给谱表，时间标签移到谱表上方。播放头读数给出精确的 Hz / 音名 / 音分；勾选「唱名」后音符标签改用数字唱名（1–7，必要时带 #），右上角显示估计调式——大调为 1=X、小调为 6=X，调式由已播放页面的音高类别统计累积估计，短片段或转调的歌曲可能不够可靠；可在五线谱选项下的「调性」下拉里手动指定主音并勾选「小调」纠正，选择「自动」恢复估计；在拾韵切到人声轨分析最干净。",
                     ),
                     (
                         "网络 / UPnP 与 Chromecast",
@@ -590,6 +592,10 @@ impl HiFiApp {
             .unwrap_or_default();
         let prefer_exclusive = saved.as_ref().map(|s| s.prefer_exclusive).unwrap_or(true);
         let direct = saved.as_ref().map(|s| s.direct).unwrap_or(false);
+        let spec_range = saved
+            .as_ref()
+            .map(|s| s.spec_range)
+            .unwrap_or_default();
         let staff_notes = saved.as_ref().map(|s| s.staff_notes).unwrap_or(false);
         let staff_vibrato = saved.as_ref().map(|s| s.staff_vibrato).unwrap_or(false);
         let staff_jianpu = saved.as_ref().map(|s| s.staff_jianpu).unwrap_or(false);
@@ -891,6 +897,7 @@ impl HiFiApp {
             cue_ratings,
             show_lyrics,
             viz_mode,
+            spec_range,
             f0_min_hz,
             f0_max_hz,
             staff_min_hz,
@@ -1116,6 +1123,7 @@ impl HiFiApp {
             theme: self.theme_id.into(),
             show_lyrics: self.show_lyrics,
             viz_mode: self.viz_mode,
+            spec_range: self.spec_range,
             lyrics_font_size: self.lyrics_font_size,
             f0_min_hz: self.f0_min_hz,
             f0_max_hz: self.f0_max_hz,
@@ -5408,6 +5416,34 @@ impl HiFiApp {
                 self.mark_persist();
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(bright(&tr.t("viz_spec_range")).small())
+                .on_hover_text(tr.t("viz_spec_range_tip"));
+            egui::ComboBox::from_id_salt("spec_range")
+                .selected_text(bright(&tr.t(self.spec_range.label_key())))
+                .show_ui(ui, |ui| {
+                    for mode in [
+                        SpecRangePersist::Auto,
+                        SpecRangePersist::K20,
+                        SpecRangePersist::K24,
+                        SpecRangePersist::K48,
+                        SpecRangePersist::K96,
+                    ] {
+                        if ui
+                            .selectable_label(
+                                self.spec_range == mode,
+                                bright(&tr.t(mode.label_key())),
+                            )
+                            .clicked()
+                        {
+                            self.spec_range = mode;
+                            self.mark_persist();
+                        }
+                    }
+                });
+        })
+        .response
+        .on_hover_text(tr.t("viz_spec_range_tip"));
         if self.viz_mode == VizModePersist::Staff {
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -5425,16 +5461,6 @@ impl HiFiApp {
                 }
                 if ui
                     .checkbox(
-                        &mut self.staff_vibrato,
-                        bright(&tr.t("viz_staff_vibrato")),
-                    )
-                    .on_hover_text(tr.t("viz_staff_vibrato_tip"))
-                    .changed()
-                {
-                    self.mark_persist();
-                }
-                if ui
-                    .checkbox(
                         &mut self.staff_jianpu,
                         bright(&tr.t("viz_staff_jianpu")),
                     )
@@ -5444,6 +5470,16 @@ impl HiFiApp {
                     if self.staff_jianpu {
                         self.staff_notes = false;
                     }
+                    self.mark_persist();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.staff_vibrato,
+                        bright(&tr.t("viz_staff_vibrato")),
+                    )
+                    .on_hover_text(tr.t("viz_staff_vibrato_tip"))
+                    .changed()
+                {
                     self.mark_persist();
                 }
             });
@@ -7981,7 +8017,7 @@ impl eframe::App for HiFiApp {
                 let lyrics_on = self.show_lyrics;
                 let gap = 4.0_f32;
 
-                // Lyrics off: top 1/2 cover; bottom 1/2 = wave:语图:频谱:能量 = 2:2:2:1.
+                // Lyrics off: top 1/2 cover; bottom 1/2 = wave:声谱:频谱:能量 = 2:2:2:1.
                 // Lyrics on: compact square cover + wave/VU + lyrics panel.
                 // Inter-row gaps MUST be subtracted from the budget — otherwise the
                 // last row (VU / wave R lane) is clipped by the region below.
@@ -8161,7 +8197,7 @@ impl eframe::App for HiFiApp {
                             }
                         }
 
-                        // 语图 / 音高连续图 + 频谱图 when lyrics hidden.
+                        // 声谱 / 音高连续图 + 频谱图 when lyrics hidden.
                         if !lyrics_on && gram_h > 0.0 {
                             ui.add_space(ROW_GAP);
                             let (gram_rect, gram_resp) = ui.allocate_exact_size(
@@ -8183,6 +8219,7 @@ impl eframe::App for HiFiApp {
                                         wave_progress,
                                         inset_l,
                                         inset_r,
+                                        self.spec_range.ceiling_hz(),
                                     );
                                 }
                                 VizModePersist::Pitch => {
@@ -8260,6 +8297,7 @@ impl eframe::App for HiFiApp {
                                 &snap.live_spectrum,
                                 snap.sample_rate,
                                 inset_l,
+                                self.spec_range.ceiling_hz(),
                             );
                         }
 
@@ -8399,6 +8437,7 @@ fn draw_spectrum_bars(
     bars: &[f32],
     sample_rate: u32,
     inset_l: f32,
+    ceiling_hz: Option<f32>,
 ) {
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 2.0, theme::BG_RAISED());
@@ -8423,9 +8462,17 @@ fn draw_spectrum_bars(
         return;
     }
     let n = bars.len();
+    let fft_n = crate::engine::spectrogram::live_spectrum_fft_n(sample_rate);
+    let view = crate::engine::spectrogram::freq_view(
+        sample_rate,
+        fft_n,
+        crate::engine::spectrogram::SPECTRUM_CURVE,
+        ceiling_hz,
+    );
+    let n_show = ((view.t_cap * n as f32).round() as usize).clamp(1, n);
     let gap = 1.0_f32;
-    let bar_w = ((inner.width() - gap * (n.saturating_sub(1) as f32)) / n as f32).max(1.0);
-    for (i, &v) in bars.iter().enumerate() {
+    let bar_w = ((inner.width() - gap * (n_show.saturating_sub(1) as f32)) / n_show as f32).max(1.0);
+    for (i, &v) in bars.iter().take(n_show).enumerate() {
         let h = (v.clamp(0.0, 1.0) * inner.height()).max(1.0);
         let x = inner.left() + i as f32 * (bar_w + gap);
         let bar = egui::Rect::from_min_max(
@@ -8440,7 +8487,6 @@ fn draw_spectrum_bars(
         );
         painter.rect_filled(bar, 0.0, color);
     }
-    let fft_n = crate::engine::spectrogram::live_spectrum_fft_n(sample_rate);
     // Level axis in dB. The bars are normalized from -75 dB (bottom) to 0 dB
     // (top), so the ticks sit on a linear-in-dB scale.
     for db in [0.0_f32, -30.0, -60.0] {
@@ -8474,6 +8520,7 @@ fn draw_spectrum_bars(
         sample_rate,
         fft_n,
         crate::engine::spectrogram::SPECTRUM_CURVE,
+        ceiling_hz,
     );
     painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.0_f32, theme::BORDER()));
 }
@@ -8553,6 +8600,7 @@ fn draw_spectrogram(
     progress: f32,
     inset_l: f32,
     inset_r: f32,
+    ceiling_hz: Option<f32>,
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, 0.0, theme::BG_PANEL());
@@ -8592,10 +8640,16 @@ fn draw_spectrogram(
             image,
             egui::TextureOptions::LINEAR,
         );
+        let view = crate::engine::spectrogram::freq_view(
+            spec.sample_rate,
+            spec.fft_n,
+            crate::engine::spectrogram::SPECTROGRAM_CURVE,
+            ceiling_hz,
+        );
         painter.image(
             tex.id(),
             plot,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Rect::from_min_max(egui::pos2(0.0, 1.0 - view.t_cap), egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
     }
@@ -8607,6 +8661,7 @@ fn draw_spectrogram(
         spec.sample_rate,
         spec.fft_n,
         crate::engine::spectrogram::SPECTROGRAM_CURVE,
+        ceiling_hz,
     );
 
     let px = plot.left() + plot.width() * progress.clamp(0.0, 1.0);
@@ -8663,8 +8718,13 @@ fn format_hz_label(hz: f32) -> String {
     }
 }
 
-fn freq_marks_in(sample_rate: u32, fft_n: usize, curve: f32) -> Vec<(f32, f32)> {
-    crate::engine::spectrogram::mapped_freq_marks(sample_rate, fft_n, curve)
+fn freq_marks_in(
+    sample_rate: u32,
+    fft_n: usize,
+    curve: f32,
+    ceiling_hz: Option<f32>,
+) -> Vec<(f32, f32)> {
+    crate::engine::spectrogram::mapped_freq_marks_limited(sample_rate, fft_n, curve, ceiling_hz)
 }
 
 /// Drop labels closer than `min_gap` pixels. The top of the range is kept,
@@ -8698,8 +8758,9 @@ fn draw_vertical_hz_axis(
     sample_rate: u32,
     fft_n: usize,
     curve: f32,
+    ceiling_hz: Option<f32>,
 ) {
-    let marks = freq_marks_in(sample_rate, fft_n, curve);
+    let marks = freq_marks_in(sample_rate, fft_n, curve, ceiling_hz);
     let placed = spaced_freq_marks(&marks, 12.0, |t| {
         let y = plot.bottom() - t * plot.height();
         y.clamp(plot.top() + 7.0, plot.bottom() - 7.0)
@@ -8730,9 +8791,10 @@ fn draw_horizontal_hz_axis(
     sample_rate: u32,
     fft_n: usize,
     curve: f32,
+    ceiling_hz: Option<f32>,
 ) {
     let width = (right - left).max(1.0);
-    let marks = freq_marks_in(sample_rate, fft_n, curve);
+    let marks = freq_marks_in(sample_rate, fft_n, curve, ceiling_hz);
     let placed = spaced_freq_marks(&marks, 28.0, |t| left + t * width);
     for (hz, t) in placed {
         let x = left + t * width;

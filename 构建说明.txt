@@ -31,11 +31,12 @@ CHIFI Player · C 档（Windows / macOS）· 本机优先
     ./packaging/pack-macos.sh --all    # arm64 + Intel（较慢）
     → dist/CHIFI-Player-<版本>-macos-arm64.zip 与 dist/CHIFI-Player-<版本>-macos-x86_64.zip
 
-发 GitHub Release（本机 gh，不扣 Actions 额度）：
+发 GitHub Release（本机 gh）：
   先 gh auth login（一次性）
   Windows：.\packaging\release-local.ps1
   macOS：  ./packaging/release-local.sh
   （会按 Cargo.toml 版本打 tag hifi-player-v* 并上传 dist 里的 zip）
+  推送这个标签会同时启动云端构建：Windows、Windows ASIO、macOS arm64 与 Intel，并发布 Release，占用公开库 Actions 额度。
 
 可选 MSI / 签名（仅 Windows，需本机 WiX 3 的 candle.exe / light.exe）：
   .\packaging\build-msi.ps1
@@ -44,7 +45,7 @@ CHIFI Player · C 档（Windows / macOS）· 本机优先
   .\packaging\sign.ps1 -Path <exe或msi> [-PfxPath …]
 
 
-二、用现成 zip（别人本机或手动 Actions 打好的）
+二、用现成 zip（本机或 Actions 打好的）
 ----------------------------------------------
 解压后：
 - Windows：双击 CHIFI Player.exe
@@ -63,12 +64,13 @@ macOS：
 - 资料库：Windows → %APPDATA%\HiFiPlayer\ ；macOS → ~/Library/Application Support/HiFiPlayer/
 
 
-三、云端构建（可选，公开库 Actions 额度）
+三、云端构建（公开库 Actions 额度）
 ----------------------------------------------
-本仓库已从私有库 myddgithub/mypy 拆出，手动构建走公开仓库额度。
-默认已关闭 push/tag 自动构建。
-需要时：GitHub → Actions →「HiFi Player Build」→ Run workflow
-可勾选「Also publish GitHub Release」。
+本仓库已从私有库 myddgithub/mypy 拆出，云端构建走公开仓库额度。
+普通 push 不构建。
+推送标签 hifi-player-v* 时自动构建 Windows、Windows ASIO、macOS arm64 与 Intel，并发布 GitHub Release。
+不打新标签时：GitHub → Actions →「HiFi Player Build」→ Run workflow
+只有勾选「Also publish GitHub Release」才会发布。
 
 
 四、本机 ASIO（可选）

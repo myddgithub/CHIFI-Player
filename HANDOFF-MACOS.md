@@ -148,7 +148,7 @@ gh release upload hifi-player-v0.2.8 --repo myddgithub/chifi-player --clobber di
 
 ## 6. 不要做
 
-- 不要在 push/tag 上自动跑 Actions。需要云端构建时手动 Run workflow（公开库额度）。私有库 mypy 上的旧自动构建曾触发 spending limit。
+- 不要在普通 push 上自动跑 Actions。推送 `hifi-player-v*` 会在公开库上构建 Windows、Windows ASIO、macOS arm64 与 Intel 并发布 Release。不要在私有库 mypy 上恢复自动构建（旧自动构建曾触发 spending limit）。
 - 不要在云端 Linux 上打 macOS `.app`
 - 不要改资料库目录名（继续用 `HiFiPlayer`）
 

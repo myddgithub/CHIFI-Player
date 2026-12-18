@@ -39,10 +39,10 @@ Details: `构建说明.txt`. macOS pack and upload steps: `HANDOFF-MACOS.md`.
 
 ## Release
 
-Packaging does not run on every push or tag.
+Ordinary pushes do not build. Pushing a `hifi-player-v*` tag runs “HiFi Player Build” and publishes the GitHub Release: Windows, Windows ASIO, macOS arm64, and macOS Intel. That uses this public repo’s Actions minutes.
 
-- **This machine** (no Actions minutes): `gh auth login`, then `./packaging/release-local.sh` or `.\packaging\release-local.ps1`. That tags `hifi-player-v<version>` and uploads `dist/CHIFI-*.zip` to this repository.
-- **Actions**: GitHub → Actions → “HiFi Player Build” → Run workflow. Leave “Also publish GitHub Release” off to only keep build artifacts. Turn it on to publish the zips. That job uses this public repo’s Actions minutes.
+- **This machine**: `gh auth login`, then `./packaging/release-local.sh` or `.\packaging\release-local.ps1`. That tags `hifi-player-v<version>` and uploads `dist/CHIFI-*.zip`. Pushing that tag also starts the Actions build above.
+- **Actions, without a new tag**: GitHub → Actions → “HiFi Player Build” → Run workflow. Leave “Also publish GitHub Release” off to only keep build artifacts. Turn it on to publish the zips.
 
 License: MIT (`Cargo.toml`).
 

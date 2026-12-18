@@ -1,5 +1,7 @@
 # Create/update a GitHub Release from local dist/*.zip and the per-user MSI
-# when dist\msi\CHIFI-<version>-win64.msi exists (no Actions minutes).
+# when dist\msi\CHIFI-<version>-win64.msi exists.
+# Pushing hifi-player-v* also starts the public-repo Actions build
+# (Windows, Windows ASIO, macOS arm64 and Intel) and publishes that Release.
 # Prerequisites: gh auth login; pack scripts already produced zips.
 #
 #   pwsh ./packaging/pack-windows.ps1

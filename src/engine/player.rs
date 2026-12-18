@@ -2715,20 +2715,26 @@ fn publish_page(
         (slice, page_start, page_secs)
     };
     let wave = build_waveform(&slice, 384);
-    // Analyse at ~32 kHz regardless of the file rate: the spectrogram/pitch
-    // FFTs dominated CPU on 192 kHz material. The waveform above stays full-rate.
+    // Spectrogram stays at the file rate so 96 kHz / 192 kHz extend to Nyquist.
+    // Pitch stays near 32 kHz: F0 only needs a few kHz, and full-rate
+    // autocorrelation dominated CPU on 192 kHz material.
+    let frames = slice.len() / 2;
+    let mut spec_mono = Vec::with_capacity(frames);
+    for i in 0..frames {
+        spec_mono.push((slice[i * 2] + slice[i * 2 + 1]) * 0.5);
+    }
+    let spec = spectrogram::build_from_mono(&spec_mono, 160, 96, sr);
     let step = ((sr as usize + 31_999) / 32_000).max(1);
     let analysis_sr = (sr as usize / step).max(8_000) as u32;
-    let mut mono = Vec::with_capacity(slice.len() / 2 / step + 1);
+    let mut pitch_mono = Vec::with_capacity(spec_mono.len() / step + 1);
     let mut i = 0;
-    while i + 1 < slice.len() {
-        mono.push((slice[i] + slice[i + 1]) * 0.5);
-        i += 2 * step;
+    while i < spec_mono.len() {
+        pitch_mono.push(spec_mono[i]);
+        i += step;
     }
-    let spec = spectrogram::build_from_mono(&mono, 160, 96, analysis_sr);
     // 192 columns over the page ≈ 21 ms per point at the default 4 s page:
     // enough to follow vibrato and portamento without looking stepped.
-    let contour = pitch::contour_from_mono(&mono, analysis_sr, 192, *pitch_params);
+    let contour = pitch::contour_from_mono(&pitch_mono, analysis_sr, 192, *pitch_params);
     let mut s = snap.lock();
     s.live_wave = wave;
     s.live_spectrogram = spec;

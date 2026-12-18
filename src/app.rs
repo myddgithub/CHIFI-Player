@@ -493,7 +493,7 @@ impl HiFiApp {
                     ),
                     (
                         "Visualization",
-                        "When lyrics are off, the center panel shows the selected view: Spectrogram, Pitch or Staff. Spectrogram and Pitch share the 4-second page time axis with the waveform; Staff replaces the waveform row and uses its height for a fixed treble staff. Click or drag the time plot to seek. Spectrum bars have dB marks and align with the plot. Choose the view and the pitch floor/ceiling in Shiyun → Visualization; the F0 range is the search range and the Pitch view axis, while Staff uses the selected voice preset's own display range. Direct DSD hides these graphs and gives the space to lyrics.",
+                        "When lyrics are off, the center panel shows the selected view: Spectrogram, Pitch or Staff. Spectrogram and Pitch share the 4-second page time axis with the waveform; Staff replaces the waveform row and uses its height for a fixed treble staff. Click or drag the time plot to seek. Spectrum bars have dB marks and align with the plot. The spectrogram and spectrum frequency range follows the track up to Nyquist (48 kHz for 96 kHz audio, 96 kHz for 192 kHz), and the Hz ticks extend with that range instead of stopping at 20 kHz. Choose the view and the pitch floor/ceiling in Shiyun → Visualization; the F0 range is the search range and the Pitch view axis, while Staff uses the selected voice preset's own display range. Direct DSD hides these graphs and gives the space to lyrics.",
                     ),
                     (
                         "Staff pitch band",
@@ -540,7 +540,7 @@ impl HiFiApp {
                     ),
                     (
                         "可视化",
-                        "关歌词时，中间面板显示所选视图：语图、音高或五线谱。语图和音高与波形共用 4 秒分页时间轴；五线谱模式会去掉波形，把波形高度让给固定谱表。点击或拖动时间图可跳转。频谱条带 dB 刻度并与图对齐。视图选择和音高下限/上限都在「拾韵 → 可视化」；F0 范围是搜索范围和音高图纵轴，五线谱则使用所选音域预设自己的显示范围。直推 DSD 时这些图会收起，空间留给歌词。",
+                        "关歌词时，中间面板显示所选视图：语图、音高或五线谱。语图和音高与波形共用 4 秒分页时间轴；五线谱模式会去掉波形，把波形高度让给固定谱表。点击或拖动时间图可跳转。频谱条带 dB 刻度并与图对齐。语图和频谱的频率范围跟当前曲目走到奈奎斯特（96 kHz 到 48 kHz，192 kHz 到 96 kHz），Hz 刻度随之延伸，不再停在 20 kHz。视图选择和音高下限/上限都在「拾韵 → 可视化」；F0 范围是搜索范围和音高图纵轴，五线谱则使用所选音域预设自己的显示范围。直推 DSD 时这些图会收起，空间留给歌词。",
                     ),
                     (
                         "五线谱音高带",
@@ -8664,16 +8664,31 @@ fn format_hz_label(hz: f32) -> String {
 }
 
 fn freq_marks_in(sample_rate: u32, fft_n: usize, curve: f32) -> Vec<(f32, f32)> {
-    const MARKS: [f32; 10] = [
-        20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0,
-    ];
-    MARKS
-        .into_iter()
-        .filter_map(|hz| {
-            crate::engine::spectrogram::log_freq_t(hz, sample_rate, fft_n, curve)
-                .map(|t| (hz, t))
-        })
-        .collect()
+    crate::engine::spectrogram::mapped_freq_marks(sample_rate, fft_n, curve)
+}
+
+/// Drop labels closer than `min_gap` pixels. The top of the range is kept,
+/// so a 48 kHz or 96 kHz ceiling is not crowded out by the mark below it.
+fn spaced_freq_marks(
+    marks: &[(f32, f32)],
+    min_gap: f32,
+    pos: impl Fn(f32) -> f32,
+) -> Vec<(f32, f32)> {
+    let mut kept: Vec<(f32, f32)> = Vec::new();
+    for (i, &(hz, t)) in marks.iter().enumerate() {
+        let is_top = i + 1 == marks.len();
+        if let Some(&prev) = kept.last() {
+            if (pos(t) - pos(prev.1)).abs() < min_gap {
+                if is_top {
+                    kept.pop();
+                    kept.push((hz, t));
+                }
+                continue;
+            }
+        }
+        kept.push((hz, t));
+    }
+    kept
 }
 
 fn draw_vertical_hz_axis(
@@ -8684,14 +8699,14 @@ fn draw_vertical_hz_axis(
     fft_n: usize,
     curve: f32,
 ) {
-    let mut last_y = f32::NAN;
-    for (hz, t) in freq_marks_in(sample_rate, fft_n, curve) {
+    let marks = freq_marks_in(sample_rate, fft_n, curve);
+    let placed = spaced_freq_marks(&marks, 12.0, |t| {
+        let y = plot.bottom() - t * plot.height();
+        y.clamp(plot.top() + 7.0, plot.bottom() - 7.0)
+    });
+    for (hz, t) in placed {
         let y = plot.bottom() - t * plot.height();
         let label_y = y.clamp(plot.top() + 7.0, plot.bottom() - 7.0);
-        if last_y.is_finite() && (label_y - last_y).abs() < 12.0 {
-            continue;
-        }
-        last_y = label_y;
         painter.hline(
             plot.x_range(),
             y,
@@ -8717,13 +8732,10 @@ fn draw_horizontal_hz_axis(
     curve: f32,
 ) {
     let width = (right - left).max(1.0);
-    let mut last_x = f32::NAN;
-    for (hz, t) in freq_marks_in(sample_rate, fft_n, curve) {
+    let marks = freq_marks_in(sample_rate, fft_n, curve);
+    let placed = spaced_freq_marks(&marks, 28.0, |t| left + t * width);
+    for (hz, t) in placed {
         let x = left + t * width;
-        if last_x.is_finite() && (x - last_x).abs() < 28.0 {
-            continue;
-        }
-        last_x = x;
         painter.text(
             egui::pos2(x, baseline),
             egui::Align2::CENTER_BOTTOM,

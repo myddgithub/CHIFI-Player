@@ -927,6 +927,38 @@ pub fn write_wav_pcm16(path: &Path, samples: &[f32], sr: u32) -> Result<(), Stri
     write().map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+/// Write interleaved stereo f32 as a 24-bit PCM wav.
+pub fn write_wav_pcm24(path: &Path, samples: &[f32], sr: u32) -> Result<(), String> {
+    use std::io::BufWriter;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let file = fs::File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut w = BufWriter::new(file);
+    let data_len = (samples.len() * 3) as u32;
+    let mut write = || -> std::io::Result<()> {
+        w.write_all(b"RIFF")?;
+        w.write_all(&(36 + data_len).to_le_bytes())?;
+        w.write_all(b"WAVEfmt ")?;
+        w.write_all(&16u32.to_le_bytes())?;
+        w.write_all(&1u16.to_le_bytes())?;
+        w.write_all(&2u16.to_le_bytes())?;
+        w.write_all(&sr.to_le_bytes())?;
+        w.write_all(&(sr * 6).to_le_bytes())?;
+        w.write_all(&6u16.to_le_bytes())?;
+        w.write_all(&24u16.to_le_bytes())?;
+        w.write_all(b"data")?;
+        w.write_all(&data_len.to_le_bytes())?;
+        for s in samples {
+            let v = (s.clamp(-1.0, 1.0) * 8_388_607.0) as i32;
+            let b = v.to_le_bytes();
+            w.write_all(&b[..3])?;
+        }
+        w.flush()
+    };
+    write().map_err(|e| format!("write {}: {e}", path.display()))
+}
+
 fn run_job(
     line: &str,
     log_path: &Path,

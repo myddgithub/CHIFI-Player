@@ -295,7 +295,7 @@ pub struct HiFiApp {
     staff_max_hz: f32,
     /// Show note names for every confirmed note in the Staff view.
     staff_notes: bool,
-    /// Staff vibrato level: 0 off, 1 vibrato, 2 firmer, 3 strong, 4 strongest.
+    /// Staff vibrato level: 0 off through 13, the previous strongest setting.
     staff_vibrato_level: u8,
     /// Numbered-notation labels plus estimated key in the Staff view.
     staff_jianpu: bool,
@@ -374,6 +374,8 @@ pub struct HiFiApp {
     pending_separate: bool,
     /// Background "vocals + original high band" render.
     hf_mix_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    /// Background render of the pitch-shifted instrumental.
+    shift_save_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     /// Stems known for `sep_base`.
     sep_stems: Option<StemSet>,
     /// Background sidecar/cache stem lookup for the current track.
@@ -556,16 +558,6 @@ enum UpnpBrowseMsg {
     },
 }
 
-fn vibrato_level_key(level: u8) -> &'static str {
-    match level {
-        0 => "viz_staff_vibrato_off",
-        1 => "viz_staff_vibrato_normal",
-        2 => "viz_staff_vibrato_firm",
-        3 => "viz_staff_vibrato_strong",
-        _ => "viz_staff_vibrato_wide",
-    }
-}
-
 impl HiFiApp {
     /// Help lives in the right panel as its own tab: no floating window to close.
     fn draw_help_panel(&mut self, ui: &mut egui::Ui) {
@@ -668,7 +660,7 @@ impl HiFiApp {
                             "When a key is known, the key signature is written after the clef. Only notes outside that key get an accidental.",
                             "Note names shows the full name of each confirmed note. Solfège uses numbered 1–7 and shows 1=X or 6=X.",
                             "If the estimated key is wrong, choose a tonic in Key and tick Minor. Auto returns to the estimate. A manual key is saved per track.",
-                            "Vibrato: Off, Vibrato, Stronger, Strong, Strongest. Higher levels hold the bar steadier and delay a real note change slightly.",
+                            "Vibrato runs from 0 to 13. 0 is off, and 13 is the previous strongest setting. Each step changes the smoothing window by one frame.",
                             "Above and Below choose 0 to 4 ledger lines separately.",
                             "Right-click the staff to open it in a separate window. The height stays the same, the width starts at 75% of the screen, and the window can be resized.",
                             "After selecting a range on the staff, right-click to delete the pitch curve in that range, show only the selection, or clear the selection.",
@@ -700,6 +692,8 @@ impl HiFiApp {
                             "If no local environment exists, Install / repair creates a venv in the app data folder and installs Demucs and PyTorch.",
                             "Models: htdemucs, htdemucs_ft, htdemucs_6s, mdx_extra, mdx_extra_q.",
                             "When separation finishes, switch Mix / Vocals / Instrumental at the same playback position.",
+                            "Transpose raises or lowers pitch by semitones and keeps the tempo. Use it on the separated instrumental when you want the backing track in another key. Range is −12 to +12. Reset returns to the original pitch. DSD passthrough does not apply this shift.",
+                            "Save instrumental as writes the shifted backing track as a WAV. The file keeps the original tempo.",
                             "Long CUE or SACD files separate only the current track. DSD is converted to 44.1 kHz PCM first.",
                             "Vocals with original highs mixes the original sound above the crossover back into the vocal stem. Remix applies a new cutoff or amount without running Demucs again.",
                             "Export vocals copies the result as “name - vocals.wav”.",
@@ -824,7 +818,7 @@ impl HiFiApp {
                             "有调性时，调号写在谱号后面。只有调外的音才标升降号。",
                             "「音名」显示每个确定音的完整音名。「唱名」改用数字 1–7，并显示 1=X 或 6=X。",
                             "估计调性不对时，在「调性」里指定主音并勾选「小调」。选「自动」恢复估计。手动调性按曲目保存。",
-                            "「颤音」可选关、颤音、较强、强、很强。档次越高，横线越稳，真实换音稍晚。",
+                            "「颤音」从 0 调到 13。0 为关，13 为原来的最强档。每一档把平滑窗口加减 1 帧。",
                             "「上加线」「下加线」可分别选择 0 到 4 条。",
                             "右键五线谱可单独窗口显示。高度保持不变，宽度先到屏幕的 75%，之后可以调整宽高。",
                             "在五线谱上拖出选区后，右键可删除该区域的音高曲线、只显示选中区域，或清除选区。",
@@ -856,6 +850,8 @@ impl HiFiApp {
                             "没有本地环境时，「安装 / 修复分离环境」会在应用数据目录建立 venv，并安装 Demucs 和 PyTorch。",
                             "模型：htdemucs、htdemucs_ft、htdemucs_6s、mdx_extra、mdx_extra_q。",
                             "分离完成后，可在同一播放位置切换原曲、人声、伴奏。",
+                            "「变调」按半音升降音高，速度不变。分离出伴奏后，可用它把伴奏改到别的调。范围是 −12 到 +12。「归零」回到原调。DSD 直出时不做变调。",
+                            "「伴奏另存为」把当前变调后的伴奏保存为 WAV，速度与原伴奏相同。",
                             "CUE 或 SACD 长文件只分离当前曲目。DSD 会先转成 44.1 kHz PCM。",
                             "「人声含原曲高频」把分频点以上的原曲叠回人声。改分频点或混合量后点「重新混合」，不用重跑 Demucs。",
                             "「导出人声」复制为「曲名 - vocals.wav」。",
@@ -939,16 +935,20 @@ impl HiFiApp {
         let staff_vibrato_level = saved
             .as_ref()
             .map(|s| {
-                s.staff_vibrato_level.unwrap_or(if s.staff_vibrato_strong {
+                let raw = s.staff_vibrato_level.unwrap_or(if s.staff_vibrato_strong {
                     4
                 } else if s.staff_vibrato {
                     1
                 } else {
                     0
-                })
+                });
+                if s.staff_vibrato_scale == Some(crate::score::VibratoStrength::SCALE) {
+                    raw.min(crate::score::VibratoStrength::MAX_LEVEL)
+                } else {
+                    crate::score::VibratoStrength::migrate_legacy(raw)
+                }
             })
-            .unwrap_or(0)
-            .min(4);
+            .unwrap_or(0);
         let staff_jianpu = saved.as_ref().map(|s| s.staff_jianpu).unwrap_or(false);
         let legacy_cols = saved
             .as_ref()
@@ -1352,6 +1352,7 @@ impl HiFiApp {
             install_gpu_avail: false,
             pending_separate: false,
             hf_mix_rx: None,
+            shift_save_rx: None,
             sep_stems: None,
             stem_probe_rx: None,
             sep_base: None,
@@ -1574,8 +1575,12 @@ impl HiFiApp {
             staff_max_hz: self.staff_max_hz,
             staff_notes: self.staff_notes,
             staff_vibrato: self.staff_vibrato_level >= 1,
-            staff_vibrato_strong: self.staff_vibrato_level >= 4,
-            staff_vibrato_level: Some(self.staff_vibrato_level.min(4)),
+            staff_vibrato_strong: self.staff_vibrato_level >= crate::score::VibratoStrength::MAX_LEVEL,
+            staff_vibrato_level: Some(
+                self.staff_vibrato_level
+                    .min(crate::score::VibratoStrength::MAX_LEVEL),
+            ),
+            staff_vibrato_scale: Some(crate::score::VibratoStrength::SCALE),
             staff_jianpu: self.staff_jianpu,
             staff_key_override_pc: self.staff_key_override_pc,
             staff_key_override_minor: self.staff_key_override_minor,
@@ -6660,6 +6665,7 @@ impl HiFiApp {
 
     fn poll_separation(&mut self) {
         self.poll_hf_mix();
+        self.poll_shift_save();
         let install_result = self.installer.as_mut().and_then(|i| i.poll());
         if let Some(res) = install_result {
             self.installer = None;
@@ -6777,6 +6783,76 @@ impl HiFiApp {
         };
     }
 
+    fn save_shifted_instrumental(&mut self) {
+        if self.shift_save_rx.is_some() {
+            return;
+        }
+        let shift = self.engine.snapshot().pitch_semitones;
+        let Some(src) = self
+            .sep_stems
+            .as_ref()
+            .and_then(|s| s.instrumental.clone())
+        else {
+            self.status_line = self.tr().t("transpose_save_need");
+            return;
+        };
+        if shift == 0 {
+            self.status_line = self.tr().t("transpose_save_need");
+            return;
+        }
+        let mut base = self
+            .sep_base
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "instrumental".into());
+        if let (Some(index), Some(sheet)) = (self.sep_cue_index, self.cue.as_ref()) {
+            if let Some(track) = sheet.tracks.get(index) {
+                base = format!("{base} - {:02}", track.number);
+            }
+        }
+        let tag = if shift > 0 {
+            format!("+{shift}")
+        } else {
+            shift.to_string()
+        };
+        let default_name = format!("{base} - instrumental {tag}.wav");
+        let filter = self.tr().t("wav_filter");
+        let Some(mut dest) = rfd::FileDialog::new()
+            .add_filter(&filter, &["wav"])
+            .set_file_name(&default_name)
+            .save_file()
+        else {
+            return;
+        };
+        if dest.extension().is_none() {
+            dest.set_extension("wav");
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = write_shifted_instrumental(&src, &dest, shift).map(|_| dest);
+            let _ = tx.send(res);
+        });
+        self.shift_save_rx = Some(rx);
+        self.status_line = self.tr().t("transpose_saving");
+    }
+
+    fn poll_shift_save(&mut self) {
+        let Some(rx) = self.shift_save_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(path)) => {
+                self.status_line = format!("{}: {}", self.tr().t("transpose_saved"), path.display());
+            }
+            Ok(Err(e)) => {
+                self.status_line = format!("{}: {e}", self.tr().t("sep_failed"));
+            }
+            Err(mpsc::TryRecvError::Empty) => self.shift_save_rx = Some(rx),
+            Err(mpsc::TryRecvError::Disconnected) => {}
+        }
+    }
+
     /// Modal-ish prompt shown when Demucs is missing; installs on confirm.
     fn install_window(&mut self, ctx: &egui::Context) {
         if !self.install_dialog || self.installer.is_some() {
@@ -6875,6 +6951,7 @@ impl HiFiApp {
         }
 
         let mut want: Option<StemKind> = None;
+        let mut save_shifted = false;
         ui.horizontal(|ui| {
             for kind in [StemKind::Original, StemKind::Vocals, StemKind::Instrumental] {
                 let enabled = match kind {
@@ -6893,11 +6970,72 @@ impl HiFiApp {
                 {
                     want = Some(kind);
                 }
+                if kind == StemKind::Instrumental {
+                    let shift = self.engine.snapshot().pitch_semitones;
+                    let can_save = shift != 0
+                        && self.shift_save_rx.is_none()
+                        && set
+                            .as_ref()
+                            .and_then(|s| s.instrumental.as_ref())
+                            .is_some();
+                    let save = ui.add_enabled(
+                        can_save,
+                        egui::Button::new(bright(&tr.t("transpose_save"))).small(),
+                    );
+                    let save = if can_save {
+                        save.on_hover_text(tr.t("transpose_save_tip"))
+                    } else {
+                        save.on_hover_text(tr.t("transpose_save_need"))
+                    };
+                    if save.clicked() {
+                        save_shifted = true;
+                    }
+                }
             }
         });
         if let Some(kind) = want {
             self.switch_stem(kind);
         }
+        if save_shifted {
+            self.save_shifted_instrumental();
+        }
+
+        ui.add_space(2.0);
+        let shift = self.engine.snapshot().pitch_semitones;
+        ui.horizontal(|ui| {
+            ui.label(bright(&tr.t("transpose")).size(12.0))
+                .on_hover_text(tr.t("transpose_tip"));
+            if ui
+                .small_button(tr.t("transpose_down"))
+                .on_hover_text(tr.t("transpose_tip"))
+                .clicked()
+            {
+                self.engine
+                    .send(EngineCommand::SetPitchShift((shift - 1).clamp(-12, 12)));
+            }
+            let label = if shift > 0 {
+                format!("+{shift}")
+            } else {
+                shift.to_string()
+            };
+            ui.label(bright(&tr.tf("transpose_value", label)).size(12.0));
+            if ui
+                .small_button(tr.t("transpose_up"))
+                .on_hover_text(tr.t("transpose_tip"))
+                .clicked()
+            {
+                self.engine
+                    .send(EngineCommand::SetPitchShift((shift + 1).clamp(-12, 12)));
+            }
+            if shift != 0
+                && ui
+                    .small_button(tr.t("transpose_reset"))
+                    .on_hover_text(tr.t("transpose_tip"))
+                    .clicked()
+            {
+                self.engine.send(EngineCommand::SetPitchShift(0));
+            }
+        });
 
         ui.add_space(2.0);
         if ui
@@ -7207,21 +7345,17 @@ impl HiFiApp {
                 ui.label(bright(&tr.t("viz_staff_vibrato")).small())
                     .on_hover_text(tr.t("viz_staff_vibrato_tip"));
                 let vibrato_before = self.staff_vibrato_level;
-                egui::ComboBox::from_id_salt("staff_vibrato")
-                    .selected_text(bright(&tr.t(vibrato_level_key(vibrato_before))))
-                    .width(72.0)
-                    .show_ui(ui, |ui| {
-                        for level in 0u8..=4 {
-                            ui.selectable_value(
-                                &mut self.staff_vibrato_level,
-                                level,
-                                bright(&tr.t(vibrato_level_key(level))),
-                            )
-                            .on_hover_text(tr.t("viz_staff_vibrato_tip"));
-                        }
-                    })
-                    .response
-                    .on_hover_text(tr.t("viz_staff_vibrato_tip"));
+                let mut level = self.staff_vibrato_level;
+                ui.add(
+                    egui::Slider::new(&mut level, 0..=crate::score::VibratoStrength::MAX_LEVEL)
+                        .integer()
+                        .show_value(true),
+                )
+                .on_hover_text(tr.t("viz_staff_vibrato_tip"));
+                self.staff_vibrato_level = level;
+                if self.staff_vibrato_level == 0 {
+                    ui.label(bright(&tr.t("viz_staff_vibrato_off")).small());
+                }
                 if self.staff_vibrato_level != vibrato_before {
                     self.mark_persist();
                 }
@@ -9491,6 +9625,27 @@ impl eframe::App for HiFiApp {
                             }
                             if fast_r.secondary_clicked() {
                                 self.engine.send(EngineCommand::SetRate(1.0));
+                            }
+                            let shift = snap.pitch_semitones;
+                            let shift_label = if shift == 0 {
+                                tr.t("transpose")
+                            } else if shift > 0 {
+                                format!("+{shift}")
+                            } else {
+                                shift.to_string()
+                            };
+                            let shift_btn = ui
+                                .add_sized(
+                                    [btn, btn],
+                                    text_btn(&shift_label, shift != 0),
+                                )
+                                .on_hover_text(tr.t("transpose_tip"));
+                            if shift_btn.clicked() {
+                                self.engine
+                                    .send(EngineCommand::SetPitchShift((shift + 1).clamp(-12, 12)));
+                            } else if shift_btn.secondary_clicked() {
+                                self.engine
+                                    .send(EngineCommand::SetPitchShift((shift - 1).clamp(-12, 12)));
                             }
                             if ui
                                 .add_sized(
@@ -12087,4 +12242,15 @@ fn resize_color_image(img: &egui::ColorImage, max_side: usize) -> egui::ColorIma
         size: [nw, nh],
         pixels: out,
     }
+}
+
+/// Decode the instrumental, apply the current semitone shift, and write a WAV.
+fn write_shifted_instrumental(src: &Path, dest: &Path, semitones: i32) -> Result<(), String> {
+    let sr = crate::engine::decoder::probe_info(src)
+        .map(|info| info.sample_rate)
+        .filter(|rate| *rate > 0)
+        .unwrap_or(44_100);
+    let decoded = crate::engine::decoder::decode_file(src, sr).map_err(|e| format!("{e:#}"))?;
+    let shifted = crate::engine::pitchshift::render_offline(&decoded.samples, semitones);
+    separate::write_wav_pcm24(dest, &shifted, decoded.sample_rate)
 }

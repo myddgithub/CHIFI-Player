@@ -43,6 +43,8 @@ pub enum EngineCommand {
     Seek(f64),
     /// Tape-style playback speed (0.25..=3.0). Affects PCM shared path.
     SetRate(f32),
+    /// Transpose by semitones without changing tempo. Clamped to -12..=12.
+    SetPitchShift(i32),
     SetDsp(DspSettings),
     /// Pitch-extraction settings (window, voicing threshold, search range).
     SetPitch(PitchParams),
@@ -96,6 +98,8 @@ pub struct PlayerSnapshot {
     pub rms_r: f32,
     /// Current tape-style playback rate (1.0 = normal).
     pub playback_rate: f32,
+    /// Current transpose in semitones. 0 = original pitch.
+    pub pitch_semitones: i32,
     pub mode: PlaybackMode,
     pub status: String,
     pub error: Option<String>,
@@ -504,7 +508,7 @@ fn retarget_output(
                         b.finished = false;
                         b.playing = was_playing;
                         b.rate_frac = 0.0;
-                        b.stretch.reset();
+                        b.reset_fx();
                     }
                     let mut s = snap.lock();
                     s.duration_secs = *duration;
@@ -707,6 +711,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::Stop => "Stop".into(),
                 EngineCommand::Seek(_) => "Seek".into(),
                 EngineCommand::SetRate(r) => format!("SetRate {r:.2}"),
+                EngineCommand::SetPitchShift(n) => format!("SetPitchShift {n}"),
                 EngineCommand::SetDsp(_) => "SetDsp".into(),
                 EngineCommand::SetPitch(_) => "SetPitch".into(),
                 EngineCommand::SetViewSecs(secs) => format!("SetViewSecs {secs:.2}"),
@@ -1142,7 +1147,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                                 b.finished = false;
                                                 b.playing = false;
                                                 b.rate_frac = 0.0;
-                                                b.stretch.reset();
+                                                b.reset_fx();
                                             }
                                             let mut s = snap.lock();
                                             s.duration_secs = duration;
@@ -1212,7 +1217,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     b.cursor = 0;
                     b.finished = false;
                     b.rate_frac = 0.0;
-                    b.stretch.reset();
+                    b.reset_fx();
                     let mut d = dop_buf.lock();
                     d.playing = false;
                     d.cursor = 0;
@@ -1232,6 +1237,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     b.rate_frac = 0.0;
                     b.stretch.set_rate(rate);
                     snap.lock().playback_rate = rate;
+                }
+                EngineCommand::SetPitchShift(semitones) => {
+                    let semitones = semitones.clamp(-12, 12);
+                    buffer.lock().set_pitch_semitones(semitones);
+                    snap.lock().pitch_semitones = semitones;
                 }
                 EngineCommand::Seek(secs) => {
                     if let Some(sess) = casting.as_mut() {
@@ -1277,7 +1287,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         let mut b = buffer.lock();
                         b.finished = false;
                         b.rate_frac = 0.0;
-                        b.stretch.reset();
+                        b.reset_fx();
                         let idx_rel = target_frames.saturating_sub(b.base_frames) * 2;
                         let in_buffer =
                             target_frames >= b.base_frames && idx_rel + 1 < b.samples.len();
@@ -1322,7 +1332,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 b.finished = false;
                                 b.playing = was_playing;
                                 b.rate_frac = 0.0;
-                                b.stretch.reset();
+                                b.reset_fx();
                                 seek_need = None;
                                 page_shown = None;
                                 page_complete = false;
@@ -1352,7 +1362,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                         b.input_done = false;
                                         b.finished = false;
                                         b.playing = false;
-                                        b.stretch.reset();
+                                        b.reset_fx();
                                         current_decode = Some(st);
                                         page_shown = None;
                                         seek_need = None;
@@ -1572,7 +1582,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                             b.playing = true;
                             b.finished = false;
                             b.rate_frac = 0.0;
-                            b.stretch.reset();
+                            b.reset_fx();
                         }
                         {
                             let mut s = snap.lock();
@@ -1926,7 +1936,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     b.playing = true;
                                     b.finished = false;
                                     b.rate_frac = 0.0;
-                                    b.stretch.reset();
+                                    b.reset_fx();
                                 }
                                 publish_started(
                                     &snap,
@@ -1963,7 +1973,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     b.playing = false;
                                     b.finished = false;
                                     b.rate_frac = 0.0;
-                                    b.stretch.reset();
+                                    b.reset_fx();
                                 }
                                 {
                                     let mut s = snap.lock();
@@ -2259,7 +2269,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                 b.cursor = 0;
                                 b.playing = true;
                                 b.finished = false;
-                                b.stretch.reset();
+                                b.reset_fx();
                                 b.rate_frac = 0.0;
                             }
                         } else {
@@ -2274,7 +2284,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     b.cursor = 0;
                                     b.playing = false;
                                     b.finished = false;
-                                    b.stretch.reset();
+                                    b.reset_fx();
                                 }
                                 Err(e) => {
                                     elog(&format!("gapless redecode: {e:#}"));
@@ -2328,6 +2338,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     finished_ui,
                     pos,
                     rate_now,
+                    pitch_now,
                     peak_l,
                     peak_r,
                     rms_l,
@@ -2358,6 +2369,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                         b.finished,
                         pos,
                         b.playback_rate,
+                        b.pitch_semitones,
                         b.dsp.peak_l,
                         b.dsp.peak_r,
                         b.dsp.rms_l,
@@ -2377,6 +2389,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 s.duration_secs = duration;
                 s.path = current_path.clone();
                 s.playback_rate = rate_now;
+                s.pitch_semitones = pitch_now;
                 if playing_now {
                     s.peak_l = peak_l;
                     s.peak_r = peak_r;
@@ -2600,7 +2613,7 @@ fn pump_pcm(
             b.cursor = idx_rel.min(max_c);
             b.finished = false;
             b.rate_frac = 0.0;
-            b.stretch.reset();
+            b.reset_fx();
             *seek_need = None;
             if auto_start && !b.samples.is_empty() {
                 b.playing = true;

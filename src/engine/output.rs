@@ -10,6 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::dsp::DspChain;
+use super::pitchshift::PitchShifter;
 use super::timestretch::WsolaStretch;
 
 pub struct SharedBuffer {
@@ -28,6 +29,11 @@ pub struct SharedBuffer {
     pub rate_frac: f32,
     /// Pitch-preserving time stretcher for rate ≠ 1.
     pub stretch: WsolaStretch,
+    /// Semitone transpose. 0 keeps the original pitch. Tempo is unchanged.
+    pub pitch_semitones: i32,
+    pub pitch_shift: PitchShifter,
+    /// Source has ended; keep pulling the delayed pitch-shift tail.
+    pub pitch_draining: bool,
     /// Cleared by the cpal stream error callback (device unplugged / monitor sleep).
     pub stream_ok: Arc<AtomicBool>,
     /// Bit-perfect direct output: skip EQ/volume/limiter entirely. Only set
@@ -39,6 +45,19 @@ pub struct SharedBuffer {
 }
 
 impl SharedBuffer {
+    pub fn reset_fx(&mut self) {
+        self.stretch.reset();
+        self.pitch_shift.reset();
+        self.pitch_draining = false;
+    }
+
+    pub fn set_pitch_semitones(&mut self, semitones: i32) {
+        let next = semitones.clamp(-12, 12);
+        self.pitch_semitones = next;
+        self.pitch_shift.set_semitones(next);
+        self.pitch_draining = false;
+    }
+
     pub fn new(sample_rate: f32) -> Self {
         let _ = sample_rate;
         Self {
@@ -52,6 +71,9 @@ impl SharedBuffer {
             playback_rate: 1.0,
             rate_frac: 0.0,
             stretch: WsolaStretch::new(1.0),
+            pitch_semitones: 0,
+            pitch_shift: PitchShifter::new(),
+            pitch_draining: false,
             stream_ok: Arc::new(AtomicBool::new(false)),
             direct: false,
             stream_error: None,
@@ -215,49 +237,66 @@ pub fn arriving_bluetooth(
 /// Shared WASAPI and exclusive PCM both use this so the slider stays the volume.
 pub fn fill_stereo_frames(guard: &mut SharedBuffer, frames: usize) -> Vec<f32> {
     let mut tmp = vec![0.0f32; frames * 2];
-    if !guard.playing {
+    if !guard.playing && !guard.pitch_draining {
         guard.dsp.peak_l = 0.0;
         guard.dsp.peak_r = 0.0;
         guard.dsp.rms_l = 0.0;
         guard.dsp.rms_r = 0.0;
         return tmp;
     }
-    let rate = guard.playback_rate.clamp(0.25, 3.0);
-    if (rate - 1.0).abs() < 0.001 {
-        // Unity rate: direct copy (no stretch latency / artifacts).
-        guard.stretch.reset();
-        for i in 0..frames {
-            if guard.cursor + 1 < guard.samples.len() {
-                tmp[i * 2] = guard.samples[guard.cursor];
-                tmp[i * 2 + 1] = guard.samples[guard.cursor + 1];
-                guard.cursor += 2;
-            } else if guard.input_done {
-                guard.playing = false;
-                guard.finished = true;
-                break;
-            } else {
-                break;
-            }
-        }
-    } else {
-        // Tempo change with pitch preserved (WSOLA).
-        let done = {
-            let SharedBuffer {
-                samples,
-                cursor,
-                stretch,
-                ..
-            } = &mut *guard;
-            stretch.set_rate(rate);
-            stretch.fill(samples, cursor, &mut tmp)
-        };
-        if done && guard.input_done {
+    if guard.pitch_draining {
+        let more = guard.pitch_shift.pull(&mut tmp);
+        if !more {
+            guard.pitch_draining = false;
             guard.playing = false;
             guard.finished = true;
-            guard.rate_frac = 0.0;
+        }
+    } else {
+        let rate = guard.playback_rate.clamp(0.25, 3.0);
+        if (rate - 1.0).abs() < 0.001 {
+            // Unity rate: direct copy (no stretch latency / artifacts).
+            guard.stretch.reset();
+            for i in 0..frames {
+                if guard.cursor + 1 < guard.samples.len() {
+                    tmp[i * 2] = guard.samples[guard.cursor];
+                    tmp[i * 2 + 1] = guard.samples[guard.cursor + 1];
+                    guard.cursor += 2;
+                } else if guard.input_done {
+                    guard.playing = false;
+                    guard.finished = true;
+                    break;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            // Tempo change with pitch preserved (WSOLA).
+            let done = {
+                let SharedBuffer {
+                    samples,
+                    cursor,
+                    stretch,
+                    ..
+                } = &mut *guard;
+                stretch.set_rate(rate);
+                stretch.fill(samples, cursor, &mut tmp)
+            };
+            if done && guard.input_done {
+                guard.playing = false;
+                guard.finished = true;
+                guard.rate_frac = 0.0;
+            }
+        }
+        if guard.pitch_semitones != 0 {
+            guard.pitch_shift.process(&mut tmp);
+            if guard.finished && guard.pitch_shift.has_tail() {
+                guard.pitch_draining = true;
+                guard.playing = true;
+                guard.finished = false;
+            }
         }
     }
-    if guard.direct {
+    if guard.direct && guard.pitch_semitones == 0 {
         // Bit-perfect: samples go to the DAC untouched; only the meters are
         // derived (they read the buffer, they do not modify it).
         let mut pl = 0.0f32;

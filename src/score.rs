@@ -41,110 +41,131 @@ pub struct ScoreFile {
     /// Wider window and deadband than `vibrato`, for voices that swing further.
     #[serde(default)]
     pub vibrato_strong: bool,
-    /// 0 off, 1 vibrato, 2 firmer, 3 strong, 4 strongest. Missing on older files.
+    /// Vibrato level. On scale 2 this is 0 off through 13, the previous strongest.
+    /// Older files store 0 off, 1 vibrato, 2 firmer, 3 strong, 4 strongest.
     #[serde(default)]
     pub vibrato_level: Option<u8>,
+    /// 2 = fine scale. Missing means the older 0–4 levels.
+    #[serde(default)]
+    pub vibrato_scale: Option<u8>,
 }
 
 impl ScoreFile {
     /// Level stored in the file, or the older on/strong flags.
     pub fn vibrato_strength(&self) -> VibratoStrength {
         match self.vibrato_level {
-            Some(level) => VibratoStrength::from_level(level),
+            Some(level) if self.vibrato_scale == Some(VibratoStrength::SCALE) => {
+                VibratoStrength::from_level(level)
+            }
+            Some(level) => VibratoStrength::from_level(VibratoStrength::migrate_legacy(level)),
             None => VibratoStrength::from_flags(self.vibrato, self.vibrato_strong),
         }
     }
 }
 
 /// How firmly the staff holds a note against vocal vibrato.
+///
+/// Level 0 is off. Level 13 is the previous strongest setting: a 27-frame
+/// window. Each step in between changes that window by one frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VibratoStrength {
-    Off,
-    /// Existing vibrato smoothing: 9-frame median.
-    Normal,
-    /// 15-frame average, a little firmer than [`Self::Normal`].
-    Firm,
-    /// 21-frame average.
-    Strong,
-    /// 27-frame average. Still follows a one-semitone step.
-    Wide,
+pub struct VibratoStrength {
+    level: u8,
 }
 
 impl VibratoStrength {
-    pub const ALL: [Self; 5] = [
-        Self::Off,
-        Self::Normal,
-        Self::Firm,
-        Self::Strong,
-        Self::Wide,
-    ];
+    pub const SCALE: u8 = 2;
+    pub const MAX_LEVEL: u8 = 13;
+    pub const OFF: Self = Self { level: 0 };
+    /// Previous "vibrato": 9-frame median.
+    pub const NORMAL: Self = Self { level: 4 };
+    /// Previous "stronger": 15-frame average.
+    pub const FIRM: Self = Self { level: 7 };
+    /// Previous "strong": 21-frame average.
+    pub const STRONG: Self = Self { level: 10 };
+    /// Previous "strongest": 27-frame average.
+    pub const WIDE: Self = Self { level: 13 };
 
     pub fn level(self) -> u8 {
-        match self {
-            Self::Off => 0,
-            Self::Normal => 1,
-            Self::Firm => 2,
-            Self::Strong => 3,
-            Self::Wide => 4,
-        }
+        self.level
     }
 
     pub fn from_level(level: u8) -> Self {
+        Self {
+            level: level.min(Self::MAX_LEVEL),
+        }
+    }
+
+    /// Older saves used 0 off, 1 vibrato, 2 firmer, 3 strong, 4 strongest.
+    pub fn migrate_legacy(level: u8) -> u8 {
         match level {
-            0 => Self::Off,
-            1 => Self::Normal,
-            2 => Self::Firm,
-            3 => Self::Strong,
-            _ => Self::Wide,
+            0 => 0,
+            1 => Self::NORMAL.level,
+            2 => Self::FIRM.level,
+            3 => Self::STRONG.level,
+            _ => Self::WIDE.level,
         }
     }
 
     pub fn from_flags(vibrato: bool, strong: bool) -> Self {
         if strong {
-            Self::Wide
+            Self::WIDE
         } else if vibrato {
-            Self::Normal
+            Self::NORMAL
         } else {
-            Self::Off
+            Self::OFF
         }
     }
 
     /// Centered smoothing radius in frames. Zero keeps each frame as measured.
     pub fn smooth_radius(self) -> usize {
-        match self {
-            Self::Off => 0,
-            Self::Normal => 4,
-            Self::Firm => 7,
-            Self::Strong => 10,
-            Self::Wide => 13,
-        }
+        self.level as usize
     }
 
     pub fn confirm_frames(self) -> usize {
-        match self {
-            Self::Off => 3,
-            Self::Normal => 5,
-            Self::Firm | Self::Strong => 6,
-            Self::Wide => 7,
+        match self.level {
+            0 => 3,
+            1..=4 => 4 + usize::from(self.level >= 3),
+            5..=10 => 6,
+            _ => 7,
         }
     }
 
     /// True when `midi` is still the same sung note, only swinging with vibrato.
     /// The band stays at or under one semitone so a real step still switches.
     pub fn holds_pitch(self, midi: f32, note: i32) -> bool {
-        let band = match self {
-            Self::Off => return false,
-            Self::Normal => 0.75,
-            Self::Firm => 0.90,
-            Self::Strong => 0.95,
-            Self::Wide => 1.00,
+        let Some(band) = self.hold_band() else {
+            return false;
         };
         (midi - note as f32).abs() < band
     }
 
-    fn averages(self) -> bool {
-        matches!(self, Self::Firm | Self::Strong | Self::Wide)
+    fn hold_band(self) -> Option<f32> {
+        let level = self.level;
+        if level == 0 {
+            return None;
+        }
+        let band = if level <= 4 {
+            lerp(0.55, 0.75, level - 1, 3)
+        } else if level <= 7 {
+            lerp(0.75, 0.90, level - 4, 3)
+        } else if level <= 10 {
+            lerp(0.90, 0.95, level - 7, 3)
+        } else {
+            lerp(0.95, 1.00, level - 10, 3)
+        };
+        Some(band)
     }
+
+    fn averages(self) -> bool {
+        self.level >= 5
+    }
+}
+
+fn lerp(from: f32, to: f32, step: u8, steps: u8) -> f32 {
+    if steps == 0 {
+        return to;
+    }
+    from + (to - from) * f32::from(step) / f32::from(steps)
 }
 
 /// Smooth frame pitches. Vibrato uses a median; the firmer levels average the
@@ -299,9 +320,10 @@ pub fn score_from_stereo(
         hz,
         conf,
         notes,
-        vibrato: vibrato != VibratoStrength::Off,
-        vibrato_strong: vibrato == VibratoStrength::Wide,
+        vibrato: vibrato != VibratoStrength::OFF,
+        vibrato_strong: vibrato == VibratoStrength::WIDE,
         vibrato_level: Some(vibrato.level()),
+        vibrato_scale: Some(VibratoStrength::SCALE),
     }
 }
 
@@ -525,7 +547,7 @@ mod tests {
         let hop = PAGE_SECS / PAGE_COLS as f64;
         let hz = vec![440.0f32; 40];
         let conf = vec![0.9f32; 40];
-        let notes = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::Off);
+        let notes = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::OFF);
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].midi, 69);
         assert_eq!(notes[0].detected_midi, 69);
@@ -544,8 +566,8 @@ mod tests {
         }
         hz.extend(std::iter::repeat(440.0 * 2f32.powf(4.0 / 12.0)).take(30));
         let conf = vec![0.9f32; hz.len()];
-        let firm = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::Firm);
-        let normal = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::Normal);
+        let firm = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::FIRM);
+        let normal = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::NORMAL);
         let swing = cycles * frames_per_cycle;
         let firm_during = firm
             .iter()
@@ -566,7 +588,7 @@ mod tests {
         let mut hz = vec![440.0f32; 40];
         hz.extend(std::iter::repeat(440.0 * 2f32.powf(2.0 / 12.0)).take(40));
         let conf = vec![0.9f32; hz.len()];
-        let notes = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::Wide);
+        let notes = quantize_notes(&hz, &conf, hop, 80.0, 1600.0, VibratoStrength::WIDE);
         assert!(notes.iter().any(|note| note.midi == 69));
         assert!(notes.iter().any(|note| note.midi == 71));
     }
@@ -575,11 +597,17 @@ mod tests {
     fn older_score_flags_still_choose_a_vibrato_level() {
         let mut score = ScoreFile::default();
         score.vibrato = true;
-        assert_eq!(score.vibrato_strength(), VibratoStrength::Normal);
+        assert_eq!(score.vibrato_strength(), VibratoStrength::NORMAL);
         score.vibrato_strong = true;
-        assert_eq!(score.vibrato_strength(), VibratoStrength::Wide);
+        assert_eq!(score.vibrato_strength(), VibratoStrength::WIDE);
         score.vibrato_level = Some(2);
-        assert_eq!(score.vibrato_strength(), VibratoStrength::Firm);
+        assert_eq!(score.vibrato_strength(), VibratoStrength::FIRM);
+        score.vibrato_level = Some(4);
+        assert_eq!(score.vibrato_strength(), VibratoStrength::WIDE);
+        score.vibrato_scale = Some(VibratoStrength::SCALE);
+        score.vibrato_level = Some(4);
+        assert_eq!(score.vibrato_strength().smooth_radius(), 4);
+        assert_eq!(VibratoStrength::WIDE.smooth_radius(), 13);
     }
 
     #[test]
@@ -604,6 +632,7 @@ mod tests {
             vibrato: false,
             vibrato_strong: false,
             vibrato_level: None,
+            vibrato_scale: None,
         };
         score.notes[0].midi = 70;
         save(&path, &score).unwrap();

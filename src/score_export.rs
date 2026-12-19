@@ -909,6 +909,7 @@ mod tests {
             vibrato: false,
             vibrato_strong: false,
             vibrato_level: None,
+            vibrato_scale: None,
         }
     }
 

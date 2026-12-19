@@ -98,10 +98,14 @@ pub struct AppState {
     /// Wider vibrato smoothing, for a larger vocal swing.
     #[serde(default)]
     pub staff_vibrato_strong: bool,
-    /// Staff vibrato level: 0 off, 1 vibrato, 2 firmer, 3 strong, 4 strongest.
+    /// Staff vibrato level. Scale 2 uses 0 off through 13, the previous strongest.
+    /// Older saves used 0 off, 1 vibrato, 2 firmer, 3 strong, 4 strongest.
     /// Missing in older saves; the two flags above then choose the level.
     #[serde(default)]
     pub staff_vibrato_level: Option<u8>,
+    /// 2 = fine vibrato scale. Missing means the older 0–4 levels.
+    #[serde(default)]
+    pub staff_vibrato_scale: Option<u8>,
     /// Show numbered notation (jianpu) labels and the estimated key on Staff.
     #[serde(default)]
     pub staff_jianpu: bool,
@@ -747,6 +751,7 @@ mod tests {
             staff_vibrato: false,
             staff_vibrato_strong: false,
             staff_vibrato_level: None,
+            staff_vibrato_scale: None,
             staff_jianpu: false,
             staff_key_override_pc: None,
             staff_key_override_minor: false,
@@ -811,6 +816,7 @@ mod tests {
             staff_vibrato: false,
             staff_vibrato_strong: false,
             staff_vibrato_level: None,
+            staff_vibrato_scale: None,
             staff_jianpu: false,
             staff_key_override_pc: None,
             staff_key_override_minor: false,

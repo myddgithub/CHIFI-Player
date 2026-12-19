@@ -9,6 +9,7 @@ pub mod output_worker;
 pub mod pitch;
 pub mod player;
 pub mod spectrogram;
+pub mod pitchshift;
 pub mod timestretch;
 
 #[cfg(windows)]

@@ -1,5 +1,5 @@
 use eframe::egui;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -169,6 +169,24 @@ fn compact_panel_style(ui: &mut egui::Ui) {
     spacing.button_padding = egui::vec2(8.0, 3.0);
 }
 
+#[derive(Clone, Copy)]
+enum LibraryNav {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// One shot of the page currently shown in the waveform / spectrogram / pitch / staff.
+#[derive(Clone, Copy)]
+struct PagePlay {
+    start: f64,
+    stop_at: f64,
+    /// Position when play was requested. Used until the seek lands on this page.
+    from: f64,
+    armed: bool,
+}
+
 /// Left-panel library filter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LibFilter {
@@ -203,12 +221,42 @@ type CoverResolveMsg = (PathBuf, Option<PathBuf>);
 /// Background image decode: image path → pixels (or failure marker via None size).
 type CoverDecodeMsg = (PathBuf, Option<egui::ColorImage>);
 
+enum ConvertMsg {
+    Progress {
+        done: usize,
+        total: usize,
+        title: String,
+    },
+    Finished {
+        ok: usize,
+        failed: usize,
+        dir: PathBuf,
+        error: String,
+    },
+}
+
 pub struct HiFiApp {
     engine: PlaybackEngine,
     library: Library,
     dsp: DspSettings,
     query: String,
     selected: Option<usize>,
+    /// Library rows marked for a multi-track convert. Ctrl or Shift adds to it.
+    marked: BTreeSet<usize>,
+    mark_anchor: Option<usize>,
+    cue_marked: BTreeSet<usize>,
+    cue_mark_anchor: Option<usize>,
+    convert_open: bool,
+    convert_jobs: Vec<crate::transcode::ConvertSource>,
+    convert_format: crate::transcode::ConvertFormat,
+    /// 0 keeps the source sample rate.
+    convert_rate: u32,
+    /// 0 keeps the source channels.
+    convert_channels: u8,
+    convert_bits: u8,
+    convert_bitrate: u16,
+    convert_dir: Option<PathBuf>,
+    convert_rx: Option<mpsc::Receiver<ConvertMsg>>,
     last_snap_path: Option<PathBuf>,
     /// Previous-frame gapless_armed — falling edge re-primes after a seamless swap.
     prev_gapless_armed: bool,
@@ -283,6 +331,30 @@ pub struct HiFiApp {
     /// centering without relying on guessed text widths).
     transport_row_w: f32,
     modes_row_w: f32,
+    /// Play only the 4 s page currently drawn in the time plot, then pause.
+    page_play: Option<PagePlay>,
+    /// Track was not loaded yet when the 4 s play button was pressed.
+    page_play_pending: bool,
+    /// Seconds shown in the time plot. Wheel over the plot changes this.
+    view_secs: f64,
+    /// Free view start after a mouse-centered zoom. `None` follows the playhead page.
+    view_start: Option<f64>,
+    /// When true, playback may shift the free view after the playhead leaves it.
+    view_follow: bool,
+    /// Selected time range on the plot, in file seconds.
+    viz_sel: Option<(f64, f64)>,
+    /// Drag anchor while selecting a range, in file seconds.
+    viz_drag_from: Option<f64>,
+    /// Staff is also shown in its own resizable window.
+    staff_popout: bool,
+    /// Apply the opening size once; later frames leave the user's resize alone.
+    staff_popout_place: bool,
+    staff_popout_w: f32,
+    staff_popout_h: f32,
+    /// Last staff plot height in the main window.
+    staff_view_h: f32,
+    /// Track-relative ranges whose pitch curve was deleted before a score existed.
+    pitch_cuts: Vec<(f64, f64)>,
     /// Pitch-extraction settings sent to the engine (拾韵 tab).
     pitch_params: PitchParams,
     /// Vocal separation preferences and the running job (background Demucs).
@@ -415,6 +487,11 @@ pub struct HiFiApp {
     folder_tree_view: Vec<FolderNode>,
     /// `u64::MAX` until the first build, so an empty library still caches once.
     folder_tree_gen: u64,
+    /// Last folder chosen in the library tree. Kept while a CUE view replaces the folder filter.
+    lib_tree_sel: Option<PathBuf>,
+    /// Pointer was over the library folder tree on the previous frame.
+    library_hover: bool,
+    library_nav: Option<LibraryNav>,
     /// Next index into the visible list for duration / ReplayGain probes.
     probe_cursor: usize,
     lyrics: LyricsDoc,
@@ -494,117 +571,348 @@ impl HiFiApp {
     fn draw_help_panel(&mut self, ui: &mut egui::Ui) {
         let en = self.lang == Lang::En;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            let sections: &[(&str, &str)] = if en {
+            let sections: &[(&str, &[&str])] = if en {
                 &[
                     (
-                        "Playing, queue and sleep",
-                        "Double-click a track to start. Click or drag the time plot (waveform, spectrogram, pitch or staff) to seek. Shortcuts: Space play/pause; ←/→ seek (Shift for larger steps); ↑/↓ volume; N/P previous/next; S stop; J/L fine seek; =/- volume. Transport buttons: ⏪/⏩ back/forward 10 s, ⏮/⏭ previous/next, ⏹ stop, Slow/Fast changes tempo without changing pitch. Closing the window hides the player to the tray and playback continues; Quit in the tray menu exits. The Queue tab holds tracks added with right-click → Add to queue / Play next; the queue lasts for this session. Sleep timer: 15/30/45/60/90 minutes, or pause after the current track.",
+                        "Play and transport",
+                        &[
+                            "Click a track to select it. Double-click to play.",
+                            "Space: play or pause. S: stop. N / P: next or previous track.",
+                            "← / →: seek. Hold Shift for a larger step. J / L: fine seek.",
+                            "↑ / ↓ or = / -: volume.",
+                            "⏮ / ⏭: previous or next track. ⏹: stop.",
+                            "⏪ / ⏩: back or forward 10 seconds. Right-click those buttons to turn to the previous or next page.",
+                            "Page plays the time range on screen, then stops. Click again to play it again.",
+                            "After a range is selected, Page becomes Sel and plays only that range.",
+                            "Fit shows only the selected time range.",
+                            "Slow / Fast change tempo without changing pitch. Right-click either button to return to 1.00×.",
+                            "Closing the window hides CHIFI Studio in the tray and playback continues. Quit in the tray menu exits.",
+                        ],
                     ),
                     (
-                        "Output modes and formats",
-                        "Settings → output device is remembered; an empty choice follows the system default, and a saved device is selected again when it reappears. Bluetooth speakers always use shared mode. Prefer WASAPI Exclusive (file sample rate) opens PCM/FLAC at the file rate (24-bit, float, 32-bit, 16-bit), falling back to shared mode if the device refuses. DoP sends DSD as marker-encoded PCM over WASAPI exclusive; SDK builds add native ASIO 1-bit (Sony driver). DoP/ASIO bypass the player's EQ and software volume; use the DAC/amp volume. Direct (bit-perfect) needs exclusive non-DSD output and skips EQ, volume and limiter. When neither DSD path is available, DSD is decoded to PCM; multichannel DSD/PCM is downmixed to stereo. Directly supported: MP3, FLAC, WAV, OGG/Opus, M4A/AAC, AIFF, DSF, DFF and SACD ISO. WMA, WavPack, APE, TTA, Musepack and similar formats are converted once to a cached WAV with ffmpeg. CUE sheets are supported.",
+                        "Time plot, selection and zoom",
+                        &[
+                            "The waveform, spectrogram, pitch and staff share one time window. The default span is 4 seconds.",
+                            "Click the plot to seek.",
+                            "Drag to select a time range. Right-click the waveform, spectrogram or pitch plot to clear the selection.",
+                            "The wheel zooms around the mouse position. The span can go from 0.5 seconds up to 32 seconds.",
+                            "When zoom-out is already at the limit, keep scrolling to bring earlier or later audio in from the side under the mouse.",
+                            "Fit, the staff time row, and the staff right-click menu can show only the selection.",
+                        ],
                     ),
                     (
-                        "Waveform and meters",
-                        "Audio graphs use 4-second pages on one shared time axis: the page stays put while the playhead moves across it, then advances. For 1-bit DSD/DoP the waveform comes from the stream's density without PCM decoding, is cached per file and fills in while a SACD is scanned; the stereo meter follows the playback cursor. Direct DSD hides the graphs and gives their height to lyrics.",
+                        "Library and folders",
+                        &[
+                            "Import a folder, or drop files and folders on the window.",
+                            "Click selects a track. Double-click plays it. Ctrl or Shift selects more than one track.",
+                            "While the pointer is over the library folders: Up and Down move the selection, Right expands a folder or enters the first child, Left collapses the folder or moves to the parent.",
+                            "Search, Favorites, and right-click Remove from library are available. Removing a track does not delete the file.",
+                            "Right-click a track to search Google for title + artist, or to search the album.",
+                            "Open or save M3U / M3U8 from the top bar, or drop a playlist on the window. Saved lists use UTF-8; old ANSI M3U files can still be read.",
+                            "Open or drop a CUE to list its tracks. A single-image album can pick up a neighbouring CUE automatically.",
+                            "CUE tracks can be queued or played next. The whole album can be added to or removed from Favorites.",
+                        ],
                     ),
                     (
-                        "Library, playlists and tags",
-                        "Import folders, or drop files/folders onto the window. Title, artist, album and genre are read from embedded tags; SACD ISOs list both the stereo and multichannel areas (labelled). Cover art is found in the album/neighbor folders or searched online when missing; missing covers are re-scanned in the background. Search, Favorites and right-click remove-from-library (without deleting files) are available. Open/save M3U/M3U8 lists (UTF-8; old ANSI M3U is read too), or drop a playlist on the window. A CUE opened from the top bar or dropped on the window shows its tracks; a single-image album without a track list is auto-detected from a neighbouring CUE. CUE tracks can be queued, played next, or the whole album added/removed from Favorites. Library, settings and session live in %APPDATA%\\HiFiPlayer on Windows and ~/Library/Application Support/HiFiPlayer on macOS. library.json keeps two backups; session.json remembers the last track and position without auto-playing. The Import library button under Settings → Library merges tracks and roots from an old library.json / .bak / recovery file without rescanning; an empty catalog never overwrites a non-empty one — the old file is kept as library.recovery-*.json, and an unreadable file is kept as library.failed-*.json. The app also keeps up to three daily automatic full-catalog backups as library.autobackup-*.json (at most one per 24 hours); import any of them with Import library.",
+                        "Convert audio",
+                        &[
+                            "Right-click one or more tracks and choose Convert audio.",
+                            "Right-click a library folder to convert every audio file in that folder and its subfolders.",
+                            "Choose FLAC, WAV, MP3, M4A or OGG, plus sample rate, channels, and bit depth or bitrate.",
+                            "Keep original leaves the source sample rate or channel count unchanged.",
+                            "Output files are named from the playlist artist and title. A number is added if that name already exists.",
+                            "CUE tracks are cut to their own range. SACD tracks are decoded by the player, then converted.",
+                            "Conversion needs ffmpeg. Install ffmpeg, or set the FFMPEG environment variable.",
+                        ],
                     ),
                     (
-                        "Shiyun · vocal separation",
-                        "In the Shiyun tab press Separate this track. Demucs runs in the background; command, model and paths are editable there. If no local environment exists, Install / repair separation environment creates a venv under the app data folder and installs Demucs and PyTorch (optionally CUDA). Models: htdemucs (default), htdemucs_ft, htdemucs_6s, mdx_extra, mdx_extra_q. CUDA is used automatically when available on Windows; macOS is CPU-only. When done, switch Mix / Vocals / Instrumental at the same playback position; waveform, spectrogram and pitch/staff follow the current source, so the vocal view has no accompaniment. Long files (CUE / SACD ISO) separate only the current track; DSD is converted to 44.1 kHz PCM first. Vocals with original highs adds the original mix above a 12 dB/oct crossover (default 8 kHz, mix amount 100%) to recover breath and whistle harmonics; it also brings back cymbals and accompaniment highs. Remix after changing the cutoff or amount without rerunning Demucs. Export vocals copies the result as '<name> - vocals.wav'; Open cache folder shows the cached stems (about two WAVs per track). The sidecar option also finds a same-named '<title>.vocals.wav'. The vocal view plays cached WAV, so direct DSD / bit-perfect no longer applies.",
+                        "Queue and sleep",
+                        &[
+                            "Right-click a track to add it to the queue or play it next.",
+                            "The Queue tab lasts for this session only.",
+                            "Sleep can pause after 15, 30, 45, 60 or 90 minutes, or after the current track.",
+                        ],
                     ),
                     (
-                        "Pitch extraction",
-                        "Shiyun → Pitch extraction. The analysis window (20–80 ms) trades ornament tracking against stability; the voicing threshold sets where the curve breaks (raise it for breathy material); smooth is a 3-point median; Hann window reduces frame-edge effects; Fold octaves maps suspected ×2 / ÷2 errors back into register; Context (1–9 frames) sets how wide the octave judgement looks; the jump limit (2–48 semitones) triggers correction outside the local median — lower removes jumps more aggressively, higher keeps fast portamento. Male / Female / Child / Bel canto / Opera / Wide range presets configure range, window, threshold and the staff display range in one click, and the matching preset stays highlighted. Wide range uses 50–4000 Hz for normal voices plus very high whistle/dolphin notes and relaxes the jump limit to 36 semitones. The readout at the playhead shows Hz, nearest note and cents.",
+                        "Output and formats",
+                        &[
+                            "The output device in Settings is remembered. An empty choice follows the system default.",
+                            "Bluetooth speakers always use shared mode.",
+                            "Prefer WASAPI Exclusive tries the file sample rate, then falls back to shared mode if the device refuses.",
+                            "DoP sends stereo DSD as marked PCM over exclusive WASAPI. An SDK build can also use native ASIO 1-bit.",
+                            "DoP and ASIO bypass the player EQ and software volume. Use the DAC or amplifier volume.",
+                            "Direct bit-perfect output needs exclusive non-DSD playback and skips EQ, volume and the limiter.",
+                            "If neither DSD path is available, DSD is decoded to PCM. Multichannel audio is downmixed to stereo.",
+                            "Played directly: MP3, FLAC, WAV, OGG/Opus, M4A/AAC, AIFF, DSF, DFF and SACD ISO.",
+                            "WMA, WavPack, APE, TTA, Musepack and similar files are converted once to a cached WAV with ffmpeg.",
+                        ],
                     ),
                     (
-                        "Lyrics",
-                        "Timed lyrics highlight as they play; enhanced LRC with word timestamps is highlighted word by word. Sources are queried automatically in parallel: local LRC, LRCLIB, NetEase Cloud Music, QQ Music, Kugou, Kuwo and lyrics.ovh; timed results are preferred. Right-click the lyrics to pick a source. Successful searches are cached next to the audio as LRC (plain '<title>.lrc'; numbered per CUE/ISO track) and are read locally next time. When no lyrics are found, the lyric area shows the current output sample rate. Adjust timing per track with the ±0.5 s buttons (right-click ±0.1 s) and reset to zero; A−/A+ sets font size 12–36. All lyric lines render one size above that setting; the active line is two sizes larger than the rest, and with enhanced LRC the current word is another two sizes larger than its neighbours. Stray word-level timestamps are removed from the text, and spaces are restored between Latin words.",
-                    ),
-                    (
-                        "Visualization",
-                        "When lyrics are off, the center panel shows the selected view: Spectrogram, Pitch or Staff. Spectrogram and Pitch share the 4-second page time axis with the waveform; Staff replaces the waveform row and uses its height for a fixed treble staff. Click or drag the time plot to seek. Spectrum bars have dB marks and align with the plot. The spectrogram and spectrum default to the track's Nyquist (48 kHz for 96 kHz audio, 96 kHz for 192 kHz). Frequency range under Spectrogram offers Auto or 20 / 24 / 48 / 96 kHz; a manual ceiling crops both plots and their Hz ticks, and never goes past the file's own Nyquist. Choose the view and the pitch floor/ceiling in Shiyun → Visualization; the F0 range is the search range and the Pitch view axis, while Staff uses the selected voice preset's own display range. Direct DSD hides these graphs and gives the space to lyrics.",
+                        "Waveform, spectrogram and spectrum",
+                        &[
+                            "With lyrics off, the centre panel shows Spectrogram, Pitch or Staff.",
+                            "Spectrogram and Pitch share the time window with the waveform.",
+                            "Staff mode drops the waveform row and gives that height to the staff.",
+                            "The spectrogram and spectrum default to the file Nyquist: 48 kHz for 96 kHz audio, 96 kHz for 192 kHz audio.",
+                            "Frequency range under Spectrogram can stay on Auto, or use 20 / 24 / 48 / 96 kHz. A manual ceiling crops both plots and never goes past the file Nyquist.",
+                            "Direct DSD hides these graphs and gives the space to lyrics.",
+                            "For 1-bit DSD, the waveform is drawn from stream density and cached per file.",
+                        ],
                     ),
                     (
                         "Staff pitch band",
-                        "Staff plots the vocal fundamental as absolute pitch (A4 = 440 Hz) against time on a treble or bass staff: no stems, barlines, rests or rhythm — it is a pitch band, not a score, and is intended for monophonic vocals or solo instruments. Each pitch is quantized to the nearest semitone; a new note must hold for 3 frames before the band switches, so vibrato across a semitone boundary does not flicker; when a key is known, its sharps or flats are written once after the clef, and only notes that differ from that key signature get an accidental or a natural. With no key, black keys are still marked with #. With Note names checked, every confirmed note shows its full name (e.g. C#4 or Bb4) in a readable label and the left-hand line-name column becomes the clef symbol (treble or bass, chosen from the voice range); unchecked, only those passing accidentals are marked. The The Vibrato menu chooses how firmly a note is held: Off, Vibrato (9-frame median), Stronger (15-frame average), Strong (21-frame average), or Strongest (27-frame average). Higher levels steady the bars and delay a real note change slightly. A saved score redraws at the current level; save it again to store that result. The raw F0 curve is overlaid in the accent colour to show vibrato, slides and intonation. The staff geometry is fixed per voice preset (Male E2–E5, Female E3–F6, Child A3–D6, Bel canto C3–F6, Opera G2–D6; Wide range uses 50–4000 Hz): the five main lines of the selected clef (E4–F5 treble, G2–A3 bass) are heavy solid lines, every additional line above/below is dashed and labelled with its note name (C4, A3, C6 …), so pitches outside the staff keep an exact reference. In Staff mode the waveform row is removed and its height goes to the staff; the time labels move above the staff. The playhead readout gives the exact Hz / note / cents. Solfège replaces the note labels with numbered solfège (1–7, with sharps when needed) and shows an estimated key at the top-right — 1=X for major or 6=X for minor; the estimate accumulates pitch-class statistics from the played pages and can be less reliable for short excerpts or modulating songs. Use the Key dropdown under the Staff options to choose a tonic manually (and tick Minor) when the estimate is wrong; choose Auto to return to the estimate. Use the Vocals source in Shiyun for the cleanest result. A manual key is saved per track. Save score analyzes the whole track and writes pitch, notes and key beside the audio ('<title>.score.json', numbered per CUE/ISO track); the next open loads it. After reload, click a note and use down a semitone, up a semitone, or restore detected; the correction is written back. Export staff draws that saved score as a white pitch band with black ink. Each row is one continuous staff of 5 to 20 seconds; the clef and key signature are written on the staff lines, and a one-second time scale sits under the pitch lines. Row height defaults to one quarter of the previous row, with steps from 50 to 400: 100 is the default and 400 is the previous full height. Note names and solfège use an adjustable size from 5 to 20: 12 by default for a 5-second row, and 14 for a longer row. The time scale has its own size in the same range: 10 by default for a 5-second row, and 12 for a longer row. At row height 200 the staff lines and ledger dashes keep their current weight; shorter rows thin them in proportion. The exported page can hide note names, hide solfège, or hide both. Above and Below choose 0 to 4 dashed lines separately, for both playback and export. It writes HTML beside the audio ('<title>.score.html') and opens it in the browser.",
+                        &[
+                            "Staff draws the vocal fundamental as absolute pitch against time. It is a pitch band, not a rhythmic score.",
+                            "It is intended for one voice or a solo instrument. The Vocals source in Shiyun is the cleanest input.",
+                            "Pitch is quantized to the nearest semitone. A new note must hold for 3 frames before the band switches.",
+                            "When a key is known, the key signature is written after the clef. Only notes outside that key get an accidental.",
+                            "Note names shows the full name of each confirmed note. Solfège uses numbered 1–7 and shows 1=X or 6=X.",
+                            "If the estimated key is wrong, choose a tonic in Key and tick Minor. Auto returns to the estimate. A manual key is saved per track.",
+                            "Vibrato: Off, Vibrato, Stronger, Strong, Strongest. Higher levels hold the bar steadier and delay a real note change slightly.",
+                            "Above and Below choose 0 to 4 ledger lines separately.",
+                            "Right-click the staff to open it in a separate window. The height stays the same, the width starts at 75% of the screen, and the window can be resized.",
+                            "After selecting a range on the staff, right-click to delete the pitch curve in that range, show only the selection, or clear the selection.",
+                        ],
                     ),
                     (
-                        "Network / UPnP and Chromecast",
-                        "Network / UPnP scans for UPnP MediaRenderers and Chromecast devices, and can browse UPnP media servers. Local tracks can be cast to a renderer; the player serves the file and forwards pause/resume/stop/seek. DSD and SACD stay on this machine; if a device asks for authentication, play locally. The volume fader still controls local volume.",
+                        "Save and export a score",
+                        &[
+                            "Save score analyzes the whole track and writes pitch, notes and key beside the audio.",
+                            "The next open loads that score. Click a note to move it down a semitone, up a semitone, or restore the detected pitch.",
+                            "Export staff writes a white page with black ink beside the audio and opens it in the browser.",
+                            "Each exported row is 5 to 20 seconds. Row height, note size and time-scale size can be adjusted.",
+                            "The exported page can hide note names, hide solfège, or hide both.",
+                        ],
                     ),
                     (
-                        "Profiles, themes and data",
-                        "Settings can save listening profiles (volume, EQ, output device, exclusive mode, DSD mode; no tracks) — up to 24; selecting one applies it and changing a setting clears the highlight. Themes are in Settings; the Chinese/English switch sits next to Help in the right-panel tab row. engine.log rotates at 8 MiB and panic.log is kept under the app data folder; library.json has .bak / .bak2 backups; session.json, the Demucs venv, separation stems and the UPnP cache also live there.",
+                        "Pitch extraction",
+                        &[
+                            "Shiyun → Pitch extraction sets the analysis window, voicing threshold, smoothing and octave checks.",
+                            "Male, Female, Child, Bel canto, Opera and Wide range presets set the search range and the staff display range together.",
+                            "Wide range uses 50–4000 Hz, including very high whistle notes.",
+                            "The playhead readout shows Hz, the nearest note and cents.",
+                        ],
+                    ),
+                    (
+                        "Shiyun vocal separation",
+                        &[
+                            "In Shiyun, Separate this track runs Demucs in the background.",
+                            "If no local environment exists, Install / repair creates a venv in the app data folder and installs Demucs and PyTorch.",
+                            "Models: htdemucs, htdemucs_ft, htdemucs_6s, mdx_extra, mdx_extra_q.",
+                            "When separation finishes, switch Mix / Vocals / Instrumental at the same playback position.",
+                            "Long CUE or SACD files separate only the current track. DSD is converted to 44.1 kHz PCM first.",
+                            "Vocals with original highs mixes the original sound above the crossover back into the vocal stem. Remix applies a new cutoff or amount without running Demucs again.",
+                            "Export vocals copies the result as “name - vocals.wav”.",
+                        ],
+                    ),
+                    (
+                        "Lyrics",
+                        &[
+                            "Timed lyrics highlight line by line. Enhanced LRC with word times highlights the current word.",
+                            "Automatic search checks local LRC, LRCLIB, NetEase, QQ Music, Kugou, Kuwo and lyrics.ovh.",
+                            "Right-click the lyrics to choose a source. A successful search is saved beside the audio as LRC.",
+                            "If no lyrics are found, the lyric area shows the current output sample rate.",
+                            "±0.5 s shifts the timing; right-click those buttons for ±0.1 s. A− / A+ sets the font size from 12 to 36.",
+                        ],
+                    ),
+                    (
+                        "Network, profiles and data",
+                        &[
+                            "Network / UPnP scans for UPnP renderers and Chromecast, and can browse UPnP media servers.",
+                            "Local PCM tracks can be cast. DSD and SACD stay on this machine. If a device asks for authentication, playback stays local.",
+                            "Settings can save up to 24 listening profiles: volume, EQ, output device, exclusive mode and DSD mode.",
+                            "Themes are in Settings. The Chinese / English switch is next to Help.",
+                            "Windows data stays in %APPDATA%\\HiFiPlayer. macOS data stays in ~/Library/Application Support/HiFiPlayer.",
+                            "Import library under Settings → Library merges an old library.json, backup or recovery file without rescanning.",
+                        ],
                     ),
                 ]
             } else {
                 &[
                     (
-                        "播放、队列与睡眠",
-                        "双击曲目开始播放。点击或拖动时间图（波形、声谱、音高或五线谱）即可跳转。快捷键：空格 播放/暂停；←/→ 快退/快进（Shift 加大步长）；↑/↓ 音量；N/P 上一首/下一首；S 停止；J/L 微调；=/- 音量。底部按钮：⏪/⏩ 后退/前进 10 秒，⏮/⏭ 上一首/下一首，⏹ 停止，慢/快 变速不变调。点窗口关闭会收进托盘并继续播放，托盘菜单里的「退出」才结束程序。「队列」页保存右键「加入队列 / 下一首播放」的曲目，队列只在本次运行有效。睡眠定时支持 15/30/45/60/90 分钟，或本曲结束后暂停。",
+                        "播放与走带",
+                        &[
+                            "单击曲目只选中，双击才播放。",
+                            "空格：播放或暂停。S：停止。N / P：下一首或上一首。",
+                            "← / →：快退或快进。按住 Shift 加大步长。J / L：微调。",
+                            "↑ / ↓ 或 = / -：音量。",
+                            "⏮ / ⏭：上一首或下一首。⏹：停止。",
+                            "⏪ / ⏩：后退或前进 10 秒。右键这两个按钮翻到上一页或下一页。",
+                            "「此页」播放界面上的这一段时间，播完停止。再点一次会再播放。",
+                            "拖出选区后，「此页」变为「选」，只播放选中部分。",
+                            "「选区」只显示选中的时间区域。",
+                            "「慢 / 快」变速不变调。右键这两个按钮回到 1.00×。",
+                            "关闭窗口会把 CHIFI Studio 收进托盘并继续播放。托盘菜单里的「退出」才结束程序。",
+                        ],
+                    ),
+                    (
+                        "时间图、选区与缩放",
+                        &[
+                            "波形、声谱、音高和五线谱共用同一段时间窗口。默认显示 4 秒。",
+                            "单击时间图跳转到该位置。",
+                            "拖动可选中一段时间。在波形、声谱或音高图上右键可清除选区。",
+                            "滚轮以鼠标所在位置为中心缩放。显示范围从 0.5 秒到 32 秒。",
+                            "缩小已经到极限时，继续滚动会让更早或更晚的声音从鼠标所在的一侧进入显示区。",
+                            "「选区」、五线谱时间行，以及五线谱右键菜单，都可以只显示选中区域。",
+                        ],
+                    ),
+                    (
+                        "资料库与文件夹",
+                        &[
+                            "导入文件夹，或把文件和文件夹拖进窗口。",
+                            "单击选中曲目，双击播放。Ctrl 或 Shift 可多选。",
+                            "指针在资料库文件夹上时：上下键移动选中，右键打开折叠或进入第一个子文件夹，左键收起；已经收起时回到上一级。",
+                            "可以搜索、加入最爱。右键「从曲库移除」不会删除文件。",
+                            "右键曲目可用「标题+艺人」做 Google 检索，也可检索专辑。",
+                            "顶栏可打开或保存 M3U / M3U8，也可把列表拖进窗口。保存使用 UTF-8，旧的 ANSI M3U 仍可读取。",
+                            "打开或拖入 CUE 会列出分轨。没有自动分轨的单镜像专辑会读取同目录的 CUE。",
+                            "CUE 分轨可加入队列或下一首播放。整张专辑可加入或取消最爱。",
+                        ],
+                    ),
+                    (
+                        "转换音频",
+                        &[
+                            "右键一首或多首曲目，选择「转换音频」。",
+                            "在资料库里右键文件夹，可转换该文件夹及子文件夹中的全部音频。",
+                            "可选 FLAC、WAV、MP3、M4A、OGG，以及采样率、声道、位深或码率。",
+                            "「保持原样」表示不改源文件的采样率或声道数。",
+                            "输出文件名使用播放列表里的艺人和标题。重名时自动加上序号。",
+                            "CUE 分轨按各自起止时间切开。SACD 分轨先由本程序解码，再转换。",
+                            "转换需要 ffmpeg。请安装 ffmpeg，或设置环境变量 FFMPEG。",
+                        ],
+                    ),
+                    (
+                        "队列与睡眠",
+                        &[
+                            "右键曲目可「加入队列」或「下一首播放」。",
+                            "「队列」页只在本次运行有效。",
+                            "睡眠定时可在 15、30、45、60、90 分钟后暂停，或在本曲结束后暂停。",
+                        ],
                     ),
                     (
                         "输出与格式",
-                        "设置里的输出设备会被记住；选择留空时跟随系统默认，保存的设备重新出现时会自动切回。蓝牙音箱只用共享模式。「优先 WASAPI 独占（按文件采样率）」会按文件采样率依次尝试 24-bit、float、32-bit、16-bit 独占，设备不接受时退回共享模式。DoP 把 DSD 封装成带标记的 PCM 经 WASAPI 独占送出；用 SDK 编译的版本还支持 ASIO 原生 1-bit（索尼驱动）。DoP / ASIO 会旁路播放器的 EQ 和软件音量，请用 DAC / 功放的音量。直出（bit-perfect）要求独占且非 DSD，会跳过 EQ、音量和限幅。DSD 两条路径都不可用时解码成 PCM；多声道 DSD / PCM 会下混成立体声。直接支持：MP3、FLAC、WAV、OGG/Opus、M4A/AAC、AIFF、DSF、DFF 与 SACD ISO；WMA、WavPack、APE、TTA、Musepack 等格式用 ffmpeg 转成缓存 WAV，只转一次。支持 CUE 分轨。",
+                        &[
+                            "设置里的输出设备会被记住。留空时跟随系统默认设备。",
+                            "蓝牙音箱只用共享模式。",
+                            "「优先 WASAPI 独占」先按文件采样率打开，设备不接受时退回共享模式。",
+                            "DoP 把立体声 DSD 封装成带标记的 PCM，经 WASAPI 独占送出。用 SDK 编译的版本还可走 ASIO 原生 1-bit。",
+                            "DoP 和 ASIO 会旁路本程序的均衡和软件音量，请用解码器或功放调节音量。",
+                            "直出要求独占且不是 DSD，并跳过均衡、音量和限幅。",
+                            "两条 DSD 路径都不可用时，DSD 会解码成 PCM。多声道会下混成立体声。",
+                            "可直接播放：MP3、FLAC、WAV、OGG/Opus、M4A/AAC、AIFF、DSF、DFF 和 SACD ISO。",
+                            "WMA、WavPack、APE、TTA、Musepack 等格式会用 ffmpeg 转成缓存 WAV，只转一次。",
+                        ],
                     ),
                     (
-                        "波形与电平",
-                        "波形、声谱和音高/五线谱按 4 秒分页，共用同一条时间轴：一页不动，播放线从左走到右，走完换下一页。1-bit DSD / DoP 的波形由码流密度解调，不做 PCM 解码，按文件缓存；SACD 首次扫描时边扫边显示，双声道电平按播放游标实时解调。直推 DSD 时收起这些图，把高度留给歌词。",
-                    ),
-                    (
-                        "资料库、列表与标签",
-                        "导入文件夹，或把文件/文件夹拖进窗口。标题、艺人、专辑、流派从内嵌标签读取；SACD ISO 同时列出立体声区与多声道区（带标注）。封面从专辑目录或上级目录查找，找不到时在线搜索；缺失封面会在后台重扫。可搜索、加入最爱，右键可从曲库移除（不删文件）。顶栏可打开/保存 M3U、M3U8 列表（保存用 UTF-8，也读取旧版 ANSI M3U），或把列表拖进窗口。顶栏打开或拖入 CUE 会列出分轨；没有自动分轨的单镜像专辑会自动读取同目录 CUE。CUE 分轨可加入队列、下一首播放，也可整专辑加入/取消最爱。Windows 的资料库、设置和会话在 %APPDATA%\\HiFiPlayer，macOS 在 ~/Library/Application Support/HiFiPlayer；library.json 保留两份备份，session.json 记住上次曲目和位置（不自动播放）。「设置 → 资料库」里的「导入曲库…」可直接合并旧 library.json / .bak / 恢复文件里的曲目和导入文件夹，不重新扫描；清空或载入失败时旧曲库会保留为 library.recovery-*.json，读不出的文件保留为 library.failed-*.json。另有最多三份每日自动完整备份 library.autobackup-*.json（24 小时内最多一份），可用「导入曲库…」直接恢复。",
-                    ),
-                    (
-                        "拾韵 · 人声分离",
-                        "右侧「拾韵」页点「分离当前曲目」，Demucs 在后台运行；命令、模型和路径可在同页修改。检测不到本地环境时，点「安装 / 修复分离环境」会在应用数据目录建立 venv 并安装 Demucs 与 PyTorch（可选 CUDA）。模型：htdemucs（默认）、htdemucs_ft、htdemucs_6s、mdx_extra、mdx_extra_q。Windows 检测到 CUDA 会自动用 GPU，macOS 仅 CPU。完成后可在同一播放位置切换原曲 / 人声 / 伴奏；波形、声谱和音高/五线谱跟随当前音源，所以人声视图没有伴奏。长音频（CUE / SACD ISO）只分离当前曲目；DSD 会先转 44.1 kHz PCM。勾选「人声含原曲高频」会把分频点（12 dB/oct 高通，默认 8 kHz）以上的原曲按混合量（默认 100%）叠加到人声轨，找回气声和海豚音谐波，但伴奏高频也会回来；改分频点或混合量后点「重新混合」即可，不用重跑 Demucs。「导出人声…」复制成「曲名 - vocals.wav」；「打开缓存目录」可查看分离结果（每轨约两份 WAV）。同名文件选项还会查找「曲名.vocals.wav」。人声视图播放缓存 WAV，直出 DSD / bit-perfect 不适用。",
-                    ),
-                    (
-                        "音高提取",
-                        "「拾韵 → 音高提取」。分析窗 20–80 ms：越短越跟得上装饰音与滑音，越长越稳（适合低沉男声）；浊音置信度决定曲线在哪里断开，气声多的录音可适当调高；平滑为 3 点中值滤波；Hann 窗减少帧边缘效应；八度折叠把疑似 ×2 / ÷2 的误判折回正确音区；判据帧（1–9）决定跳变比较的上下文宽度；跳变阈限（2–48 半音）在上下文中值外触发纠正，调小更积极去跳变，调大保留快速滑音。男声 / 女声 / 童声 / 美声 / 戏曲 / 宽域预设一键配置范围、分析窗、置信度与五线谱显示范围，匹配的预设保持高亮；宽域为 50–4000 Hz，兼顾正常男女声区与超高海豚音，跳变阈限自动放宽到 36 半音。播放头处的读数显示 Hz、最近音名和音分。",
-                    ),
-                    (
-                        "歌词",
-                        "歌词随播放逐行高亮；带逐词时间戳的增强型 LRC 会逐词高亮。自动模式并行查询本地 LRC、LRCLIB、网易云音乐、QQ 音乐、酷狗、酷我、lyrics.ovh，优先采用带时间戳的结果；右键歌词可手动指定来源。查询成功会保存到音频同目录成为本地 LRC（普通文件「曲名.lrc」，CUE / SACD ISO 按轨编号），下次优先读取。找不到歌词时，歌词区显示当前输出采样率。每首可单独调整时间轴：±0.5 秒按钮（右键 ±0.1 秒）和归零；A−/A+ 调整字号（12–36）。所有歌词行在设置基础上整体大一号；当前行比其他行大两号，带逐词时间戳时当前词再比其他词大两号。去掉逐词时间戳后，英文等拉丁单词之间会补回空格。",
-                    ),
-                    (
-                        "可视化",
-                        "关歌词时，中间面板显示所选视图：声谱、音高或五线谱。声谱和音高与波形共用 4 秒分页时间轴；五线谱模式会去掉波形，把波形高度让给固定谱表。点击或拖动时间图可跳转。频谱条带 dB 刻度并与图对齐。声谱和频谱默认按采样率显示到奈奎斯特（96 kHz 到 48 kHz，192 kHz 到 96 kHz）。「声谱」下的频率范围可选自动、20 / 24 / 48 / 96 kHz；手动上限同时作用于声谱和频谱，刻度跟着变，且不会超过曲目本身的奈奎斯特。视图选择和音高下限/上限都在「拾韵 → 可视化」；F0 范围是搜索范围和音高图纵轴，五线谱则使用所选音域预设自己的显示范围。直推 DSD 时这些图会收起，空间留给歌词。",
+                        "波形、声谱与频谱",
+                        &[
+                            "关闭歌词时，中间显示声谱、音高或五线谱。",
+                            "声谱和音高与波形共用同一段时间窗口。",
+                            "五线谱模式会去掉波形行，把高度让给谱表。",
+                            "声谱和频谱默认显示到文件的奈奎斯特频率：96 kHz 曲目到 48 kHz，192 kHz 曲目到 96 kHz。",
+                            "「声谱」下的频率范围可选自动，或 20 / 24 / 48 / 96 kHz。手动上限同时裁切两张图，且不会超过文件本身的奈奎斯特频率。",
+                            "直推 DSD 时收起这些图，把空间留给歌词。",
+                            "1-bit DSD 的波形由码流密度画出，并按文件缓存。",
+                        ],
                     ),
                     (
                         "五线谱音高带",
-                        "五线谱把人声基频按绝对音高（A4 = 440 Hz）随时间的分布画在高音或低音谱表上：没有符干、小节线、休止符和节奏——它是音高带，不是乐谱，适合单声部人声或独奏。音高量化到最近半音；新音高要连续保持 3 帧才切换，避免颤音跨过半音边界时来回抖；有调性时，调号里的升降音画在每行谱号后面，谱上不再逐个重复；只有临时变化的音才标升降号或还原号。没有调性时，黑键仍按升号标出。勾选「音名」后，每个确定的音都会显示完整音名（含升降号，如 C#4、Bb4），左侧线位音名改为相应的高音或低音谱号；不勾选时只给临时升降音加记号。「颤音」下拉可选关、颤音、较强、强、很强。颤音用 9 帧中值，较强用 15 帧平均，再往上窗口逐步加长。档次越高横线越稳，真实换音稍晚。已经保存的曲谱会按当前档次重画，写进文件需要再保存一次。叠一条原始 F0 曲线，可看颤音、滑音和音准。谱线位置按所选音域预设固定（男声 E2–E5、女声 E3–F6、童声 A3–D6、美声 C3–F6、戏曲 G2–D6；宽域 50–4000 Hz）：所选谱号的五条主线（高音 E4–F5、低音 G2–A3）是加粗实线，主线以外的每个线位都画虚线并标出音名（C4、A3、C6……），所以超出谱表的音也有准确的参照。五线谱模式下不显示波形，把波形高度让给谱表，时间标签移到谱表上方。播放头读数给出精确的 Hz / 音名 / 音分；勾选「唱名」后音符标签改用数字唱名（1–7，必要时带 #），右上角显示估计调式——大调为 1=X、小调为 6=X，调式由已播放页面的音高类别统计累积估计，短片段或转调的歌曲可能不够可靠；可在五线谱选项下的「调性」下拉里手动指定主音并勾选「小调」纠正，选择「自动」恢复估计；在拾韵切到人声轨分析最干净。手动调性按曲目保存。点「保存曲谱」会分析整首，把音高、音符和调性写到音频旁边（普通文件「曲名.score.json」，CUE / SACD 按轨编号）；下次打开自动读回。读回后点谱上的音，可用降半音、升半音或恢复原音来校准，改动会写回文件。点「导出五线谱」会把这份曲谱画成白底黑字的音高带。每一行是一段连续的 5 到 20 秒，谱号和调号直接写在谱线上，时间刻度在谱线下方，每一秒一格。行高默认是原来的四分之一，可在 50 到 400 之间分档调整，100 为默认，400 为原来的高度。音名和唱名的字号可调，范围 5 到 20：每行 5 秒默认 12，更长的行默认 14。时间刻度的字号单独可调，同一范围：每行 5 秒默认 10，更长的行默认 12。行高 200 时五线和上下虚线保持现在的粗细，更矮的行按比例变细。导出页上可以关掉音名或唱名，也可以两个都不显示。五条实线的上方和下方虚线用「上加线」「下加线」分开选 0 到 4，播放和导出一致。文件写在音频旁边（普通文件「曲名.score.html」），并用浏览器打开。",
+                        &[
+                            "五线谱把人声基频按绝对音高随时间画出来。它是音高带，不是带节奏的乐谱。",
+                            "适合单声部人声或独奏。在拾韵里切到人声轨，结果最干净。",
+                            "音高量化到最近的半音。新音高要连续保持 3 帧才切换。",
+                            "有调性时，调号写在谱号后面。只有调外的音才标升降号。",
+                            "「音名」显示每个确定音的完整音名。「唱名」改用数字 1–7，并显示 1=X 或 6=X。",
+                            "估计调性不对时，在「调性」里指定主音并勾选「小调」。选「自动」恢复估计。手动调性按曲目保存。",
+                            "「颤音」可选关、颤音、较强、强、很强。档次越高，横线越稳，真实换音稍晚。",
+                            "「上加线」「下加线」可分别选择 0 到 4 条。",
+                            "右键五线谱可单独窗口显示。高度保持不变，宽度先到屏幕的 75%，之后可以调整宽高。",
+                            "在五线谱上拖出选区后，右键可删除该区域的音高曲线、只显示选中区域，或清除选区。",
+                        ],
                     ),
                     (
-                        "网络 / UPnP 与 Chromecast",
-                        "「网络 / UPnP」页扫描可发现 UPnP MediaRenderer 和 Chromecast，也可浏览 UPnP 媒体服务器。本机普通音频可以推送到渲染器：播放器临时提供这首文件，并把暂停、继续、停止和跳转发给对方。DSD / SACD 仍在本机播放；对方要求设备认证时改在本机播放。音量条仍控制本机音量。",
+                        "保存与导出曲谱",
+                        &[
+                            "「保存曲谱」分析整首，把音高、音符和调性写到音频旁边。",
+                            "下次打开会读回这份曲谱。点某个音，可降半音、升半音或恢复原音。",
+                            "「导出五线谱」在音频旁边写出白底黑字的页面，并用浏览器打开。",
+                            "导出的每一行是 5 到 20 秒。行高、音名字号和时间刻度字号都可以调。",
+                            "导出页可以不显示音名、不显示唱名，或两个都不显示。",
+                        ],
                     ),
                     (
-                        "收听配置、主题与数据",
-                        "设置里可保存收听配置（音量、均衡、输出设备、独占、DSD 方式；不含曲目），最多 24 个；点名称即应用，之后改动设置会取消高亮。主题在设置里；中英文切换在右侧标签行的「帮助」旁边。engine.log 超过 8 MiB 自动轮转，panic.log 保留在应用数据目录；library.json 带 .bak / .bak2 两份备份；session.json、Demucs venv、人声分离缓存和 UPnP 缓存也都在这个目录。",
+                        "音高提取",
+                        &[
+                            "「拾韵 → 音高提取」可调分析窗、浊音置信度、平滑和八度纠正。",
+                            "男声、女声、童声、美声、戏曲、宽域预设会同时设好搜索范围和五线谱显示范围。",
+                            "宽域为 50–4000 Hz，包含很高的海豚音。",
+                            "播放头读数显示 Hz、最近音名和音分。",
+                        ],
+                    ),
+                    (
+                        "拾韵 · 人声分离",
+                        &[
+                            "在「拾韵」页点「分离当前曲目」，Demucs 在后台运行。",
+                            "没有本地环境时，「安装 / 修复分离环境」会在应用数据目录建立 venv，并安装 Demucs 和 PyTorch。",
+                            "模型：htdemucs、htdemucs_ft、htdemucs_6s、mdx_extra、mdx_extra_q。",
+                            "分离完成后，可在同一播放位置切换原曲、人声、伴奏。",
+                            "CUE 或 SACD 长文件只分离当前曲目。DSD 会先转成 44.1 kHz PCM。",
+                            "「人声含原曲高频」把分频点以上的原曲叠回人声。改分频点或混合量后点「重新混合」，不用重跑 Demucs。",
+                            "「导出人声」复制为「曲名 - vocals.wav」。",
+                        ],
+                    ),
+                    (
+                        "歌词",
+                        &[
+                            "带时间的歌词逐行高亮。带逐词时间的增强 LRC 会高亮当前词。",
+                            "自动模式会查本地 LRC、LRCLIB、网易云、QQ 音乐、酷狗、酷我和 lyrics.ovh。",
+                            "右键歌词可指定来源。查找成功后会在音频旁边保存为 LRC。",
+                            "找不到歌词时，歌词区显示当前输出采样率。",
+                            "±0.5 秒调整时间轴，右键这两个按钮则是 ±0.1 秒。A− / A+ 把字号调到 12–36。",
+                        ],
+                    ),
+                    (
+                        "网络、配置与数据",
+                        &[
+                            "「网络 / UPnP」扫描 UPnP 渲染器和 Chromecast，也可浏览 UPnP 媒体服务器。",
+                            "本机普通音频可以推送。DSD 和 SACD 留在本机播放。对方要求认证时，改在本机播放。",
+                            "设置里最多可保存 24 个收听配置：音量、均衡、输出设备、独占和 DSD 方式。",
+                            "主题在设置里。中英文切换在「帮助」旁边。",
+                            "Windows 数据仍在 %APPDATA%\\HiFiPlayer。macOS 数据仍在 ~/Library/Application Support/HiFiPlayer。",
+                            "「设置 → 资料库」里的「导入曲库」可合并旧的 library.json、备份或恢复文件，不必重新扫描。",
+                        ],
                     ),
                 ]
             };
-            for (title, body) in sections {
+            for (title, items) in sections {
                 ui.label(
                     egui::RichText::new(*title)
                         .color(theme::TEXT_BRIGHT())
                         .strong()
                         .size(theme::palette().heading_pt),
                 );
-                ui.label(
-                    egui::RichText::new(*body)
-                        .color(theme::TEXT_DIM())
-                        .size(theme::palette().body_pt - 1.0),
-                );
+                ui.add_space(2.0);
+                for item in *items {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("·")
+                                .color(theme::ACCENT())
+                                .size(theme::palette().body_pt),
+                        );
+                        ui.label(
+                            egui::RichText::new(*item)
+                                .color(theme::TEXT_DIM())
+                                .size(theme::palette().body_pt - 1.0),
+                        );
+                    });
+                }
                 ui.add_space(10.0);
             }
         });
-    }    pub fn new(engine: PlaybackEngine, font_name: Option<String>) -> Self {
+    }
+
+    pub fn new(engine: PlaybackEngine, font_name: Option<String>) -> Self {
+
         let saved = persist::load();
         let lang = saved
             .as_ref()
@@ -741,6 +1049,7 @@ impl HiFiApp {
             staff_max_hz = f0_max_hz;
         }
         engine.send(EngineCommand::SetPitch(pitch_params));
+        engine.send(EngineCommand::SetViewSecs(4.0));
         // One-shot CUDA probe for the Shiyun tab; torch import takes a few
         // seconds, so it must never run on the UI thread.
         let (gpu_tx, gpu_rx) = mpsc::channel::<bool>();
@@ -929,6 +1238,7 @@ impl HiFiApp {
         let mut folder_reveal_frames = 0_u8;
         let mut scroll_track_frames = 0_u8;
         let resume_pending = None;
+        let mut lib_tree_sel = None;
         if let Some(ref path) = last_track_path {
             if let Some((idx, track)) = library
                 .tracks
@@ -944,6 +1254,7 @@ impl HiFiApp {
                     folder_reveal = Some(folder.clone());
                     scroll_lib_to_folder = true;
                     folder_reveal_frames = 12;
+                    lib_tree_sel = Some(folder.clone());
                     lib_filter = LibFilter::Folder(folder);
                 }
             }
@@ -955,6 +1266,19 @@ impl HiFiApp {
             dsp,
             query: String::new(),
             selected,
+            marked: BTreeSet::new(),
+            mark_anchor: None,
+            cue_marked: BTreeSet::new(),
+            cue_mark_anchor: None,
+            convert_open: false,
+            convert_jobs: Vec::new(),
+            convert_format: crate::transcode::ConvertFormat::Flac,
+            convert_rate: 0,
+            convert_channels: 0,
+            convert_bits: 24,
+            convert_bitrate: 320,
+            convert_dir: None,
+            convert_rx: None,
             last_snap_path: None,
             prev_gapless_armed: false,
             shuffle: false,
@@ -1003,6 +1327,19 @@ impl HiFiApp {
             score_status: String::new(),
             transport_row_w: 0.0,
             modes_row_w: 0.0,
+            page_play: None,
+            page_play_pending: false,
+            view_secs: 4.0,
+            view_start: None,
+            view_follow: true,
+            viz_sel: None,
+            viz_drag_from: None,
+            staff_popout: false,
+            staff_popout_place: false,
+            staff_popout_w: 960.0,
+            staff_popout_h: 180.0,
+            staff_view_h: 160.0,
+            pitch_cuts: Vec::new(),
             pitch_params,
             separator,
             sep_job: None,
@@ -1085,6 +1422,9 @@ impl HiFiApp {
             search_blob_gen: u64::MAX,
             folder_tree_view: Vec::new(),
             folder_tree_gen: u64::MAX,
+            lib_tree_sel,
+            library_hover: false,
+            library_nav: None,
             probe_cursor: 0,
             lyrics: LyricsDoc::default(),
             lyrics_key: None,
@@ -1154,6 +1494,20 @@ impl HiFiApp {
         } else if let Some(s) = self.selected.as_mut() {
             if *s > idx {
                 *s -= 1;
+            }
+        }
+        self.marked = self
+            .marked
+            .iter()
+            .copied()
+            .filter(|&i| i != idx)
+            .map(|i| if i > idx { i - 1 } else { i })
+            .collect();
+        if let Some(anchor) = self.mark_anchor.as_mut() {
+            if *anchor == idx {
+                self.mark_anchor = None;
+            } else if *anchor > idx {
+                *anchor -= 1;
             }
         }
         self.invalidate_list_view();
@@ -1346,6 +1700,379 @@ impl HiFiApp {
             .map(|p| p.to_string_lossy().into_owned());
         if let Err(e) = persist::save_session(path.as_deref(), self.last_position_secs) {
             eprintln!("session save failed: {e:#}");
+        }
+    }
+
+    fn google_search(&mut self, title: &str, artist: &str) {
+        let query = crate::transcode::search_query(title, artist);
+        if query.is_empty() {
+            self.status_line = self.tr().t("google_empty");
+            return;
+        }
+        let url = crate::transcode::google_search_url(title, artist);
+        Self::open_path_in_os(Path::new(&url));
+        self.status_line = self.tr().tf("google_opened", query);
+    }
+
+    fn mark_click(
+        marked: &mut BTreeSet<usize>,
+        anchor: &mut Option<usize>,
+        order: &[usize],
+        idx: usize,
+        ctrl: bool,
+        shift: bool,
+    ) -> bool {
+        if shift {
+            let from = anchor.unwrap_or(idx);
+            let a = order.iter().position(|&i| i == from).unwrap_or(0);
+            let b = order.iter().position(|&i| i == idx).unwrap_or(a);
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            if !ctrl {
+                marked.clear();
+            }
+            marked.extend(order[lo..=hi].iter().copied());
+            *anchor = Some(from);
+            return false;
+        }
+        if ctrl {
+            if !marked.remove(&idx) {
+                marked.insert(idx);
+            }
+            *anchor = Some(idx);
+            return false;
+        }
+        marked.clear();
+        marked.insert(idx);
+        *anchor = Some(idx);
+        true
+    }
+
+    fn convert_sources_for_marks(&self) -> Vec<crate::transcode::ConvertSource> {
+        let mut ids: Vec<usize> = self.marked.iter().copied().collect();
+        if ids.is_empty() {
+            if let Some(idx) = self.selected {
+                ids.push(idx);
+            }
+        }
+        ids.into_iter()
+            .filter_map(|idx| self.library.tracks.get(idx))
+            .map(|track| crate::transcode::ConvertSource {
+                path: track.path.clone(),
+                start_secs: None,
+                end_secs: None,
+                artist: track.artist.clone(),
+                title: track.title.clone(),
+                sample_rate_hz: track.sample_rate_hz,
+            })
+            .collect()
+    }
+
+    /// Every library track in `folder` and its subfolders.
+    fn convert_sources_for_folder(&self, folder: &Path) -> Vec<crate::transcode::ConvertSource> {
+        self.library
+            .tracks
+            .iter()
+            .filter(|track| {
+                let track_folder = Path::new(&track.folder);
+                crate::library::folder_contains(track_folder, folder)
+            })
+            .map(|track| crate::transcode::ConvertSource {
+                path: track.path.clone(),
+                start_secs: None,
+                end_secs: None,
+                artist: track.search_artist(),
+                title: track.title.clone(),
+                sample_rate_hz: track.sample_rate_hz,
+            })
+            .collect()
+    }
+
+    fn convert_sources_for_cue(&self) -> Vec<crate::transcode::ConvertSource> {
+        let Some(sheet) = self.cue.as_ref() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<usize> = self.cue_marked.iter().copied().collect();
+        if ids.is_empty() {
+            if let Some(idx) = self.cue_index {
+                ids.push(idx);
+            }
+        }
+        ids.into_iter()
+            .filter_map(|idx| sheet.tracks.get(idx))
+            .map(|track| {
+                let artist = if track.performer.trim().is_empty() {
+                    sheet.performer.clone()
+                } else {
+                    track.performer.clone()
+                };
+                crate::transcode::ConvertSource {
+                    path: track.audio.clone(),
+                    start_secs: Some(track.start_secs),
+                    end_secs: track.end_secs,
+                    artist,
+                    title: track.title.clone(),
+                    sample_rate_hz: 0,
+                }
+            })
+            .collect()
+    }
+
+    fn open_convert_dialog(&mut self, jobs: Vec<crate::transcode::ConvertSource>) {
+        if jobs.is_empty() {
+            self.status_line = self.tr().t("convert_none");
+            return;
+        }
+        if self.convert_dir.is_none() {
+            self.convert_dir = jobs.first().and_then(|job| {
+                let path = crate::engine::dsd::parse_sacd_path(&job.path)
+                    .map(|(iso, _, _)| iso)
+                    .unwrap_or_else(|| job.path.clone());
+                path.parent().map(|p| p.to_path_buf())
+            });
+        }
+        self.convert_jobs = jobs;
+        self.convert_open = true;
+    }
+
+    fn start_convert(&mut self) {
+        if self.convert_rx.is_some() {
+            return;
+        }
+        let Some(dir) = self.convert_dir.clone() else {
+            self.status_line = self.tr().t("convert_need_folder");
+            return;
+        };
+        let Some(ffmpeg) = crate::transcode::find_ffmpeg() else {
+            self.status_line = self.tr().t("convert_need_ffmpeg");
+            return;
+        };
+        let jobs = self.convert_jobs.clone();
+        if jobs.is_empty() {
+            self.status_line = self.tr().t("convert_none");
+            return;
+        }
+        let spec = crate::transcode::ConvertSpec {
+            format: self.convert_format,
+            sample_rate: (self.convert_rate > 0).then_some(self.convert_rate),
+            channels: (self.convert_channels > 0).then_some(self.convert_channels),
+            bit_depth: self.convert_bits,
+            bitrate_kbps: self.convert_bitrate,
+        };
+        let (tx, rx) = mpsc::channel();
+        self.convert_rx = Some(rx);
+        self.convert_open = false;
+        std::thread::spawn(move || {
+            let total = jobs.len();
+            let mut ok = 0usize;
+            let mut failed = 0usize;
+            let mut error = String::new();
+            for (i, job) in jobs.iter().enumerate() {
+                let _ = tx.send(ConvertMsg::Progress {
+                    done: i,
+                    total,
+                    title: job.title.clone(),
+                });
+                let stem = crate::transcode::output_stem(&job.artist, &job.title);
+                let dest = crate::transcode::unique_output_path(&dir, &stem, spec.format.ext());
+                match crate::transcode::convert_source(&ffmpeg, job, &spec, &dest) {
+                    Ok(()) => ok += 1,
+                    Err(err) => {
+                        failed += 1;
+                        if error.is_empty() {
+                            error = err;
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(ConvertMsg::Finished {
+                ok,
+                failed,
+                dir,
+                error,
+            });
+        });
+    }
+
+    fn poll_convert(&mut self) {
+        let Some(rx) = self.convert_rx.take() else {
+            return;
+        };
+        loop {
+            match rx.try_recv() {
+                Ok(ConvertMsg::Progress { done, total, title }) => {
+                    self.status_line = self
+                        .tr()
+                        .t("convert_busy")
+                        .replace("{0}", &(done + 1).to_string())
+                        .replace("{1}", &total.to_string())
+                        .replace("{2}", &title);
+                    self.convert_rx = Some(rx);
+                    return;
+                }
+                Ok(ConvertMsg::Finished {
+                    ok,
+                    failed,
+                    dir,
+                    error,
+                }) => {
+                    self.status_line = if failed == 0 {
+                        self.tr().tf2("convert_done", ok, dir.display())
+                    } else {
+                        self.tr()
+                            .tf2("convert_partial", ok, failed)
+                            .replace("{2}", &error)
+                    };
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.convert_rx = Some(rx);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn convert_window(&mut self, ctx: &egui::Context) {
+        if !self.convert_open {
+            return;
+        }
+        let tr = self.tr();
+        let mut open = true;
+        let mut start = false;
+        let mut pick = false;
+        egui::Window::new(tr.t("convert_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(tr.tf("convert_count", self.convert_jobs.len()));
+                ui.add_space(6.0);
+                egui::ComboBox::from_label(tr.t("convert_format"))
+                    .selected_text(match self.convert_format {
+                        crate::transcode::ConvertFormat::Flac => "FLAC",
+                        crate::transcode::ConvertFormat::Wav => "WAV",
+                        crate::transcode::ConvertFormat::Mp3 => "MP3",
+                        crate::transcode::ConvertFormat::M4a => "M4A",
+                        crate::transcode::ConvertFormat::Ogg => "OGG",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.convert_format,
+                            crate::transcode::ConvertFormat::Flac,
+                            "FLAC",
+                        );
+                        ui.selectable_value(
+                            &mut self.convert_format,
+                            crate::transcode::ConvertFormat::Wav,
+                            "WAV",
+                        );
+                        ui.selectable_value(
+                            &mut self.convert_format,
+                            crate::transcode::ConvertFormat::Mp3,
+                            "MP3",
+                        );
+                        ui.selectable_value(
+                            &mut self.convert_format,
+                            crate::transcode::ConvertFormat::M4a,
+                            "M4A",
+                        );
+                        ui.selectable_value(
+                            &mut self.convert_format,
+                            crate::transcode::ConvertFormat::Ogg,
+                            "OGG",
+                        );
+                    });
+                let rate_label = if self.convert_rate == 0 {
+                    tr.t("convert_keep")
+                } else {
+                    format!("{} Hz", self.convert_rate)
+                };
+                egui::ComboBox::from_label(tr.t("convert_rate"))
+                    .selected_text(rate_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.convert_rate, 0, tr.t("convert_keep"));
+                        for rate in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
+                            ui.selectable_value(
+                                &mut self.convert_rate,
+                                rate,
+                                format!("{rate} Hz"),
+                            );
+                        }
+                    });
+                let ch_label = match self.convert_channels {
+                    1 => tr.t("convert_mono"),
+                    2 => tr.t("convert_stereo"),
+                    _ => tr.t("convert_keep"),
+                };
+                egui::ComboBox::from_label(tr.t("convert_channels"))
+                    .selected_text(ch_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.convert_channels, 0, tr.t("convert_keep"));
+                        ui.selectable_value(&mut self.convert_channels, 1, tr.t("convert_mono"));
+                        ui.selectable_value(&mut self.convert_channels, 2, tr.t("convert_stereo"));
+                    });
+                if self.convert_format.lossy() {
+                    egui::ComboBox::from_label(tr.t("convert_bitrate"))
+                        .selected_text(format!("{} kbps", self.convert_bitrate))
+                        .show_ui(ui, |ui| {
+                            for rate in [128, 192, 256, 320] {
+                                ui.selectable_value(
+                                    &mut self.convert_bitrate,
+                                    rate,
+                                    format!("{rate} kbps"),
+                                );
+                            }
+                        });
+                } else {
+                    egui::ComboBox::from_label(tr.t("convert_bits"))
+                        .selected_text(format!("{} bit", self.convert_bits))
+                        .show_ui(ui, |ui| {
+                            for bits in [16, 24, 32] {
+                                if bits == 32 && self.convert_format == crate::transcode::ConvertFormat::Flac
+                                {
+                                    continue;
+                                }
+                                ui.selectable_value(
+                                    &mut self.convert_bits,
+                                    bits,
+                                    format!("{bits} bit"),
+                                );
+                            }
+                        });
+                    if self.convert_format == crate::transcode::ConvertFormat::Flac
+                        && self.convert_bits == 32
+                    {
+                        self.convert_bits = 24;
+                    }
+                }
+                ui.add_space(4.0);
+                let folder = self
+                    .convert_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| tr.t("convert_need_folder"));
+                ui.label(folder);
+                ui.horizontal(|ui| {
+                    if ui.button(tr.t("convert_folder")).clicked() {
+                        pick = true;
+                    }
+                    if ui.button(tr.t("convert_start")).clicked() {
+                        start = true;
+                    }
+                });
+            });
+        if !open {
+            self.convert_open = false;
+        }
+        if pick {
+            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                self.convert_dir = Some(dir);
+            }
+        }
+        if start {
+            self.start_convert();
         }
     }
 
@@ -1856,6 +2583,9 @@ impl HiFiApp {
     }
 
     fn play_index(&mut self, idx: usize) {
+        if !self.page_play_pending {
+            self.clear_page_play();
+        }
         // A single-file album may ship a sidecar .cue instead of per-track
         // files. Treat that image as the CUE playlist, not one long track.
         if let Some(t) = self.library.tracks.get(idx).cloned() {
@@ -1937,6 +2667,9 @@ impl HiFiApp {
     }
 
     fn play_cue(&mut self, index: usize) {
+        if !self.page_play_pending {
+            self.clear_page_play();
+        }
         let Some(sheet) = self.cue.clone() else {
             return;
         };
@@ -2055,6 +2788,8 @@ impl HiFiApp {
                     .collect();
                 self.cue = Some(sheet);
                 self.cue_index = None;
+                self.cue_marked.clear();
+                self.cue_mark_anchor = None;
                 self.cue_seek = None;
                 self.lib_filter = LibFilter::Cue { name: name.clone() };
                 self.right_tab = RightTab::Playlist;
@@ -2257,6 +2992,12 @@ impl HiFiApp {
         let mut sheet_rating_set: Option<u8> = None;
         let mut queue_action: Option<(usize, bool)> = None;
         let mut sheet_fav_toggle: Option<bool> = None;
+        let mut google_query: Option<(String, String)> = None;
+        let mut convert_cue = false;
+        let google_track = tr.t("google_track");
+        let google_album = tr.t("google_album");
+        let convert_menu = tr.t("convert_menu");
+        let cue_order: Vec<usize> = (0..sheet.tracks.len()).collect();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, row_h, sheet.tracks.len(), |ui, range| {
@@ -2276,7 +3017,7 @@ impl HiFiApp {
                         Some(end) => format_time((end - track.start_secs).max(0.0)),
                         None => "—:—".into(),
                     };
-                    let selected = self.cue_index == Some(i);
+                    let selected = self.cue_index == Some(i) || self.cue_marked.contains(&i);
                     let row_id = ui.id().with(("cue_row", i));
                     let (row_rect, _) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), row_h),
@@ -2310,6 +3051,34 @@ impl HiFiApp {
                         }
                         if ui.button(&album_fav_clear).clicked() {
                             sheet_fav_toggle = Some(false);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button(&google_track).clicked() {
+                            let search_artist = if track.performer.trim().is_empty() {
+                                sheet.performer.clone()
+                            } else {
+                                track.performer.clone()
+                            };
+                            google_query = Some((title.clone(), search_artist));
+                            ui.close_menu();
+                        }
+                        if ui.button(&google_album).clicked() {
+                            let album = if sheet.album.trim().is_empty() {
+                                sheet.name.clone()
+                            } else {
+                                sheet.album.clone()
+                            };
+                            let album_artist = if sheet.performer.trim().is_empty() {
+                                track.performer.clone()
+                            } else {
+                                sheet.performer.clone()
+                            };
+                            google_query = Some((album, album_artist));
+                            ui.close_menu();
+                        }
+                        if ui.button(&convert_menu).clicked() {
+                            convert_cue = true;
                             ui.close_menu();
                         }
                     });
@@ -2428,7 +3197,23 @@ impl HiFiApp {
                         .interact_pointer_pos()
                         .map(|p| star_rect.contains(p))
                         .unwrap_or(false);
+                    if row_resp.secondary_clicked() && !self.cue_marked.contains(&i) {
+                        self.cue_marked.clear();
+                        self.cue_marked.insert(i);
+                        self.cue_mark_anchor = Some(i);
+                    }
                     if row_resp.clicked() && !star_clicked && !click_on_stars {
+                        let mods = ui.input(|input| input.modifiers);
+                        Self::mark_click(
+                            &mut self.cue_marked,
+                            &mut self.cue_mark_anchor,
+                            &cue_order,
+                            i,
+                            mods.ctrl || mods.command,
+                            mods.shift,
+                        );
+                    }
+                    if row_resp.double_clicked() && !star_clicked && !click_on_stars {
                         play = Some(i);
                     }
                     if row_resp.hovered() || row_resp.contains_pointer() {
@@ -2457,6 +3242,13 @@ impl HiFiApp {
         }
         if let Some((i, front)) = queue_action {
             self.enqueue_cue(i, front);
+        }
+        if let Some((title, artist)) = google_query {
+            self.google_search(&title, &artist);
+        }
+        if convert_cue {
+            let jobs = self.convert_sources_for_cue();
+            self.open_convert_dialog(jobs);
         }
         if let Some(add) = sheet_fav_toggle {
             let stars = if add { 5 } else { 0 };
@@ -3761,9 +4553,413 @@ impl HiFiApp {
         if snap.path.is_none() {
             return;
         }
+        self.clear_page_play();
         let dur = snap.duration_secs.max(0.0);
         let pos = (snap.position_secs + delta_secs).clamp(0.0, (dur - 0.05).max(0.0));
         self.engine.send(EngineCommand::Seek(pos));
+    }
+
+    /// Move to the previous (`dir < 0`) or next (`dir > 0`) displayed page.
+    fn seek_page(&mut self, dir: i32) {
+        let snap = self.engine.snapshot();
+        if snap.path.is_none() {
+            return;
+        }
+        self.clear_page_play();
+        let (start, _) = self.visible_page(&snap);
+        let span = self.view_secs.max(0.5);
+        let dur = snap.duration_secs.max(0.0);
+        let target = if dir < 0 {
+            (start - span).max(0.0)
+        } else {
+            (start + span).min((dur - span).max(0.0))
+        };
+        self.view_start = Some(target);
+        self.view_follow = true;
+        self.engine.send(EngineCommand::SetView {
+            start: Some(target),
+            secs: span,
+        });
+        self.engine.send(EngineCommand::Seek(target.min((dur - 0.05).max(0.0))));
+    }
+
+    fn clear_page_play(&mut self) {
+        self.page_play = None;
+        self.page_play_pending = false;
+    }
+
+    /// The page drawn for the current playhead, matching the engine page grid.
+    fn visible_page(&self, snap: &crate::engine::player::PlayerSnapshot) -> (f64, f64) {
+        if snap.live_window_secs > 0.05 {
+            let start = snap.live_window_start.max(0.0);
+            return (start, start + snap.live_window_secs);
+        }
+        let pos = snap.position_secs.max(0.0);
+        let span = self.view_secs.max(0.5);
+        let start = if pos <= 0.0 {
+            0.0
+        } else {
+            (pos / span).floor() * span
+        };
+        let end = (start + span).min(snap.duration_secs.max(start + 0.05));
+        (start, end)
+    }
+
+    fn begin_range_play(&mut self, snap: &crate::engine::player::PlayerSnapshot, mut start: f64, mut end: f64) {
+        if let Some(track) = self.current_cue_track(snap.path.as_deref()) {
+            let cue_end = track.end_secs.unwrap_or(snap.duration_secs);
+            start = start.max(track.start_secs);
+            end = end.min(cue_end.max(start + 0.05));
+        }
+        if end <= start {
+            return;
+        }
+        let stop_at = if end - start > 0.08 {
+            end - 0.04
+        } else {
+            end
+        };
+        self.page_play_pending = false;
+        self.page_play = Some(PagePlay {
+            start,
+            stop_at,
+            from: snap.position_secs,
+            armed: false,
+        });
+        self.advance_armed = false;
+        self.engine.send(EngineCommand::DropPrime);
+        self.engine.send(EngineCommand::Seek(start));
+        if !snap.playing || snap.finished {
+            self.engine.send(EngineCommand::Resume);
+        }
+    }
+
+    fn begin_page_play(&mut self, snap: &crate::engine::player::PlayerSnapshot) {
+        if let Some((a, b)) = self.viz_sel {
+            let start = a.min(b);
+            let end = a.max(b);
+            if end - start >= 0.04 {
+                self.begin_range_play(snap, start, end);
+                return;
+            }
+        }
+        let (start, end) = self.visible_page(snap);
+        self.begin_range_play(snap, start, end);
+    }
+
+    fn send_view(&mut self) {
+        self.engine.send(EngineCommand::SetView {
+            start: self.view_start,
+            secs: self.view_secs.max(0.5),
+        });
+    }
+
+    /// Fit the visible window to the dragged selection.
+    fn fit_view_to_selection(&mut self) {
+        let Some((a, b)) = self.viz_sel else {
+            return;
+        };
+        let snap = self.engine.snapshot();
+        let duration = snap.duration_secs.max(0.0);
+        let mut start = a.min(b).max(0.0);
+        let mut end = a.max(b);
+        if duration > 0.0 {
+            end = end.min(duration);
+            start = start.min(end);
+        }
+        let mut span = (end - start).max(0.05);
+        if span < 0.5 {
+            let mid = (start + end) * 0.5;
+            span = 0.5;
+            start = (mid - span * 0.5).max(0.0);
+            if duration > 0.0 && start + span > duration {
+                start = (duration - span).max(0.0);
+            }
+        }
+        if duration > 0.0 {
+            span = span.min(duration.max(0.5));
+            start = Self::clamp_view_start(start, span, duration);
+        }
+        self.view_secs = span;
+        self.view_start = Some(start);
+        self.view_follow = Self::playhead_in_view(snap.position_secs, start, span);
+        self.send_view();
+    }
+
+    fn clamp_view_start(start: f64, secs: f64, duration: f64) -> f64 {
+        if duration <= secs {
+            0.0
+        } else {
+            start.clamp(0.0, duration - secs)
+        }
+    }
+
+    /// Zoom around `anchor`. If zoom-out is already at the limit, pan so more
+    /// of the track enters from the side under the mouse.
+    fn zoom_view(&mut self, scroll_y: f32, anchor: f64, snap: &crate::engine::player::PlayerSnapshot) {
+        if scroll_y.abs() < f32::EPSILON {
+            return;
+        }
+        let duration = snap.duration_secs.max(0.0);
+        let live = snap.live_window_secs > 0.05;
+        let old_start = if let Some(start) = self.view_start {
+            start
+        } else if live {
+            snap.live_window_start.max(0.0)
+        } else {
+            0.0
+        };
+        let near_end = duration > 0.0
+            && live
+            && snap.live_window_start + snap.live_window_secs >= duration - 0.05;
+        let old_secs = if live && (snap.live_window_secs + 0.1 >= self.view_secs || near_end) {
+            snap.live_window_secs
+        } else {
+            self.view_secs
+        }
+        .clamp(0.5, 3600.0);
+        let zoom_cap = 32.0_f64.max(old_secs);
+        let max_secs = if duration > 0.5 {
+            zoom_cap.min(duration)
+        } else {
+            zoom_cap
+        };
+        let zoom_out = scroll_y < 0.0;
+        if zoom_out && old_secs + 0.01 >= max_secs {
+            let center = old_start + old_secs * 0.5;
+            let step = old_secs * 0.25;
+            let next = if anchor < center {
+                old_start - step
+            } else {
+                old_start + step
+            };
+            let start = Self::clamp_view_start(next, old_secs, duration.max(old_secs));
+            self.view_secs = old_secs.max(0.5);
+            self.view_start = Some(start);
+            self.view_follow = Self::playhead_in_view(snap.position_secs, start, old_secs);
+            self.send_view();
+            return;
+        }
+        let factor = if scroll_y > 0.0 { 1.0 / 1.25 } else { 1.25 };
+        let new_secs = (old_secs * factor).clamp(0.5, max_secs);
+        let frac = ((anchor - old_start) / old_secs.max(0.001)).clamp(0.0, 1.0);
+        let mut new_start = anchor - frac * new_secs;
+        // If one edge hits the track, keep growing from the other side.
+        if new_start < 0.0 {
+            new_start = 0.0;
+        }
+        if duration > 0.0 && new_start + new_secs > duration {
+            new_start = (duration - new_secs).max(0.0);
+        }
+        self.view_secs = new_secs;
+        self.view_start = Some(new_start);
+        self.view_follow = Self::playhead_in_view(snap.position_secs, new_start, new_secs);
+        self.send_view();
+    }
+
+    fn playhead_in_view(pos: f64, start: f64, secs: f64) -> bool {
+        pos + 0.001 >= start && pos < start + secs - 0.001
+    }
+
+    fn follow_view_if_needed(&mut self, snap: &crate::engine::player::PlayerSnapshot) {
+        let Some(start) = self.view_start else {
+            return;
+        };
+        if !snap.playing || snap.duration_secs <= 0.0 {
+            return;
+        }
+        let secs = self.view_secs.max(0.5);
+        let pos = snap.position_secs;
+        if Self::playhead_in_view(pos, start, secs) {
+            self.view_follow = true;
+            return;
+        }
+        if !self.view_follow {
+            return;
+        }
+        let next = Self::clamp_view_start(pos, secs, snap.duration_secs);
+        if (next - start).abs() < 0.001 {
+            return;
+        }
+        self.view_start = Some(next);
+        self.send_view();
+    }
+
+    fn plot_time_at(
+        &self,
+        rect: egui::Rect,
+        inset_l: f32,
+        inset_r: f32,
+        x: f32,
+        live: bool,
+        snap: &crate::engine::player::PlayerSnapshot,
+        dur: f64,
+    ) -> f64 {
+        let frac = ((x - rect.left() - inset_l) / (rect.width() - inset_l - inset_r).max(1.0))
+            .clamp(0.0, 1.0) as f64;
+        if live {
+            snap.live_window_start + frac * snap.live_window_secs
+        } else {
+            frac * dur
+        }
+    }
+
+    fn paint_viz_selection(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        inset_l: f32,
+        inset_r: f32,
+        live: bool,
+        snap: &crate::engine::player::PlayerSnapshot,
+        dur: f64,
+    ) {
+        let Some((a, b)) = self.viz_sel else {
+            return;
+        };
+        let start = a.min(b);
+        let end = a.max(b);
+        let (win_start, win_secs) = if live {
+            (snap.live_window_start, snap.live_window_secs.max(0.001))
+        } else {
+            (0.0, dur.max(0.001))
+        };
+        let win_end = win_start + win_secs;
+        let lo = start.max(win_start);
+        let hi = end.min(win_end);
+        if hi <= lo {
+            return;
+        }
+        let plot_left = rect.left() + inset_l;
+        let plot_w = (rect.width() - inset_l - inset_r).max(1.0);
+        let x0 = plot_left + ((lo - win_start) / win_secs) as f32 * plot_w;
+        let x1 = plot_left + ((hi - win_start) / win_secs) as f32 * plot_w;
+        let sel = egui::Rect::from_min_max(
+            egui::pos2(x0, rect.top() + 1.0),
+            egui::pos2(x1.max(x0 + 1.0), rect.bottom() - 1.0),
+        );
+        ui.painter().rect_filled(
+            sel,
+            0.0,
+            egui::Color32::from_rgba_unmultiplied(80, 160, 255, 48),
+        );
+    }
+
+    /// Click seeks. Drag selects a range. Wheel zooms the visible time.
+    /// Returns the seek time when the gesture was a click.
+    fn handle_viz_pointer(
+        &mut self,
+        ui: &egui::Ui,
+        resp: &egui::Response,
+        rect: egui::Rect,
+        inset_l: f32,
+        inset_r: f32,
+        live: bool,
+        snap: &crate::engine::player::PlayerSnapshot,
+        dur: f64,
+        clear_on_right_click: bool,
+    ) -> Option<f64> {
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            if scroll.abs() > f32::EPSILON {
+                let anchor = resp
+                    .hover_pos()
+                    .map(|pos| self.plot_time_at(rect, inset_l, inset_r, pos.x, live, snap, dur))
+                    .unwrap_or(snap.position_secs);
+                self.zoom_view(scroll, anchor, snap);
+            }
+        }
+        if clear_on_right_click && resp.secondary_clicked() {
+            self.viz_sel = None;
+            self.viz_drag_from = None;
+            return None;
+        }
+        let pointer_time = resp.interact_pointer_pos().map(|pos| {
+            self.plot_time_at(rect, inset_l, inset_r, pos.x, live, snap, dur)
+        });
+        if resp.drag_started() {
+            self.viz_drag_from = pointer_time;
+        }
+        if resp.dragged() {
+            if let (Some(from), Some(now)) = (self.viz_drag_from, pointer_time) {
+                self.viz_sel = Some((from, now));
+            }
+            return None;
+        }
+        if resp.drag_stopped() {
+            let short = self
+                .viz_sel
+                .map(|(a, b)| (a - b).abs() < 0.04)
+                .unwrap_or(true);
+            self.viz_drag_from = None;
+            if short {
+                self.viz_sel = None;
+                return pointer_time;
+            }
+            return None;
+        }
+        if resp.clicked() {
+            self.viz_sel = None;
+            return pointer_time;
+        }
+        None
+    }
+
+    fn play_visible_page(&mut self) {
+        let snap = self.engine.snapshot();
+        if self.page_play.is_some() && snap.playing {
+            self.clear_page_play();
+            self.engine.send(EngineCommand::Pause);
+            return;
+        }
+        if snap.path.is_none() || snap.duration_secs <= 0.25 {
+            self.page_play_pending = true;
+            if snap.path.is_none() {
+                if self.cue_play_or_resume() {
+                    return;
+                }
+                if let Some(i) = self.selected {
+                    self.play_index(i);
+                    self.page_play_pending = true;
+                } else {
+                    self.page_play_pending = false;
+                }
+            }
+            return;
+        }
+        self.begin_page_play(&snap);
+    }
+
+    fn poll_page_play(&mut self, ctx: &egui::Context, snap: &crate::engine::player::PlayerSnapshot) {
+        if self.page_play_pending && snap.path.is_some() && snap.duration_secs > 0.25 {
+            self.begin_page_play(snap);
+        }
+        let Some(mut page) = self.page_play else {
+            return;
+        };
+        ctx.request_repaint();
+        let pos = snap.position_secs;
+        // Arm only after the seek has landed near the page start. The playhead
+        // may still be at the end of the page for a frame after the click.
+        let landed = pos + 0.05 >= page.start && pos <= page.start + 0.45;
+        let seek_moved = (pos - page.from).abs() > 0.12
+            && pos + 0.05 >= page.start
+            && pos < page.stop_at;
+        if landed || seek_moved {
+            page.armed = true;
+        }
+        if page.armed && (snap.finished || pos >= page.stop_at) {
+            self.engine.send(EngineCommand::Pause);
+            self.page_play = None;
+            self.advance_armed = false;
+            self.prime_following_track();
+            return;
+        }
+        if page.armed && pos + 0.25 < page.start {
+            self.page_play = None;
+            return;
+        }
+        self.page_play = Some(page);
     }
 
     fn nudge_volume(&mut self, delta: f32) {
@@ -3775,6 +4971,7 @@ impl HiFiApp {
     }
 
     fn toggle_play_pause(&mut self) {
+        self.clear_page_play();
         let snap = self.engine.snapshot();
         if snap.playing {
             self.engine.send(EngineCommand::Pause);
@@ -3823,30 +5020,55 @@ impl HiFiApp {
         let mut stop = false;
 
         // consume_key so a focused Slider does not also step volume/seek the same press.
+        let library_keys = self.library_hover;
+        self.library_nav = None;
         ctx.input_mut(|i| {
             use egui::{Key, Modifiers};
             space = i.consume_key(Modifiers::NONE, Key::Space);
 
+            if library_keys {
+                if i.consume_key(Modifiers::NONE, Key::ArrowLeft) {
+                    self.library_nav = Some(LibraryNav::Left);
+                } else if i.consume_key(Modifiers::NONE, Key::ArrowRight) {
+                    self.library_nav = Some(LibraryNav::Right);
+                } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    self.library_nav = Some(LibraryNav::Up);
+                } else if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    self.library_nav = Some(LibraryNav::Down);
+                }
+            }
+
             if i.consume_key(Modifiers::SHIFT, Key::ArrowLeft) {
                 shift_left = true;
-            } else if i.consume_key(Modifiers::NONE, Key::ArrowLeft)
-                || i.consume_key(Modifiers::NONE, Key::J)
+            } else if !library_keys
+                && (i.consume_key(Modifiers::NONE, Key::ArrowLeft)
+                    || i.consume_key(Modifiers::NONE, Key::J))
             {
+                left = true;
+            } else if library_keys && i.consume_key(Modifiers::NONE, Key::J) {
                 left = true;
             }
 
             if i.consume_key(Modifiers::SHIFT, Key::ArrowRight) {
                 shift_right = true;
-            } else if i.consume_key(Modifiers::NONE, Key::ArrowRight)
-                || i.consume_key(Modifiers::NONE, Key::L)
+            } else if !library_keys
+                && (i.consume_key(Modifiers::NONE, Key::ArrowRight)
+                    || i.consume_key(Modifiers::NONE, Key::L))
             {
+                right = true;
+            } else if library_keys && i.consume_key(Modifiers::NONE, Key::L) {
                 right = true;
             }
 
-            up = i.consume_key(Modifiers::NONE, Key::ArrowUp)
-                || i.consume_key(Modifiers::NONE, Key::Equals);
-            down = i.consume_key(Modifiers::NONE, Key::ArrowDown)
-                || i.consume_key(Modifiers::NONE, Key::Minus);
+            if library_keys {
+                up = i.consume_key(Modifiers::NONE, Key::Equals);
+                down = i.consume_key(Modifiers::NONE, Key::Minus);
+            } else {
+                up = i.consume_key(Modifiers::NONE, Key::ArrowUp)
+                    || i.consume_key(Modifiers::NONE, Key::Equals);
+                down = i.consume_key(Modifiers::NONE, Key::ArrowDown)
+                    || i.consume_key(Modifiers::NONE, Key::Minus);
+            }
 
             next = i.consume_key(Modifiers::NONE, Key::N)
                 || i.consume_key(Modifiers::NONE, Key::CloseBracket);
@@ -3883,6 +5105,7 @@ impl HiFiApp {
             self.play_next(-1);
         }
         if stop {
+            self.clear_page_play();
             self.advance_armed = false;
             self.engine.send(EngineCommand::Stop);
         }
@@ -3905,11 +5128,13 @@ impl HiFiApp {
                 MediaCmd::Next => self.play_next(1),
                 MediaCmd::Previous => self.play_next(-1),
                 MediaCmd::Stop => {
+                    self.clear_page_play();
                     self.advance_armed = false;
                     self.engine.send(EngineCommand::Stop);
                 }
                 MediaCmd::SeekBy(delta) => self.seek_by(delta),
                 MediaCmd::SetPosition(pos) => {
+                    self.clear_page_play();
                     self.engine.send(EngineCommand::Seek(pos.max(0.0)));
                 }
             }
@@ -3971,10 +5196,11 @@ impl HiFiApp {
         if contour.cols == 0 || contour.hz.is_empty() {
             return;
         }
-        let page = (snap.live_window_start.max(0.0) / 4.0).floor() as u64;
+        let span = self.view_secs.max(0.5);
+        let page = (snap.live_window_start.max(0.0) / span).floor() as u64;
         let near_end = snap.duration_secs > 0.0
             && snap.live_window_start + snap.live_window_secs >= snap.duration_secs - 0.05;
-        if snap.live_window_secs < 3.9 && !near_end {
+        if snap.live_window_secs + 0.1 < span && !near_end {
             return;
         }
         if !self.key_pages.insert(page) {
@@ -4025,6 +5251,7 @@ impl HiFiApp {
         let stem = query.sidecar_stem.clone();
         self.score_track = Some(key);
         self.score_selected = None;
+        self.pitch_cuts.clear();
         self.score = None;
         self.score_status.clear();
         self.staff_key_override_pc = None;
@@ -4188,6 +5415,9 @@ impl HiFiApp {
                         file.key_minor = prev.key_minor;
                         file.key_manual = true;
                     }
+                }
+                for &(start, end) in &self.pitch_cuts {
+                    score::erase_pitch_range(&mut file, start, end);
                 }
                 self.score = Some(file);
                 self.score_selected = None;
@@ -4409,17 +5639,24 @@ impl HiFiApp {
         open_folder_label: &str,
         remove_folder_label: &str,
         queue_folder_label: &str,
+        convert_folder_label: &str,
         reveal: Option<&Path>,
+        tree_sel: Option<&Path>,
         scroll_to_sel: &mut bool,
         remove: &mut Option<PathBuf>,
         queue: &mut Option<PathBuf>,
+        convert: &mut Option<PathBuf>,
     ) {
         const INDENT: f32 = 14.0;
         const TOGGLE_W: f32 = 16.0;
         for node in nodes {
             let raw = format!("{} ({})", node.name, node.track_count);
             let label = egui::RichText::new(raw).color(theme::TEXT_BRIGHT());
-            let is_sel = matches!(filter, LibFilter::Folder(p) if paths_eq(p, &node.path));
+            let is_sel = match filter {
+                LibFilter::Folder(p) => paths_eq(p, &node.path),
+                LibFilter::Cue { .. } => tree_sel.is_some_and(|p| paths_eq(p, &node.path)),
+                _ => false,
+            };
             let has_children = !node.children.is_empty();
             let id = ui.make_persistent_id(("folder", node.path.to_string_lossy().to_string()));
             let default_open = depth == 0;
@@ -4478,6 +5715,10 @@ impl HiFiApp {
                         *queue = Some(node.path.clone());
                         ui.close_menu();
                     }
+                    if ui.button(convert_folder_label).clicked() {
+                        *convert = Some(node.path.clone());
+                        ui.close_menu();
+                    }
                     if ui.button(remove_folder_label).clicked() {
                         *remove = Some(node.path.clone());
                         ui.close_menu();
@@ -4496,10 +5737,13 @@ impl HiFiApp {
                     open_folder_label,
                     remove_folder_label,
                     queue_folder_label,
+                    convert_folder_label,
                     reveal,
+                    tree_sel,
                     scroll_to_sel,
                     remove,
                     queue,
+                    convert,
                 );
             }
         }
@@ -4547,18 +5791,164 @@ impl HiFiApp {
         }
     }
 
+    fn folder_open_id(ui: &egui::Ui, path: &Path) -> egui::Id {
+        ui.make_persistent_id(("folder", path.to_string_lossy().to_string()))
+    }
+
+    fn folder_is_open(ui: &egui::Ui, path: &Path, depth: u32, reveal: Option<&Path>) -> bool {
+        let force_open = reveal
+            .map(|target| path_is_strict_ancestor(path, target))
+            .unwrap_or(false);
+        let id = Self::folder_open_id(ui, path);
+        ui.ctx()
+            .data(|data| data.get_temp::<bool>(id))
+            .unwrap_or(depth == 0 || force_open)
+            || force_open
+    }
+
+    fn set_folder_open(ui: &egui::Ui, path: &Path, open: bool) {
+        let id = Self::folder_open_id(ui, path);
+        ui.ctx().data_mut(|data| data.insert_temp(id, open));
+    }
+
+    fn visible_folder_rows(
+        ui: &egui::Ui,
+        nodes: &[FolderNode],
+        depth: u32,
+        reveal: Option<&Path>,
+        out: &mut Vec<(PathBuf, bool, bool)>,
+    ) {
+        for node in nodes {
+            let has_children = !node.children.is_empty();
+            let open = has_children && Self::folder_is_open(ui, &node.path, depth, reveal);
+            out.push((node.path.clone(), has_children, open));
+            if open {
+                let children: Vec<FolderNode> =
+                    node.children_natural().into_iter().cloned().collect();
+                Self::visible_folder_rows(ui, &children, depth + 1, reveal, out);
+            }
+        }
+    }
+
+    fn library_nav_folder(&self) -> Option<PathBuf> {
+        match &self.lib_filter {
+            LibFilter::Folder(path) => Some(path.clone()),
+            LibFilter::Cue { .. } => self.lib_tree_sel.clone().or_else(|| {
+                self.cue.as_ref().and_then(|sheet| {
+                    sheet.tracks.iter().find(|track| track.audio.is_file()).and_then(|track| {
+                        track.audio.parent().map(|parent| parent.to_path_buf())
+                    })
+                })
+            }),
+            _ => self.lib_tree_sel.clone(),
+        }
+    }
+
+    fn visible_folder_index(rows: &[(PathBuf, bool, bool)], nodes: &[FolderNode], path: &Path) -> Option<usize> {
+        if let Some(index) = rows.iter().position(|(row, _, _)| paths_eq(row, path)) {
+            return Some(index);
+        }
+        let mut walk = path.to_path_buf();
+        while let Some(parent) = Self::folder_parent(nodes, &walk) {
+            if let Some(index) = rows.iter().position(|(row, _, _)| paths_eq(row, &parent)) {
+                return Some(index);
+            }
+            walk = parent;
+        }
+        None
+    }
+
+    fn folder_parent(nodes: &[FolderNode], target: &Path) -> Option<PathBuf> {
+        for node in nodes {
+            if node
+                .children_natural()
+                .iter()
+                .any(|child| paths_eq(&child.path, target))
+            {
+                return Some(node.path.clone());
+            }
+            let children: Vec<FolderNode> =
+                node.children_natural().into_iter().cloned().collect();
+            if let Some(parent) = Self::folder_parent(&children, target) {
+                return Some(parent);
+            }
+        }
+        None
+    }
+
+    fn apply_library_nav(&mut self, ui: &egui::Ui, reveal: Option<&Path>) {
+        let Some(nav) = self.library_nav.take() else {
+            return;
+        };
+        let mut rows = Vec::new();
+        Self::visible_folder_rows(ui, &self.folder_tree_view, 0, reveal, &mut rows);
+        if rows.is_empty() {
+            return;
+        }
+        let current = self
+            .library_nav_folder()
+            .and_then(|path| Self::visible_folder_index(&rows, &self.folder_tree_view, &path));
+        let select = |app: &mut Self, path: PathBuf| {
+            app.clear_cue();
+            app.lib_tree_sel = Some(path.clone());
+            app.lib_filter = LibFilter::Folder(path.clone());
+            app.folder_reveal = Some(path.clone());
+            app.scroll_lib_to_folder = true;
+            app.folder_reveal_frames = 12;
+            app.auto_open_cue_for_folder(&path);
+        };
+        match nav {
+            LibraryNav::Down => {
+                let next = current.map(|i| (i + 1).min(rows.len() - 1)).unwrap_or(0);
+                select(self, rows[next].0.clone());
+            }
+            LibraryNav::Up => {
+                let next = current.map(|i| i.saturating_sub(1)).unwrap_or(0);
+                select(self, rows[next].0.clone());
+            }
+            LibraryNav::Right => {
+                let Some(index) = current else {
+                    select(self, rows[0].0.clone());
+                    return;
+                };
+                let (path, has_children, open) = rows[index].clone();
+                if has_children && !open {
+                    Self::set_folder_open(ui, &path, true);
+                } else if has_children && open && index + 1 < rows.len() {
+                    select(self, rows[index + 1].0.clone());
+                }
+            }
+            LibraryNav::Left => {
+                let Some(index) = current else {
+                    return;
+                };
+                let (path, has_children, open) = rows[index].clone();
+                if has_children && open {
+                    Self::set_folder_open(ui, &path, false);
+                } else if let Some(parent) = Self::folder_parent(&self.folder_tree_view, &path) {
+                    select(self, parent);
+                }
+            }
+        }
+    }
+
     fn paint_folder_browser(&mut self, ui: &mut egui::Ui, open_label: &str) {
         let gen = self.library.generation();
         if self.folder_tree_gen != gen {
             self.folder_tree_view = self.library.folder_tree().clone();
             self.folder_tree_gen = gen;
         }
+        let reveal_for_nav = self.folder_reveal.clone();
+        self.apply_library_nav(ui, reveal_for_nav.as_deref());
         let reveal = self.folder_reveal.clone();
         let remove_label = self.tr().t("lib_remove_folder");
         let queue_label = self.tr().t("queue_folder_add");
+        let convert_label = self.tr().t("convert_folder_menu");
         let mut remove_folder: Option<PathBuf> = None;
         let mut queue_folder: Option<PathBuf> = None;
+        let mut convert_folder: Option<PathBuf> = None;
         let filter_before = self.lib_filter.clone();
+        let tree_sel = self.lib_tree_sel.clone();
         Self::show_folder_tree(
             ui,
             &self.folder_tree_view,
@@ -4567,15 +5957,23 @@ impl HiFiApp {
             open_label,
             &remove_label,
             &queue_label,
+            &convert_label,
             reveal.as_deref(),
+            tree_sel.as_deref(),
             &mut self.scroll_lib_to_folder,
             &mut remove_folder,
             &mut queue_folder,
+            &mut convert_folder,
         );
-        if self.lib_filter != filter_before {
-            if let LibFilter::Folder(folder) = self.lib_filter.clone() {
+        if let LibFilter::Folder(folder) = self.lib_filter.clone() {
+            self.lib_tree_sel = Some(folder.clone());
+            if self.lib_filter != filter_before {
                 self.clear_cue();
                 self.auto_open_cue_for_folder(&folder);
+            }
+        } else if self.lib_filter != filter_before {
+            if !matches!(self.lib_filter, LibFilter::Cue { .. }) {
+                self.lib_tree_sel = None;
             }
         }
         if let Some(folder) = remove_folder {
@@ -4584,6 +5982,14 @@ impl HiFiApp {
         if let Some(folder) = queue_folder {
             self.queue_folder_paths(&folder);
         }
+        if let Some(folder) = convert_folder {
+            let jobs = self.convert_sources_for_folder(&folder);
+            if self.convert_dir.is_none() {
+                self.convert_dir = Some(folder);
+            }
+            self.open_convert_dialog(jobs);
+        }
+        self.library_hover = ui.rect_contains_pointer(ui.clip_rect());
         if self.folder_reveal.is_some() {
             self.folder_reveal_frames = self.folder_reveal_frames.saturating_sub(1);
             if self.folder_reveal_frames == 0 || !self.scroll_lib_to_folder {
@@ -6580,6 +7986,8 @@ impl HiFiApp {
                         self.library = Library::default();
                         self.invalidate_list_view();
                         self.selected = None;
+                        self.marked.clear();
+                        self.mark_anchor = None;
                         self.clear_cue();
                         self.lib_filter = LibFilter::All;
                         self.play_queue.clear();
@@ -6983,6 +8391,309 @@ impl HiFiApp {
                 });
         });
     }
+
+    fn staff_context_menu(&mut self, resp: &egui::Response, ctx: &egui::Context) {
+        let open_label = self.tr().t("staff_popout");
+        let close_label = self.tr().t("staff_popout_close");
+        let clear_label = self.tr().t("staff_clear_sel");
+        let mut open = false;
+        let mut close = false;
+        let mut clear = false;
+        let mut delete_pitch = false;
+        let mut show_sel = false;
+        resp.context_menu(|ui| {
+            if self.staff_popout {
+                if ui.button(&close_label).clicked() {
+                    close = true;
+                    ui.close_menu();
+                }
+            } else if ui.button(&open_label).clicked() {
+                open = true;
+                ui.close_menu();
+            }
+            if self.viz_sel.is_some() && ui.button(self.tr().t("staff_show_sel")).clicked() {
+                show_sel = true;
+                ui.close_menu();
+            }
+            if self.viz_sel.is_some() && ui.button(&clear_label).clicked() {
+                clear = true;
+                ui.close_menu();
+            }
+            if self.viz_sel.is_some() && ui.button(self.tr().t("staff_delete_pitch")).clicked() {
+                delete_pitch = true;
+                ui.close_menu();
+            }
+        });
+        if open {
+            self.open_staff_popout(ctx);
+        }
+        if close {
+            self.staff_popout = false;
+        }
+        if clear {
+            self.viz_sel = None;
+            self.viz_drag_from = None;
+        }
+        if delete_pitch {
+            self.delete_selected_pitch_curve();
+        }
+        if show_sel {
+            self.fit_view_to_selection();
+        }
+    }
+
+    fn delete_selected_pitch_curve(&mut self) {
+        let Some((a, b)) = self.viz_sel else {
+            return;
+        };
+        let snap = self.engine.snapshot();
+        let origin = self.score_origin(snap.path.as_deref());
+        let start = (a.min(b) - origin).max(0.0);
+        let end = (a.max(b) - origin).max(start);
+        if end - start < 0.02 {
+            return;
+        }
+        self.pitch_cuts.push((start, end));
+        if let Some(score) = self.score.as_mut() {
+            if !score.hz.is_empty() {
+                score::erase_pitch_range(score, start, end);
+                self.score_selected = None;
+                self.persist_score();
+            }
+        }
+        self.score_status = self.tr().t("staff_pitch_deleted");
+    }
+
+    fn blank_pitch_cuts(
+        &self,
+        contour: &mut crate::engine::pitch::PitchContour,
+        page_start: f64,
+        page_secs: f64,
+    ) {
+        if self.pitch_cuts.is_empty() || contour.cols == 0 || page_secs <= 0.0 {
+            return;
+        }
+        let cols = contour.cols.min(contour.hz.len());
+        for i in 0..cols {
+            let t = page_start + (i as f64 + 0.5) / cols as f64 * page_secs;
+            if self
+                .pitch_cuts
+                .iter()
+                .any(|&(start, end)| t >= start && t < end)
+            {
+                contour.hz[i] = 0.0;
+                if let Some(conf) = contour.conf.get_mut(i) {
+                    *conf = 0.0;
+                }
+            }
+        }
+    }
+
+    fn open_staff_popout(&mut self, ctx: &egui::Context) {
+        let screen_w = ctx.input(|i| {
+            i.viewport()
+                .monitor_size
+                .map(|size| size.x)
+                .unwrap_or_else(|| i.screen_rect().width())
+        });
+        self.staff_popout_w = (screen_w * 0.75).max(480.0);
+        // Keep the staff itself at the height it already has in the player.
+        self.staff_popout_h = (self.staff_view_h + 28.0).max(96.0);
+        self.staff_popout_place = true;
+        self.staff_popout = true;
+    }
+
+    fn show_staff_popout(&mut self, ctx: &egui::Context) {
+        if !self.staff_popout {
+            return;
+        }
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title(self.tr().t("staff_popout_title"))
+            .with_resizable(true)
+            .with_min_inner_size([360.0, 96.0]);
+        if self.staff_popout_place {
+            builder = builder.with_inner_size([self.staff_popout_w, self.staff_popout_h]);
+            self.staff_popout_place = false;
+        }
+        let mut close = false;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("staff_popout"),
+            builder,
+            |ctx, _class| {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    close = true;
+                }
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::none()
+                            .fill(theme::BG())
+                            .inner_margin(egui::Margin::same(6.0)),
+                    )
+                    .show(ctx, |ui| {
+                        let snap = self.engine.snapshot();
+                        self.paint_staff_surface(ui, &snap);
+                    });
+            },
+        );
+        if close {
+            self.staff_popout = false;
+        }
+    }
+
+    fn paint_staff_surface(&mut self, ui: &mut egui::Ui, snap: &crate::engine::player::PlayerSnapshot) {
+        let dur = snap.duration_secs.max(0.001);
+        let live = snap.live_window_secs > 0.0 && !snap.live_wave.is_empty();
+        let left_t = if live {
+            format_time(snap.live_window_start)
+        } else {
+            format_time(snap.position_secs)
+        };
+        let right_t = if live {
+            format_time(snap.live_window_start + snap.live_window_secs)
+        } else {
+            format_time(snap.duration_secs)
+        };
+        let mut fit_sel = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(&left_t)
+                    .color(theme::TEXT_BRIGHT())
+                    .monospace()
+                    .small(),
+            );
+            if self.viz_sel.is_some()
+                && ui
+                    .small_button(self.tr().t("staff_show_sel"))
+                    .on_hover_text(self.tr().t("show_sel_tip"))
+                    .clicked()
+            {
+                fit_sel = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(&right_t)
+                        .color(theme::TEXT_BRIGHT())
+                        .monospace()
+                        .small(),
+                );
+            });
+        });
+        if fit_sel {
+            self.fit_view_to_selection();
+        }
+        let progress = if live {
+            ((snap.position_secs - snap.live_window_start) / snap.live_window_secs.max(0.001))
+                .clamp(0.0, 1.0) as f32
+        } else {
+            (snap.position_secs / dur).clamp(0.0, 1.0) as f32
+        };
+        let (inset_l, inset_r) = viz_time_insets(ui);
+        let mut plot_inset_l = inset_l;
+        let staff_h = ui.available_height().max(48.0);
+        let (gram_rect, gram_resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), staff_h),
+            egui::Sense::click_and_drag(),
+        );
+        let origin = self.score_origin(snap.path.as_deref());
+        let (page_start, page_secs, staff_progress) = if live {
+            (
+                (snap.live_window_start - origin).max(0.0),
+                snap.live_window_secs.max(0.05),
+                progress,
+            )
+        } else {
+            let span = (dur - origin).max(0.05);
+            let rel = (snap.position_secs - origin).max(0.0);
+            (0.0, span, (rel / span).clamp(0.0, 1.0) as f32)
+        };
+        let saved = self.score.as_ref().filter(|score| score.has_notes());
+        let saved_contour = saved.map(|score| {
+            score::contour_window(score, page_start, page_secs, score::PAGE_COLS)
+        });
+        let saved_runs = saved
+            .filter(|score| score.vibrato_strength() == self.vibrato_strength())
+            .map(|score| score::runs_window(score, page_start, page_secs, score::PAGE_COLS));
+        let mut contour = if let Some(contour) = saved_contour.as_ref() {
+            contour.clone()
+        } else if live && !snap.live_pitch.hz.is_empty() {
+            snap.live_pitch.clone()
+        } else {
+            snap.pitch.clone()
+        };
+        self.blank_pitch_cuts(&mut contour, page_start, page_secs);
+        let jianpu_key = match self.staff_key_override_pc {
+            Some(pc) => Some(crate::engine::pitch::KeyEstimate {
+                tonic_pc: pc,
+                minor: self.staff_key_override_minor,
+                confidence: 1.0,
+            }),
+            None => self.key_estimate,
+        };
+        let sig_count = jianpu_key
+            .map(|k| crate::engine::pitch::key_signature(k.tonic_pc, k.minor).count)
+            .unwrap_or(0);
+        if self.staff_notes || self.staff_jianpu || sig_count > 0 {
+            plot_inset_l = staff_clef_inset(
+                ui,
+                gram_rect,
+                self.f0_min_hz,
+                self.f0_max_hz,
+                self.staff_min_hz,
+                self.staff_max_hz,
+                self.staff_ledger_above,
+                self.staff_ledger_below,
+                sig_count,
+                self.staff_notes || self.staff_jianpu,
+            )
+            .max(inset_l);
+        }
+        draw_staff_band(
+            ui,
+            gram_rect,
+            &contour,
+            staff_progress,
+            self.f0_min_hz,
+            self.f0_max_hz,
+            self.staff_min_hz,
+            self.staff_max_hz,
+            self.staff_notes,
+            self.vibrato_strength(),
+            self.staff_jianpu,
+            jianpu_key,
+            plot_inset_l,
+            inset_r,
+            saved_runs.as_deref(),
+            self.score_selected,
+            self.staff_ledger_above,
+            self.staff_ledger_below,
+        );
+        self.paint_viz_selection(ui, gram_rect, plot_inset_l, inset_r, live, snap, dur);
+        self.staff_context_menu(&gram_resp, ui.ctx());
+        if let Some(seek) = self.handle_viz_pointer(
+            ui,
+            &gram_resp,
+            gram_rect,
+            plot_inset_l,
+            inset_r,
+            live,
+            snap,
+            dur,
+            false,
+        ) {
+            let mut picked = false;
+            if let Some(score) = self.score.as_ref().filter(|score| score.has_notes()) {
+                let t = (seek - origin).max(0.0);
+                if let Some(index) = score::note_at(score, t) {
+                    self.score_selected = Some(index);
+                    picked = true;
+                }
+            }
+            if !picked {
+                self.engine.send(EngineCommand::Seek(seek.max(0.0)));
+            }
+        }
+    }
+
 }
 
 impl eframe::App for HiFiApp {
@@ -7058,6 +8769,8 @@ impl eframe::App for HiFiApp {
                         .selected
                         .and_then(|i| self.library.tracks.get(i).map(|t| t.path.clone()));
                     self.library = pruned;
+                    self.marked.clear();
+                    self.mark_anchor = None;
                     if let Some(path) = keep_path {
                         self.selected = self.library.tracks.iter().position(|t| t.path == path);
                         if self.selected.is_some() && self.engine.snapshot().path.is_none() {
@@ -7086,6 +8799,7 @@ impl eframe::App for HiFiApp {
         self.poll_upnp();
         self.poll_output_device_list();
         let snap = self.engine.snapshot();
+        self.follow_view_if_needed(&snap);
         self.observe_key_page(&snap);
         self.sync_score();
         self.poll_score_job();
@@ -7188,6 +8902,12 @@ impl eframe::App for HiFiApp {
         let mut skip_consumed = false;
         if path_changed {
             self.last_snap_path = snap.path.clone();
+            self.view_start = None;
+            self.view_secs = 4.0;
+            self.view_follow = true;
+            self.send_view();
+            self.viz_sel = None;
+            self.viz_drag_from = None;
             self.refresh_stems();
             if let Some(path) = snap.path.as_ref() {
                 if self.skip_queue_pop {
@@ -7336,9 +9056,10 @@ impl eframe::App for HiFiApp {
             }
         }
 
+        self.poll_page_play(ctx, &snap);
         self.poll_sleep(ctx, snap.finished);
 
-        if snap.finished && self.advance_armed {
+        if snap.finished && self.advance_armed && self.page_play.is_none() && !self.page_play_pending {
             // Engine has a primed next buffer — let it swap; do not LoadAndPlay over it.
             if snap.gapless_armed {
                 // wait for seamless path change
@@ -7667,18 +9388,20 @@ impl eframe::App for HiFiApp {
                             if ui.add_sized([btn, btn], icon_btn("⏮")).clicked() {
                                 self.play_next(-1);
                             }
-                            if ui
+                            let back = ui
                                 .add_sized([btn, btn], icon_btn("⏪"))
-                                .on_hover_text(tr.t("seek_back"))
-                                .clicked()
-                            {
+                                .on_hover_text(tr.t("seek_back"));
+                            if back.clicked() {
                                 self.seek_by(-10.0);
+                            } else if back.secondary_clicked() {
+                                self.seek_page(-1);
                             }
                             let play_label = if snap.playing { "⏸" } else { "▶" };
                             if ui
                                 .add_sized([btn, btn], icon_btn(play_label))
                                 .clicked()
                             {
+                                self.clear_page_play();
                                 if snap.playing {
                                     self.engine.send(EngineCommand::Pause);
                                 } else if self.cue_play_or_resume() {
@@ -7699,20 +9422,49 @@ impl eframe::App for HiFiApp {
                                     self.play_index(i);
                                 }
                             }
+                            let page_on = self.page_play.is_some() && snap.playing;
+                            let page_label = if self.viz_sel.is_some() {
+                                tr.t("play_sel")
+                            } else {
+                                tr.t("play_page")
+                            };
+                            if ui
+                                .add_sized([btn, btn], text_btn(&page_label, page_on))
+                                .on_hover_text(tr.t("play_page_tip"))
+                                .clicked()
+                            {
+                                self.play_visible_page();
+                            }
+                            let show_sel_label = tr.t("show_sel");
+                            let fit_sel = ui
+                                .add_enabled_ui(self.viz_sel.is_some(), |ui| {
+                                    ui.add_sized(
+                                        [btn, btn],
+                                        text_btn(&show_sel_label, false),
+                                    )
+                                    .on_hover_text(tr.t("show_sel_tip"))
+                                    .clicked()
+                                })
+                                .inner;
+                            if fit_sel {
+                                self.fit_view_to_selection();
+                            }
                             if ui
                                 .add_sized([btn, btn], icon_btn("⏹"))
                                 .on_hover_text(tr.t("stop"))
                                 .clicked()
                             {
+                                self.clear_page_play();
                                 self.advance_armed = false;
                                 self.engine.send(EngineCommand::Stop);
                             }
-                            if ui
+                            let fwd = ui
                                 .add_sized([btn, btn], icon_btn("⏩"))
-                                .on_hover_text(tr.t("seek_fwd"))
-                                .clicked()
-                            {
+                                .on_hover_text(tr.t("seek_fwd"));
+                            if fwd.clicked() {
                                 self.seek_by(10.0);
+                            } else if fwd.secondary_clicked() {
+                                self.seek_page(1);
                             }
                             if ui
                                 .add_sized([btn, btn], icon_btn("⏭"))
@@ -7965,6 +9717,7 @@ impl eframe::App for HiFiApp {
                     .inner_margin(egui::Margin::same(8.0)),
             )
             .show(ctx, |ui| {
+                self.library_hover = false;
                 ui.set_max_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
@@ -8218,6 +9971,11 @@ impl eframe::App for HiFiApp {
                         let queue_add = tr.t("queue_add");
                         let queue_next_label = tr.t("queue_next");
                         let remove_track_label = tr.t("lib_remove_track");
+                        let google_track = tr.t("google_track");
+                        let google_album = tr.t("google_album");
+                        let convert_menu = tr.t("convert_menu");
+                        let mut google_query: Option<(String, String)> = None;
+                        let mut convert_marked = false;
                         let mut list_scroll =
                             egui::ScrollArea::vertical().auto_shrink([false, false]);
                         if self.scroll_track_frames > 0 {
@@ -8247,7 +10005,8 @@ impl eframe::App for HiFiApp {
                                     } else {
                                         "—:—".into()
                                     };
-                                    let selected = self.selected == Some(idx);
+                                    let selected =
+                                        self.selected == Some(idx) || self.marked.contains(&idx);
                                     // One interactive rect for the whole row. Paint text with
                                     // painter (not Labels) so nested widgets cannot steal clicks.
                                     let row_id = ui.id().with("pl_row").with(idx);
@@ -8287,6 +10046,25 @@ impl eframe::App for HiFiApp {
                                         }
                                         if ui.button(&remove_track_label).clicked() {
                                             remove_track = Some(idx);
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui.button(&google_track).clicked() {
+                                            google_query =
+                                                Some((title.clone(), track.search_artist()));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(&google_album).clicked() {
+                                            let album = if track.album.trim().is_empty() {
+                                                title.clone()
+                                            } else {
+                                                track.album.clone()
+                                            };
+                                            google_query = Some((album, track.search_artist()));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(&convert_menu).clicked() {
+                                            convert_marked = true;
                                             ui.close_menu();
                                         }
                                     });
@@ -8454,7 +10232,24 @@ impl eframe::App for HiFiApp {
                                         .interact_pointer_pos()
                                         .map(|p| star_rect.contains(p))
                                         .unwrap_or(false);
+                                    if row_resp.secondary_clicked() && !self.marked.contains(&idx) {
+                                        self.marked.clear();
+                                        self.marked.insert(idx);
+                                        self.mark_anchor = Some(idx);
+                                    }
                                     if row_resp.clicked() && !star_clicked && !click_on_stars {
+                                        let mods = ui.input(|input| input.modifiers);
+                                        Self::mark_click(
+                                            &mut self.marked,
+                                            &mut self.mark_anchor,
+                                            &indices,
+                                            idx,
+                                            mods.ctrl || mods.command,
+                                            mods.shift,
+                                        );
+                                    }
+                                    if row_resp.double_clicked() && !star_clicked && !click_on_stars
+                                    {
                                         play_clicked = Some(idx);
                                     }
 
@@ -8498,6 +10293,13 @@ impl eframe::App for HiFiApp {
                         }
                         if let Some(idx) = remove_track {
                             self.remove_track_from_library(idx);
+                        }
+                        if let Some((title, artist)) = google_query {
+                            self.google_search(&title, &artist);
+                        }
+                        if convert_marked {
+                            let jobs = self.convert_sources_for_marks();
+                            self.open_convert_dialog(jobs);
                         }
                         if let Some((idx, add)) = album_fav_toggle {
                             let stars = if add { 5 } else { 0 };
@@ -8646,6 +10448,7 @@ impl eframe::App for HiFiApp {
                         };
 
                         if !time_in_wave {
+                            let mut fit_sel = false;
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new(&left_t)
@@ -8653,6 +10456,14 @@ impl eframe::App for HiFiApp {
                                         .monospace()
                                         .small(),
                                 );
+                                if self.viz_sel.is_some()
+                                    && ui
+                                        .small_button(tr.t("staff_show_sel"))
+                                        .on_hover_text(tr.t("show_sel_tip"))
+                                        .clicked()
+                                {
+                                    fit_sel = true;
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -8665,6 +10476,9 @@ impl eframe::App for HiFiApp {
                                     },
                                 );
                             });
+                            if fit_sel {
+                                self.fit_view_to_selection();
+                            }
                         }
 
                         let wave_progress = if live {
@@ -8711,19 +10525,13 @@ impl eframe::App for HiFiApp {
                                     theme::TEXT_BRIGHT(),
                                 );
                             }
-                            if wave_resp.clicked() || wave_resp.dragged() {
-                                if let Some(pos) = wave_resp.interact_pointer_pos() {
-                                    let frac = ((pos.x - wave_rect.left() - inset_l)
-                                        / (wave_rect.width() - inset_l - inset_r).max(1.0))
-                                    .clamp(0.0, 1.0)
-                                        as f64;
-                                    let seek = if live {
-                                        snap.live_window_start + frac * snap.live_window_secs
-                                    } else {
-                                        frac * dur
-                                    };
-                                    self.engine.send(EngineCommand::Seek(seek.max(0.0)));
-                                }
+                            self.paint_viz_selection(
+                                ui, wave_rect, inset_l, inset_r, live, &snap, dur,
+                            );
+                            if let Some(seek) = self.handle_viz_pointer(
+                                ui, &wave_resp, wave_rect, inset_l, inset_r, live, &snap, dur, true,
+                            ) {
+                                self.engine.send(EngineCommand::Seek(seek.max(0.0)));
                             }
                         }
 
@@ -8806,13 +10614,14 @@ impl eframe::App for HiFiApp {
                                                 score::PAGE_COLS,
                                             )
                                         });
-                                    let contour = if let Some(contour) = saved_contour.as_ref() {
-                                        contour
+                                    let mut contour = if let Some(contour) = saved_contour.as_ref() {
+                                        contour.clone()
                                     } else if live && !snap.live_pitch.hz.is_empty() {
-                                        &snap.live_pitch
+                                        snap.live_pitch.clone()
                                     } else {
-                                        &snap.pitch
+                                        snap.pitch.clone()
                                     };
+                                    self.blank_pitch_cuts(&mut contour, page_start, page_secs);
                                     let jianpu_key = match self.staff_key_override_pc {
                                         Some(pc) => Some(crate::engine::pitch::KeyEstimate {
                                             tonic_pc: pc,
@@ -8845,7 +10654,7 @@ impl eframe::App for HiFiApp {
                                     draw_staff_band(
                                         ui,
                                         gram_rect,
-                                        contour,
+                                        &contour,
                                         staff_progress,
                                         self.f0_min_hz,
                                         self.f0_max_hz,
@@ -8864,44 +10673,45 @@ impl eframe::App for HiFiApp {
                                     );
                                 }
                             }
-                            if gram_resp.clicked() || gram_resp.dragged() {
-                                if let Some(pos) = gram_resp.interact_pointer_pos() {
-                                    let frac = ((pos.x - gram_rect.left() - plot_inset_l)
-                                        / (gram_rect.width() - plot_inset_l - inset_r).max(1.0))
-                                    .clamp(0.0, 1.0)
-                                        as f64;
-                                    let seek = if live {
-                                        snap.live_window_start + frac * snap.live_window_secs
-                                    } else {
-                                        frac * dur
-                                    };
-                                    let mut picked = false;
-                                    if gram_resp.clicked()
-                                        && !gram_resp.dragged()
-                                        && self.viz_mode == VizModePersist::Staff
+                            self.paint_viz_selection(
+                                ui,
+                                gram_rect,
+                                plot_inset_l,
+                                inset_r,
+                                live,
+                                &snap,
+                                dur,
+                            );
+                            if self.viz_mode == VizModePersist::Staff {
+                                self.staff_view_h = gram_rect.height();
+                                self.staff_context_menu(&gram_resp, ui.ctx());
+                            }
+                            if let Some(seek) = self.handle_viz_pointer(
+                                ui,
+                                &gram_resp,
+                                gram_rect,
+                                plot_inset_l,
+                                inset_r,
+                                live,
+                                &snap,
+                                dur,
+                                self.viz_mode != VizModePersist::Staff,
+                            ) {
+                                let mut picked = false;
+                                if self.viz_mode == VizModePersist::Staff {
+                                    if let Some(score) =
+                                        self.score.as_ref().filter(|score| score.has_notes())
                                     {
-                                        if let Some(score) =
-                                            self.score.as_ref().filter(|score| score.has_notes())
-                                        {
-                                            let origin = self.score_origin(snap.path.as_deref());
-                                            let (page_start, page_secs) = if live {
-                                                (
-                                                    (snap.live_window_start - origin).max(0.0),
-                                                    snap.live_window_secs.max(0.05),
-                                                )
-                                            } else {
-                                                (0.0, (dur - origin).max(0.05))
-                                            };
-                                            let t = page_start + frac * page_secs;
-                                            if let Some(index) = score::note_at(score, t) {
-                                                self.score_selected = Some(index);
-                                                picked = true;
-                                            }
+                                        let origin = self.score_origin(snap.path.as_deref());
+                                        let t = (seek - origin).max(0.0);
+                                        if let Some(index) = score::note_at(score, t) {
+                                            self.score_selected = Some(index);
+                                            picked = true;
                                         }
                                     }
-                                    if !picked {
-                                        self.engine.send(EngineCommand::Seek(seek.max(0.0)));
-                                    }
+                                }
+                                if !picked {
+                                    self.engine.send(EngineCommand::Seek(seek.max(0.0)));
                                 }
                             }
 
@@ -8947,11 +10757,12 @@ impl eframe::App for HiFiApp {
             self.spawn_library_save_if_idle();
         }
 
+        self.poll_convert();
+        self.convert_window(ctx);
         self.install_window(ctx);
+        self.show_staff_popout(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
-
-
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         #[cfg(target_os = "windows")]

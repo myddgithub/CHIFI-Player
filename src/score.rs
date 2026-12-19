@@ -467,6 +467,42 @@ pub fn note_at(score: &ScoreFile, time_secs: f64) -> Option<usize> {
         .position(|note| time_secs >= note.start_secs && time_secs < note.end_secs)
 }
 
+/// Clear the pitch curve and staff notes inside `[start_secs, end_secs)`.
+/// Times are track-relative. Notes that only overlap the range are clipped.
+pub fn erase_pitch_range(score: &mut ScoreFile, start_secs: f64, end_secs: f64) {
+    if end_secs <= start_secs || score.hop_secs <= 0.0 {
+        return;
+    }
+    let hop = score.hop_secs;
+    let i0 = (start_secs / hop).floor().max(0.0) as usize;
+    let i1 = (end_secs / hop).ceil().max(0.0) as usize;
+    for i in i0..i1.min(score.hz.len()) {
+        score.hz[i] = 0.0;
+        if let Some(conf) = score.conf.get_mut(i) {
+            *conf = 0.0;
+        }
+    }
+    let min_keep = hop;
+    let mut kept = Vec::with_capacity(score.notes.len());
+    for note in score.notes.drain(..) {
+        if note.end_secs <= start_secs || note.start_secs >= end_secs {
+            kept.push(note);
+            continue;
+        }
+        if note.start_secs < start_secs && start_secs - note.start_secs >= min_keep {
+            let mut left = note.clone();
+            left.end_secs = start_secs;
+            kept.push(left);
+        }
+        if note.end_secs > end_secs && note.end_secs - end_secs >= min_keep {
+            let mut right = note;
+            right.start_secs = end_secs;
+            kept.push(right);
+        }
+    }
+    score.notes = kept;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,5 +636,27 @@ mod tests {
         assert_eq!(runs, vec![(1, 3, 69, 0)]);
         let contour = contour_window(&score, 0.0, 2.0, 4);
         assert!(contour.hz[1] > 400.0);
+    }
+
+    #[test]
+    fn erase_pitch_range_clears_curve_and_clips_notes() {
+        let mut score = ScoreFile {
+            version: SCORE_VERSION,
+            hop_secs: 0.5,
+            hz: vec![440.0, 440.0, 440.0, 440.0],
+            conf: vec![0.9, 0.9, 0.9, 0.9],
+            notes: vec![ScoreNote {
+                start_secs: 0.0,
+                end_secs: 2.0,
+                midi: 69,
+                detected_midi: 69,
+            }],
+            ..ScoreFile::default()
+        };
+        erase_pitch_range(&mut score, 0.5, 1.5);
+        assert_eq!(score.hz, vec![440.0, 0.0, 0.0, 440.0]);
+        assert_eq!(score.notes.len(), 2);
+        assert_eq!(score.notes[0].end_secs, 0.5);
+        assert_eq!(score.notes[1].start_secs, 1.5);
     }
 }

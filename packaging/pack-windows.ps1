@@ -35,20 +35,20 @@ if (-not (Test-Path $exe)) {
     Write-Error "Missing $exe — build first or drop -SkipBuild"
 }
 
-$out = "dist/CHIFI-Player-$ver-windows-x64$Suffix"
+$out = "dist/CHIFI-Studio-$ver-windows-x64$Suffix"
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $exeLabel = if ($Suffix -eq "-asio") { " ASIO" } else { "" }
-Copy-Item $exe "$out/CHIFI Player $ver$exeLabel.exe"
+Copy-Item $exe "$out/CHIFI Studio $ver$exeLabel.exe"
 Copy-Item "构建说明.txt" "$out/使用说明.txt"
 if (Test-Path "CHANGELOG.txt") { Copy-Item "CHANGELOG.txt" "$out/CHANGELOG.txt" }
-if (Test-Path "assets/icon.ico") { Copy-Item "assets/icon.ico" "$out/CHIFI Player.ico" }
-if (Test-Path "assets/icon.png") { Copy-Item "assets/icon.png" "$out/CHIFI Player.png" }
+if (Test-Path "assets/icon.ico") { Copy-Item "assets/icon.ico" "$out/CHIFI Studio.ico" }
+if (Test-Path "assets/icon.png") { Copy-Item "assets/icon.png" "$out/CHIFI Studio.png" }
 
 @"
-CHIFI Player v$ver (Windows x64)
+CHIFI Studio v$ver (Windows x64)
 ================================
-双击 CHIFI Player $ver$exeLabel.exe 即可运行，无需安装 Rust。
+双击 CHIFI Studio $ver$exeLabel.exe 即可运行，无需安装 Rust。
 首次运行若被 Windows SmartScreen 拦截：更多信息 → 仍要运行。
 
 资料库保存在 %APPDATA%\HiFiPlayer\
@@ -67,11 +67,11 @@ $(if ($Suffix -eq "-asio") { "本包含 ASIO 主机与原生 1-bit；没有 ASIO
 "@ | Set-Content -Encoding UTF8 "$out/README.txt"
 
 New-Item -ItemType Directory -Force -Path dist | Out-Null
-$zip = "dist/CHIFI-Player-$ver-windows-x64$Suffix.zip"
+$zip = "dist/CHIFI-Studio-$ver-windows-x64$Suffix.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 # Zip the contents, not the folder itself. Windows "Extract All" already
 # creates a folder named after the zip; storing the folder inside as well
-# produced CHIFI-Player-<ver>-windows-x64\CHIFI-Player-<ver>-windows-x64\.
+# produced CHIFI-Studio-<ver>-windows-x64\CHIFI-Studio-<ver>-windows-x64\.
 Compress-Archive -Path (Join-Path $out '*') -DestinationPath $zip -Force
 Write-Host "==> OK  $zip  (v$ver)"
-Write-Host "    解压到文件夹后运行其中的: CHIFI Player $ver$exeLabel.exe"
+Write-Host "    解压到文件夹后运行其中的: CHIFI Studio $ver$exeLabel.exe"

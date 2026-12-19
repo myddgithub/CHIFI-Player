@@ -153,6 +153,19 @@ impl Track {
         }
     }
 
+    /// Artist for search: the playlist tag, or the filename fallback.
+    pub fn search_artist(&self) -> String {
+        if !self.artist.trim().is_empty() {
+            return self.artist.trim().to_string();
+        }
+        let name = self
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        split_artist_title(&name).0
+    }
+
     pub fn display_album(&self, unknown: &str) -> String {
         if self.album.is_empty() {
             unknown.to_string()
@@ -708,6 +721,11 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
     } else {
         false
     }
+}
+
+/// True when `child` is `parent` or a folder inside it.
+pub fn folder_contains(child: &Path, parent: &Path) -> bool {
+    paths_equal(child, parent) || is_subpath(child, parent)
 }
 
 fn is_subpath(child: &Path, parent: &Path) -> bool {

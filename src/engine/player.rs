@@ -46,6 +46,10 @@ pub enum EngineCommand {
     SetDsp(DspSettings),
     /// Pitch-extraction settings (window, voicing threshold, search range).
     SetPitch(PitchParams),
+    /// Seconds shown in the live waveform / spectrogram / pitch / staff page.
+    SetViewSecs(f64),
+    /// Visible time window. `start` is `None` while the window follows the playhead page.
+    SetView { start: Option<f64>, secs: f64 },
     SetMode(PlaybackMode),
     SetDsdMode(DsdOutputMode),
     /// PCM prefers WASAPI exclusive on the selected device. Ignored while DoP / ASIO is playing.
@@ -419,6 +423,8 @@ type PrimeWait = Option<(PathBuf, Receiver<Result<ReadyTrack, String>>)>;
 const PCM_HEAD_SECS: f64 = 1.5;
 const PCM_AHEAD_SECS: f64 = 8.0;
 const PAGE_SECS: f64 = 4.0;
+const VIEW_SECS_MIN: f64 = 0.5;
+const VIEW_SECS_MAX: f64 = 3600.0;
 
 /// Reopen the shared stream on `preferred` and keep the current PCM position.
 /// Volume and EQ stay on the buffer. A sample-rate change redecodes that position.
@@ -593,6 +599,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
     let mut dsd_mode = DsdOutputMode::Pcm;
     let mut current_path: Option<PathBuf> = None;
     let mut pitch_params = PitchParams::default();
+    let mut view_secs = PAGE_SECS;
+    let mut view_start: Option<f64> = None;
     let mut duration = 0.0f64;
     let mut dsd_direct = false;
     let mut dop_fault_logged = false;
@@ -701,6 +709,11 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 EngineCommand::SetRate(r) => format!("SetRate {r:.2}"),
                 EngineCommand::SetDsp(_) => "SetDsp".into(),
                 EngineCommand::SetPitch(_) => "SetPitch".into(),
+                EngineCommand::SetViewSecs(secs) => format!("SetViewSecs {secs:.2}"),
+                EngineCommand::SetView { start, secs } => match start {
+                    Some(start) => format!("SetView {start:.2}+{secs:.2}"),
+                    None => format!("SetView follow {secs:.2}"),
+                },
                 EngineCommand::SetMode(_) => "SetMode".into(),
                 EngineCommand::SetDsdMode(_) => "SetDsdMode".into(),
                 EngineCommand::SetPreferExclusive(on) => format!("SetPreferExclusive {on}"),
@@ -974,9 +987,20 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 }
                 EngineCommand::SetPitch(p) => {
                     pitch_params = p;
-                    // Force the current 4 s page to be rebuilt with the new
+                    // Force the current page to be rebuilt with the new
                     // window / threshold / range instead of waiting for the
                     // next page boundary.
+                    page_shown = None;
+                    page_complete = false;
+                }
+                EngineCommand::SetViewSecs(secs) => {
+                    view_secs = secs.clamp(VIEW_SECS_MIN, VIEW_SECS_MAX);
+                    page_shown = None;
+                    page_complete = false;
+                }
+                EngineCommand::SetView { start, secs } => {
+                    view_secs = secs.clamp(VIEW_SECS_MIN, VIEW_SECS_MAX);
+                    view_start = start.map(|value| value.max(0.0));
                     page_shown = None;
                     page_complete = false;
                 }
@@ -1433,6 +1457,7 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                     seek_need = None;
                     page_shown = None;
                     page_complete = false;
+                    view_start = None;
                     auto_start = false;
 
                     // Stop waiting on in-flight prime; the worker may still finish and
@@ -1960,6 +1985,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                         pcm_sr,
                                         auto_start,
                                         &mut seek_need,
+                                        view_secs,
+                                        view_start,
                                     );
                                     if buffer.lock().playing || current_decode.is_none() {
                                         break;
@@ -2261,6 +2288,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                                     pcm_sr,
                                     true,
                                     &mut seek_need,
+                                    view_secs,
+                                    view_start,
                                 );
                                 if buffer.lock().playing || current_decode.is_none() {
                                     break;
@@ -2403,6 +2432,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 target_sr,
                 auto_start,
                 &mut seek_need,
+                view_secs,
+                view_start,
             );
             maybe_start_prime(
                 &mut prime_wait,
@@ -2419,6 +2450,8 @@ fn engine_loop(rx: Receiver<EngineCommand>, snap: Arc<Mutex<PlayerSnapshot>>) {
                 &snap,
                 target_sr,
                 duration,
+                view_secs,
+                view_start,
                 &mut page_shown,
                 &mut page_complete,
                 &pitch_params,
@@ -2488,6 +2521,8 @@ fn pump_pcm(
     sr: u32,
     auto_start: bool,
     seek_need: &mut Option<usize>,
+    view_secs: f64,
+    view_start: Option<f64>,
 ) {
     let Some(stream) = decode.as_mut() else {
         return;
@@ -2504,9 +2539,17 @@ fn pump_pcm(
         (b.samples.len() / 2, b.cursor / 2)
     };
     let ahead = decoded_frames.saturating_sub(cursor_frames) as f64 / sr_f;
+    let pos = cursor_frames as f64 / sr_f;
+    let ahead_need = if let Some(start) = view_start {
+        PCM_AHEAD_SECS
+            .max(view_secs)
+            .max(start + view_secs - pos + 0.5)
+    } else {
+        PCM_AHEAD_SECS.max(view_secs)
+    };
     let budget = if seek_need.is_some() || ahead < 2.0 {
         48_000usize
-    } else if ahead < PCM_AHEAD_SECS {
+    } else if ahead < ahead_need {
         16_384
     } else {
         0
@@ -2543,7 +2586,13 @@ fn pump_pcm(
         b.input_done = true;
     }
     // Bound memory on long high-rate tracks.
-    super::output::trim_consumed(&mut b, sr_f);
+    let keep_secs = if let Some(start) = view_start {
+        let pos = (b.cursor / 2) as f64 / sr_f;
+        8.0_f64.max(view_secs).max(pos - start + 0.5)
+    } else {
+        8.0_f64.max(view_secs)
+    };
+    super::output::trim_consumed(&mut b, sr_f, keep_secs);
     if let Some(idx) = *seek_need {
         let idx_rel = idx.saturating_sub(b.base_frames * 2);
         if b.samples.len() > idx_rel || b.input_done {
@@ -2654,6 +2703,8 @@ fn publish_page(
     snap: &Arc<Mutex<PlayerSnapshot>>,
     sr: u32,
     duration: f64,
+    view_secs: f64,
+    view_start: Option<f64>,
     shown: &mut Option<(u64, usize)>,
     complete: &mut bool,
     pitch_params: &PitchParams,
@@ -2668,13 +2719,19 @@ fn publish_page(
             return;
         }
         let pos = ((b.base_frames + b.cursor / 2) as f64) / sr as f64;
-        let page = if pos <= 0.0 {
-            0
+        let page_len = view_secs.clamp(VIEW_SECS_MIN, VIEW_SECS_MAX);
+        let (page, page_start) = if let Some(start) = view_start {
+            let start = start.clamp(0.0, (duration - 0.05).max(0.0));
+            ((start * 1000.0).round() as u64, start)
         } else {
-            (pos / PAGE_SECS) as u64
+            let page = if pos <= 0.0 {
+                0
+            } else {
+                (pos / page_len) as u64
+            };
+            (page, page as f64 * page_len)
         };
-        let page_start = page as f64 * PAGE_SECS;
-        let page_end = (page_start + PAGE_SECS).min(duration.max(page_start + 0.05));
+        let page_end = (page_start + page_len).min(duration.max(page_start + 0.05));
         let start_f_abs = (page_start * sr as f64) as usize;
         if start_f_abs < b.base_frames {
             // The page slipped out of the retained window; wait for the next one.

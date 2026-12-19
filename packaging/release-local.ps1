@@ -10,7 +10,7 @@
 
 param(
     [string]$Tag = "",
-    [string]$Repo = "myddgithub/chifi-player"
+    [string]$Repo = "myddgithub/CHIFI-Studio"
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,7 +40,7 @@ if (-not $existing) {
 }
 
 $files = @($zips | ForEach-Object { $_.FullName })
-$msi = Join-Path $Root "dist\msi\CHIFI-Player-$ver-win64.msi"
+$msi = Join-Path $Root "dist\msi\CHIFI-Studio-$ver-win64.msi"
 if (Test-Path $msi) {
     $files += $msi
 }
@@ -58,7 +58,7 @@ $titleVer = $ver
 if ($Tag -like "hifi-player-v*") {
     $titleVer = $Tag.Substring("hifi-player-v".Length)
 }
-$title = "CHIFI Player $titleVer"
+$title = "CHIFI Studio $titleVer"
 
 gh release view $Tag --repo $Repo 2>$null | Out-Null
 if ($LASTEXITCODE -eq 0) {

@@ -36,13 +36,13 @@
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
-cd ~/src/chifi-player   # 公开库 https://github.com/myddgithub/chifi-player ，按实际 clone 路径改
+cd ~/src/chifi-player   # 公开库 https://github.com/myddgithub/CHIFI-Studio ，按实际 clone 路径改
 git pull
 ./packaging/pack-macos.sh --all
 ./packaging/release-local.sh hifi-player-v0.2.8
 ```
 
-产物：`CHIFI-Player-macos-arm64.zip` / `CHIFI-Player-macos-x86_64.zip`（内含 `CHIFI Player.app`）。资料库：`~/Library/Application Support/HiFiPlayer/`。
+产物：`CHIFI-Studio-macos-arm64.zip` / `CHIFI-Studio-macos-x86_64.zip`（内含 `CHIFI Studio.app`）。资料库：`~/Library/Application Support/HiFiPlayer/`。
 
 ## B 档
 
@@ -52,7 +52,7 @@ git pull
 
 ## C 档
 
-当前是 0.2.21：播放器名 CHIFI Player。再次打开只停在上次曲目，不自动解码。找不到歌词时显示正在播放的采样率。SDK 程序对立体声 ISO 走 ASIO 1-bit。日常包改为 DoP 独占。在 0.2.9 改名之上，接上音高图、4 秒分页和普通音频边解边播。此前为 Exclusive PCM、立体声 DoP、ASIO 1-bit 主机（日常包不链接）、UPnP 渲染器推送 / Chromecast、CUE 分轨、收听配置，以及蓝牙音箱保持共享。立项说明在 `设计说明.txt`。
+当前是 0.2.21：播放器名 CHIFI Studio。再次打开只停在上次曲目，不自动解码。找不到歌词时显示正在播放的采样率。SDK 程序对立体声 ISO 走 ASIO 1-bit。日常包改为 DoP 独占。在 0.2.9 改名之上，接上音高图、4 秒分页和普通音频边解边播。此前为 Exclusive PCM、立体声 DoP、ASIO 1-bit 主机（日常包不链接）、UPnP 渲染器推送 / Chromecast、CUE 分轨、收听配置，以及蓝牙音箱保持共享。立项说明在 `设计说明.txt`。
 C 档五项都已落地。资料库目录没有改。
 
 分支：`cursor/hifi-player-macos-cfd3` · PR #3

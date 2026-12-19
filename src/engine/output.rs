@@ -284,8 +284,8 @@ pub fn fill_stereo_frames(guard: &mut SharedBuffer, frames: usize) -> Vec<f32> {
 /// Drop audio far behind the playhead so a long high-rate track does not pin
 /// gigabytes of decoded f32 in RAM. `base_frames` records the absolute frame of
 /// `samples[0]`, so positions and seeks stay valid.
-pub fn trim_consumed(b: &mut SharedBuffer, sample_rate: f64) {
-    let keep = (8.0 * sample_rate) as usize;
+pub fn trim_consumed(b: &mut SharedBuffer, sample_rate: f64, keep_secs: f64) {
+    let keep = (keep_secs.max(1.0) * sample_rate) as usize;
     let cur = b.cursor / 2;
     if cur > keep + (30.0 * sample_rate) as usize {
         let drop_frames = (cur - keep).min(b.samples.len() / 2);
@@ -580,7 +580,7 @@ mod tests {
         let mut b = SharedBuffer::new(sr as f32);
         b.samples = vec![0.25f32; sr as usize * 2 * 60]; // 60 s
         b.cursor = b.samples.len();
-        super::trim_consumed(&mut b, sr);
+        super::trim_consumed(&mut b, sr, 8.0);
         assert_eq!(b.base_frames, 52 * 48_000);
         assert!((b.cursor / 2) as f64 / sr <= 8.01);
         assert_eq!(b.samples.len() / 2, 8 * 48_000);

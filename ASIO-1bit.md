@@ -1,10 +1,10 @@
 # 在别的 Windows 上使用 ASIO 1-bit
 
-日常安装包里的 `CHIFI Player.exe` 没有编进 ASIO。把它拷到任何 Windows 电脑，都只会走 DoP，日志是 `ASIO native not in this build`。
+日常安装包里的 `CHIFI Studio.exe` 没有编进 ASIO。把它拷到任何 Windows 电脑，都只会走 DoP，日志是 `ASIO native not in this build`。
 
-能做 ASIO 原生 1-bit 的，是用 Steinberg ASIO SDK 另编的程序。发布页另外提供 `CHIFI-Player-<版本>-windows-x64-asio.zip`（本机构建，文件名形如 `CHIFI Player <版本> ASIO.exe`）；日常包仍是 ASIO 桩。把它拷到别的 **64 位 Windows** 即可。对方电脑不用再安装 ASIO SDK，SDK 只在编译这一份 exe 时需要。
+能做 ASIO 原生 1-bit 的，是用 Steinberg ASIO SDK 另编的程序。发布页另外提供 `CHIFI-Studio-<版本>-windows-x64-asio.zip`（本机构建，文件名形如 `CHIFI Studio <版本> ASIO.exe`）；日常包仍是 ASIO 桩。把它拷到别的 **64 位 Windows** 即可。对方电脑不用再安装 ASIO SDK，SDK 只在编译这一份 exe 时需要。
 
-Release 里的 `CHIFI-Player-<版本>-windows-x64.zip` 是日常包（ASIO 桩），解压后的 `CHIFI Player <版本>.exe` 不含 ASIO。不要用 ASIO 程序覆盖那个日常包。
+Release 里的 `CHIFI-Studio-<版本>-windows-x64.zip` 是日常包（ASIO 桩），解压后的 `CHIFI Studio <版本>.exe` 不含 ASIO。不要用 ASIO 程序覆盖那个日常包。
 
 ## 对方电脑要满足的条件
 
@@ -31,7 +31,7 @@ SACD ISO 先读约 2 秒再开声，其余边读边播。DSF 仍是整首读完�
 
 ## 本地编译
 
-ASIO 版既可以本机 Windows 编译（推荐，见下），也可以交给 GitHub Actions：工作流的 `build-windows-asio` 任务会在构建时下载 Steinberg ASIO SDK 2.3.3，并使用 runner 自带的 LLVM，产出 `CHIFI-Player-<版本>-windows-x64-asio.zip`。不带 ASIO 的日常包仍会在日志里写 `ASIO native not in this build` 并走 DoP。源码在公开仓库分支 `chifi-player-split`。
+ASIO 版既可以本机 Windows 编译（推荐，见下），也可以交给 GitHub Actions：工作流的 `build-windows-asio` 任务会在构建时下载 Steinberg ASIO SDK 2.3.3，并使用 runner 自带的 LLVM，产出 `CHIFI-Studio-<版本>-windows-x64-asio.zip`。不带 ASIO 的日常包仍会在日志里写 `ASIO native not in this build` 并走 DoP。源码在公开仓库分支 `chifi-player-split`。
 
 编译机需要：
 
@@ -61,7 +61,7 @@ cmd /c "call `"<VS>\VC\Auxiliary\Build\vcvars64.bat`" && set CPAL_ASIO_DIR=D:\SD
 cmd /c "call `"<VS>\VC\Auxiliary\Build\vcvars64.bat`" && set CPAL_ASIO_DIR=D:\SDKs\ASIO-SDK_2.3.4 && set HIFI_ASIO_NATIVE=1 && cargo build --release"
 ```
 
-成功时，编译日志里要有 `ASIO native DSD shim against ...\common`，或者 `compiling SDK host objects (HIFI_ASIO_NATIVE)`。`--features asio` 的产物在 `target-msvc\release`，不要用它覆盖日常 zip 里的 `CHIFI Player.exe`。
+成功时，编译日志里要有 `ASIO native DSD shim against ...\common`，或者 `compiling SDK host objects (HIFI_ASIO_NATIVE)`。`--features asio` 的产物在 `target-msvc\release`，不要用它覆盖日常 zip 里的 `CHIFI Studio.exe`。
 
 播放端另外要有能输出 DSD 的 ASIO 驱动（索尼耳放是 Sony ASIO driver）。那是运行条件，不是编译条件。
 

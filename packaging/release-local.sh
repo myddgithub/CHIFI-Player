@@ -10,7 +10,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-REPO="${REPO:-myddgithub/chifi-player}"
+REPO="${REPO:-myddgithub/CHIFI-Studio}"
 ver=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
 ver=${ver:-0.0.0}
 TAG="${1:-hifi-player-v${ver}}"
@@ -39,7 +39,7 @@ if [[ "$TAG" == hifi-player-v* ]]; then
 else
   title_ver="$ver"
 fi
-TITLE="CHIFI Player ${title_ver}"
+TITLE="CHIFI Studio ${title_ver}"
 
 echo "==> assets: ${zips[*]}"
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then

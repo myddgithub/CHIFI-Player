@@ -87,5 +87,5 @@ if (-not (Test-Path $exe)) {
 Write-Host "OK: $exe (ASIO-enabled)"
 Write-Host "Native 1-bit creates ASIO buffers and fills DSD in bufferSwitch when asio.h was found."
 Write-Host "Settings -> DSD output -> ASIO native 1-bit. If the driver rejects DSD, playback uses DoP."
-Write-Host "Do not replace dist\CHIFI-Player-windows-x64 with this exe."
+Write-Host "Do not replace dist\CHIFI-Studio-windows-x64 with this exe."
 Write-Host "MSI: .\packaging\build-msi.ps1   Sign: .\packaging\sign.ps1 -Path <file>"

@@ -22,8 +22,8 @@ fn main() {
             } else {
                 let mut res = winresource::WindowsResource::new();
                 res.set_icon("assets/icon.ico");
-                res.set("ProductName", "CHIFI Player");
-                res.set("FileDescription", "CHIFI Player");
+                res.set("ProductName", "CHIFI Studio");
+                res.set("FileDescription", "CHIFI Studio");
                 if let Err(e) = res.compile() {
                     println!("cargo:warning=winresource icon embed failed: {e}");
                 }
@@ -144,9 +144,9 @@ fn embed_resource_gnu() {
          {{\r\n\
          BLOCK \"000004b0\"\r\n\
          {{\r\n\
-         VALUE \"FileDescription\", \"CHIFI Player\"\r\n\
+         VALUE \"FileDescription\", \"CHIFI Studio\"\r\n\
          VALUE \"FileVersion\", \"{version}\"\r\n\
-         VALUE \"ProductName\", \"CHIFI Player\"\r\n\
+         VALUE \"ProductName\", \"CHIFI Studio\"\r\n\
          VALUE \"ProductVersion\", \"{version}\"\r\n\
          }}\r\n\
          }}\r\n\

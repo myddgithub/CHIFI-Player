@@ -25,4 +25,4 @@ Write-Host "Checking PyTorch..."
 & $python -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available())"
 
 Write-Host ""
-Write-Host "Done. Restart CHIFI Player; the separation panel should show this environment."
+Write-Host "Done. Restart CHIFI Studio; the separation panel should show this environment."

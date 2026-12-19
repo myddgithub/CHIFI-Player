@@ -4,7 +4,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 仓库 | `https://github.com/myddgithub/chifi-player`（公开） |
+| 仓库 | `https://github.com/myddgithub/CHIFI-Studio`（公开） |
 | 分支 | `main` |
 | 工程目录 | 仓库根目录 |
 | 当前版本 | **0.2.8**（Cargo.toml） |
@@ -23,7 +23,7 @@
 
 ```bash
 mkdir -p ~/src && cd ~/src
-git clone https://github.com/myddgithub/chifi-player.git
+git clone https://github.com/myddgithub/CHIFI-Studio.git
 cd chifi-player
 ```
 
@@ -79,13 +79,13 @@ gh release view hifi-player-v0.2.7 --repo myddgithub/mypy   # 历史 Windows 包
 source "$HOME/.cargo/env"   # 若本终端还没有 rustup
 git pull
 ./packaging/pack-macos.sh --all
-ls -lh dist/CHIFI-Player-macos-*.zip
+ls -lh dist/CHIFI-Studio-macos-*.zip
 ```
 
 成功应看到：
 
-- `dist/CHIFI-Player-macos-arm64.zip`（内含 `CHIFI Player.app`）
-- `dist/CHIFI-Player-macos-x86_64.zip`
+- `dist/CHIFI-Studio-macos-arm64.zip`（内含 `CHIFI Studio.app`）
+- `dist/CHIFI-Studio-macos-x86_64.zip`
 
 只要本机架构一个包时，可去掉 `--all`：
 
@@ -114,19 +114,19 @@ ls -lh dist/CHIFI-Player-macos-*.zip
 手动上传备选：
 
 ```bash
-gh release upload hifi-player-v0.2.8 --repo myddgithub/chifi-player --clobber dist/CHIFI-macos-*.zip
+gh release upload hifi-player-v0.2.8 --repo myddgithub/CHIFI-Studio --clobber dist/CHIFI-macos-*.zip
 # 若 tag 还不存在：
-# gh release create hifi-player-v0.2.8 --repo myddgithub/chifi-player --title "CHIFI 0.2.8" --generate-notes dist/CHIFI-macos-*.zip
+# gh release create hifi-player-v0.2.8 --repo myddgithub/CHIFI-Studio --title "CHIFI 0.2.8" --generate-notes dist/CHIFI-macos-*.zip
 ```
 
-打开页面确认资产：https://github.com/myddgithub/chifi-player/releases
+打开页面确认资产：https://github.com/myddgithub/CHIFI-Studio/releases
 
 ---
 
 ## 4. 验收
 
-1. 解压 `CHIFI-Player-macos-arm64.zip`（Apple Silicon）或 x86_64（Intel）
-2. 打开 `CHIFI Player.app`；若「已损坏」：`xattr -cr "/解压路径/CHIFI Player.app"`
+1. 解压 `CHIFI-Studio-macos-arm64.zip`（Apple Silicon）或 x86_64（Intel）
+2. 打开 `CHIFI Studio.app`；若「已损坏」：`xattr -cr "/解压路径/CHIFI Studio.app"`
 3. 能播本地 PCM；资料库目录：`~/Library/Application Support/HiFiPlayer/`
 4. macOS **没有** WASAPI 独占 / ASIO；输出是 CoreAudio 共享（设计如此）
 
@@ -140,7 +140,7 @@ gh release upload hifi-player-v0.2.8 --repo myddgithub/chifi-player --clobber di
 | `Failed to connect to 127.0.0.1 port 1082`（下 crate 失败） | 本机代理没开。先 `unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY`，或关掉终端代理插件；Apple Silicon 可先不要 `--all`，只打 arm64 |
 | `No dist/CHIFI-*.zip` | 先让 `pack-macos.sh` 成功，再跑 `release-local.sh` |
 | `不是 git 仓库` | 在家目录跑了命令；先 `cd` 进 clone |
-| `gh` 401 / 无法上传 | `gh auth login`，确认账号对 `myddgithub/chifi-player` 有写权限 |
+| `gh` 401 / 无法上传 | `gh auth login`，确认账号对 `myddgithub/CHIFI-Studio` 有写权限 |
 | 编译缺 SDK / linker | `xcode-select --install`，装完重开终端 |
 | 只要本机芯片包 | 用 `./packaging/pack-macos.sh`（不要 `--all`） |
 

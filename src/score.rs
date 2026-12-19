@@ -48,6 +48,9 @@ pub struct ScoreFile {
     /// 2 = fine scale. Missing means the older 0–4 levels.
     #[serde(default)]
     pub vibrato_scale: Option<u8>,
+    /// Analysis source: `"vocals"` or `"original"`. Missing in older files.
+    #[serde(default)]
+    pub source_stem: Option<String>,
 }
 
 impl ScoreFile {
@@ -324,6 +327,7 @@ pub fn score_from_stereo(
         vibrato_strong: vibrato == VibratoStrength::WIDE,
         vibrato_level: Some(vibrato.level()),
         vibrato_scale: Some(VibratoStrength::SCALE),
+        source_stem: None,
     }
 }
 
@@ -633,6 +637,7 @@ mod tests {
             vibrato_strong: false,
             vibrato_level: None,
             vibrato_scale: None,
+            source_stem: None,
         };
         score.notes[0].midi = 70;
         save(&path, &score).unwrap();

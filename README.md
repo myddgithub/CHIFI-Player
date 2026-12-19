@@ -1,6 +1,6 @@
 # CHIFI Studio
 
-CHIFI Studio is a desktop HiFi listening and score studio (Rust + egui), version **0.5.1**. It plays local music, keeps a library, converts audio, separates vocals, and draws a staff pitch band.
+CHIFI Studio is a desktop HiFi listening and score studio (Rust + egui), version **0.6.0**. It plays local music, keeps a library, converts audio, separates vocals, draws a staff pitch band, and can force-align lyrics onto that staff.
 
 - Windows: WASAPI shared output, optional exclusive PCM / DoP, and optional ASIO 1-bit (a prebuilt ASIO zip is attached to each release; building it yourself with the Steinberg ASIO SDK is also supported). How to build that ASIO exe on a local Windows PC, and how to use it on another PC: [ASIO-1bit.md](ASIO-1bit.md).
 - macOS: CoreAudio shared output. DSD is converted to PCM.

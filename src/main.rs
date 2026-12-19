@@ -2,6 +2,7 @@
 // Helper APIs are kept for tests and experiments; keep the build log clean.
 #![allow(dead_code)]
 
+mod align;
 mod app;
 mod brand;
 mod cast;
@@ -19,6 +20,7 @@ mod network;
 mod persist;
 mod score;
 mod score_export;
+mod study;
 mod queue;
 mod separate;
 mod textfix;
@@ -44,7 +46,16 @@ fn export_score_cli(score_json: &str) -> Result<std::path::PathBuf, String> {
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "score".into());
-    score_export::write_html(
+    let align = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".score.json"))
+        .and_then(|stem| {
+            path.parent()
+                .map(|parent| parent.join(format!("{stem}.align.json")))
+        })
+        .and_then(|align_path| crate::align::load(&align_path).ok().flatten());
+    score_export::write_html_aligned(
         &html,
         &score,
         &score_export::StaffExport {
@@ -54,6 +65,7 @@ fn export_score_cli(score_json: &str) -> Result<std::path::PathBuf, String> {
             row_secs: 10,
             ..score_export::StaffExport::default()
         },
+        align.as_ref(),
     )?;
     Ok(html)
 }

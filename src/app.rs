@@ -16,8 +16,10 @@ use crate::m3u;
 use crate::lyrics::{self, LyricsDoc, LyricsMsg, LyricsSource};
 use crate::media_keys::{MediaCmd, OsMedia};
 use crate::persist::{self, AppState, SpecRangePersist, VizModePersist};
+use crate::align::{self, AlignFile};
 use crate::score::{self, ScoreFile};
 use crate::score_export::{self, StaffExport};
+use crate::study;
 use crate::queue::{CueQueueItem, PlayQueue, QueueItem, SleepPlan};
 use crate::separate::{self, SepSettings, StemKind, StemSet};
 use crate::theme::{self, ThemeId};
@@ -310,10 +312,16 @@ pub struct HiFiApp {
     score_export_font: Option<f32>,
     /// Time-scale font size. None follows two sizes under the note-name default.
     score_export_time_font: Option<f32>,
+    /// Lyric font size on the exported staff. None keeps the default of 11.
+    score_export_lyric_font: Option<f32>,
     /// Dashed ledger lines above the five solid staff lines, 0–4.
     staff_ledger_above: u8,
     /// Dashed ledger lines below the five solid staff lines, 0–4.
     staff_ledger_below: u8,
+    /// Draw aligned lyrics under the staff.
+    staff_lyrics: bool,
+    /// Draw pinyin and tone under staff lyrics.
+    staff_pinyin_tone: bool,
     /// Accumulated pitch-class histogram and key estimate for the current track.
     key_track: Option<PathBuf>,
     key_pages: HashSet<u64>,
@@ -327,6 +335,19 @@ pub struct HiFiApp {
     score_selected: Option<usize>,
     score_job: Option<mpsc::Receiver<Result<(String, ScoreFile), String>>>,
     score_status: String,
+    align_path: Option<PathBuf>,
+    align: Option<AlignFile>,
+    /// Stem cache can appear after the track opens; scan again once it does.
+    align_checked: bool,
+    aligner: align::AlignSettings,
+    align_job: Option<align::RunningAlign>,
+    /// One-click SOFA installer (reuse venv, download code + Mandarin model).
+    sofa_installer: Option<align::SofaInstaller>,
+    sofa_install_dialog: bool,
+    sofa_install_gpu: bool,
+    sofa_install_gpu_avail: bool,
+    /// Start the pending alignment right after the SOFA installer succeeds.
+    pending_sofa_align: bool,
     /// Measured content widths of the bottom transport/mode rows (next-frame
     /// centering without relying on guessed text widths).
     transport_row_w: f32,
@@ -664,15 +685,19 @@ impl HiFiApp {
                             "Above and Below choose 0 to 4 ledger lines separately.",
                             "Right-click the staff to open it in a separate window. The height stays the same, the width starts at 75% of the screen, and the window can be resized.",
                             "After selecting a range on the staff, right-click to delete the pitch curve in that range, show only the selection, or clear the selection.",
+                            "After an alignment is loaded, each character is drawn under the staff at its aligned time. A character held across several notes gets a continuation line. Pinyin with tone numbers, such as xiao3, can be shown as well.",
                         ],
                     ),
                     (
                         "Save and export a score",
                         &[
-                            "Save score analyzes the whole track and writes pitch, notes and key beside the audio.",
+                            "Save score analyzes the whole track and writes pitch, notes and key beside the audio. When a vocal stem exists, it analyzes pure vocals.wav.",
                             "The next open loads that score. Click a note to move it down a semitone, up a semitone, or restore the detected pitch.",
+                            "Import alignment reads a Praat TextGrid or align.json. Empty intervals and SP/AP are skipped.",
+                            "Align lyrics force-aligns the current lyrics to pure vocals and writes align.json plus a TextGrid. Separate vocals first. If SOFA is missing, Install / repair SOFA downloads the code and the Mandarin singing model. It reuses the separation environment, and keeps an existing CUDA PyTorch.",
+                            "Export study data writes per-syllable CSV, JSON and TextGrid beside the audio. It needs a saved score and an alignment.",
                             "Export staff writes a white page with black ink beside the audio and opens it in the browser.",
-                            "Each exported row is 5 to 20 seconds. Row height, note size and time-scale size can be adjusted.",
+                            "Each exported row is 5 to 20 seconds. Row height, note size, time-scale size and lyric size can be adjusted separately. Lyric size defaults to 11.",
                             "The exported page can hide note names, hide solfège, or hide both.",
                         ],
                     ),
@@ -822,15 +847,19 @@ impl HiFiApp {
                             "「上加线」「下加线」可分别选择 0 到 4 条。",
                             "右键五线谱可单独窗口显示。高度保持不变，宽度先到屏幕的 75%，之后可以调整宽高。",
                             "在五线谱上拖出选区后，右键可删除该区域的音高曲线、只显示选中区域，或清除选区。",
+                            "读入对齐后，五线谱下方按时间显示每个字。一字多音时字后画延音线。也可再显示拼音和声调，例如 xiao3。",
                         ],
                     ),
                     (
                         "保存与导出曲谱",
                         &[
-                            "「保存曲谱」分析整首，把音高、音符和调性写到音频旁边。",
+                            "「保存曲谱」分析整首，把音高、音符和调性写到音频旁边。有分离人声时，按纯人声 vocals.wav 分析。",
                             "下次打开会读回这份曲谱。点某个音，可降半音、升半音或恢复原音。",
+                            "「导入对齐」读取 Praat TextGrid 或 align.json。空区间和 SP/AP 会跳过。",
+                            "「SOFA 对齐歌词」用纯人声和当前歌词做强制对齐，生成 align.json 和 TextGrid。需要先分离人声。尚未安装时，「安装 / 修复 SOFA」会下载 SOFA 和普通话歌唱模型，并复用已有的分离环境；已有 CUDA 版 PyTorch 时直接用 GPU。",
+                            "「导出研究数据」按音节写出 CSV、JSON 和 TextGrid，写到音频旁边。需要已保存的曲谱和对齐。",
                             "「导出五线谱」在音频旁边写出白底黑字的页面，并用浏览器打开。",
-                            "导出的每一行是 5 到 20 秒。行高、音名字号和时间刻度字号都可以调。",
+                            "导出的每一行是 5 到 20 秒。行高、音名字号、时间刻度字号和歌词字号都可以分开调。歌词字号默认 11。",
                             "导出页可以不显示音名、不显示唱名，或两个都不显示。",
                         ],
                     ),
@@ -974,6 +1003,10 @@ impl HiFiApp {
             .as_ref()
             .and_then(|s| s.score_export_time_font)
             .map(score_export::clamp_export_font);
+        let score_export_lyric_font = saved
+            .as_ref()
+            .and_then(|s| s.score_export_lyric_font)
+            .map(score_export::clamp_export_font);
         let staff_ledger = saved
             .as_ref()
             .map(|s| s.staff_ledger)
@@ -989,6 +1022,16 @@ impl HiFiApp {
             .and_then(|s| s.staff_ledger_below)
             .unwrap_or(staff_ledger)
             .clamp(0, 4);
+        let staff_lyrics = saved.as_ref().map(|s| s.staff_lyrics).unwrap_or(true);
+        let staff_pinyin_tone = saved
+            .as_ref()
+            .map(|s| s.staff_pinyin_tone)
+            .unwrap_or(false);
+        let mut aligner = saved
+            .as_ref()
+            .map(|s| s.aligner.clone())
+            .unwrap_or_default();
+        aligner.discover();
         // Manual key is stored per track in the score sidecar, not as one global override.
         let staff_key_override_pc = None;
         let staff_key_override_minor = false;
@@ -1312,8 +1355,18 @@ impl HiFiApp {
             score_export_height,
             score_export_font,
             score_export_time_font,
+            score_export_lyric_font,
             staff_ledger_above,
             staff_ledger_below,
+            staff_lyrics,
+            staff_pinyin_tone,
+            aligner,
+            align_job: None,
+            sofa_installer: None,
+            sofa_install_dialog: false,
+            sofa_install_gpu: false,
+            sofa_install_gpu_avail: false,
+            pending_sofa_align: false,
             key_track: None,
             key_pages: HashSet::new(),
             key_hist: [0.0; 12],
@@ -1325,6 +1378,9 @@ impl HiFiApp {
             score_selected: None,
             score_job: None,
             score_status: String::new(),
+            align_path: None,
+            align: None,
+            align_checked: false,
             transport_row_w: 0.0,
             modes_row_w: 0.0,
             page_play: None,
@@ -1589,9 +1645,13 @@ impl HiFiApp {
             score_export_height: self.score_export_height,
             score_export_font: self.score_export_font,
             score_export_time_font: self.score_export_time_font,
+            score_export_lyric_font: self.score_export_lyric_font,
             staff_ledger: self.staff_ledger_above,
             staff_ledger_above: Some(self.staff_ledger_above),
             staff_ledger_below: Some(self.staff_ledger_below),
+            staff_lyrics: self.staff_lyrics,
+            staff_pinyin_tone: self.staff_pinyin_tone,
+            aligner: self.aligner.clone(),
             dsp: self.dsp.clone(),
             eq_preset: self.eq_preset.map(|s| s.to_string()),
             last_track_path: self
@@ -5250,6 +5310,12 @@ impl HiFiApp {
             return;
         };
         if self.score_track.as_deref() == Some(query.key.as_str()) {
+            if self.align.is_none() && !self.align_checked {
+                if let Some(audio) = self.lyrics_local_path.clone() {
+                    let stem = query.sidecar_stem.clone();
+                    self.load_align_for_track(&audio, stem.as_deref());
+                }
+            }
             return;
         }
         let key = query.key.clone();
@@ -5259,6 +5325,9 @@ impl HiFiApp {
         self.pitch_cuts.clear();
         self.score = None;
         self.score_status.clear();
+        self.align = None;
+        self.align_path = None;
+        self.align_checked = false;
         self.staff_key_override_pc = None;
         self.staff_key_override_minor = false;
         self.key_pages.clear();
@@ -5269,6 +5338,8 @@ impl HiFiApp {
             self.score_path = None;
             return;
         };
+        self.align_path = align::align_path(&audio, stem.as_deref());
+        self.load_align_for_track(&audio, stem.as_deref());
         let Some(path) = score::score_path(&audio, stem.as_deref()) else {
             self.score_path = None;
             return;
@@ -5324,8 +5395,11 @@ impl HiFiApp {
                 .unwrap_or_else(|| score_export::default_export_font(self.score_export_secs)),
             font_custom: self.score_export_font.is_some(),
             time_font_size: self.score_export_time_font,
+            lyric_font_size: self.score_export_lyric_font,
+            show_lyrics: self.staff_lyrics,
+            show_pinyin_tone: self.staff_pinyin_tone,
         };
-        match score_export::write_html(&html_path, score, &opts) {
+        match score_export::write_html_aligned(&html_path, score, &opts, self.align.as_ref()) {
             Ok(()) => {
                 self.score_status = self.tr().t("score_exported");
                 Self::open_path_in_os(&html_path);
@@ -5383,12 +5457,26 @@ impl HiFiApp {
         let Some(path) = snap.path.clone() else {
             return;
         };
-        let (source, start, end) = if self.is_stem_path(&path) {
-            (path, 0.0, None)
+        let vocals = self
+            .sep_stems
+            .as_ref()
+            .and_then(|stems| stems.vocals.clone())
+            .filter(|vocals| vocals.is_file());
+        let (source, start, end, source_stem) = if let Some(vocals) = vocals {
+            (vocals, 0.0, None, "vocals")
+        } else if self.is_vocals_path(&path) {
+            (path, 0.0, None, "vocals")
+        } else if self.is_stem_path(&path) {
+            (path, 0.0, None, "original")
         } else if let Some(track) = self.current_cue_track(Some(&path)) {
-            (track.audio.clone(), track.start_secs, track.end_secs)
+            (
+                track.audio.clone(),
+                track.start_secs,
+                track.end_secs,
+                "original",
+            )
         } else {
-            (path, 0.0, None)
+            (path, 0.0, None, "original")
         };
         let params = self.pitch_params;
         let vibrato = self.vibrato_strength();
@@ -5398,10 +5486,310 @@ impl HiFiApp {
         let _ = std::thread::Builder::new()
             .name("hifi-score".into())
             .spawn(move || {
-                let result = score::analyze_track(&source, start, end, params, vibrato)
-                    .map(|file| (track_key, file));
+                let result = score::analyze_track(&source, start, end, params, vibrato).map(
+                    |mut file| {
+                        file.source_stem = Some(source_stem.into());
+                        (track_key, file)
+                    },
+                );
                 let _ = tx.send(result);
             });
+    }
+
+    fn is_vocals_path(&self, path: &Path) -> bool {
+        self.sep_stems.as_ref().is_some_and(|stems| {
+            stems
+                .vocals
+                .as_deref()
+                .is_some_and(|vocals| m3u::same_path(vocals, path))
+                || m3u::same_path(&stems.dir.join("vocals_hf.wav"), path)
+        })
+    }
+
+    fn load_align_for_track(&mut self, audio: &Path, sidecar_stem: Option<&str>) {
+        let stem_dir = self
+            .sep_stems
+            .as_ref()
+            .map(|stems| stems.dir.clone())
+            .or_else(|| Some(separate::cache_dir(audio)));
+        self.align_checked = true;
+        let Some(source) = align::find_align_source(audio, sidecar_stem, stem_dir.as_deref()) else {
+            return;
+        };
+        match align::load_any(&source) {
+            Ok(file) => {
+                if let Some(dest) = self.align_path.clone() {
+                    if dest != source {
+                        let _ = align::save(&dest, &file);
+                    }
+                }
+                self.align = Some(file);
+                if self.score_status.is_empty() {
+                    self.score_status = self.tr().t("align_loaded");
+                }
+            }
+            Err(err) => {
+                self.score_status = format!("{}: {err}", self.tr().t("align_failed"));
+            }
+        }
+    }
+
+    fn import_align(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Alignment", &["TextGrid", "textgrid", "json"])
+            .pick_file()
+        else {
+            return;
+        };
+        match align::load_any(&path) {
+            Ok(file) => {
+                if let Some(dest) = self.align_path.clone() {
+                    if let Err(err) = align::save(&dest, &file) {
+                        self.score_status = err;
+                        return;
+                    }
+                }
+                self.align = Some(file);
+                self.score_status = self.tr().t("align_loaded");
+            }
+            Err(err) => self.score_status = format!("{}: {err}", self.tr().t("align_failed")),
+        }
+    }
+
+    fn choose_sofa_dir(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            self.aligner.sofa_dir = dir;
+            if self.aligner.dictionary_path.as_os_str().is_empty() {
+                self.aligner.dictionary_path = self.aligner.dictionary();
+            }
+            self.mark_persist();
+        }
+    }
+
+    fn choose_sofa_model(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("SOFA model", &["ckpt", "onnx"])
+            .pick_file()
+        {
+            self.aligner.model_path = path;
+            self.mark_persist();
+        }
+    }
+
+    fn sofa_runtime_ready(&mut self) -> bool {
+        self.aligner.discover();
+        self.aligner.ready().is_ok() && align::deps_ready(&self.aligner.python())
+    }
+
+    fn open_sofa_install(&mut self, pending_align: bool) {
+        if self.sofa_installer.is_some() || self.installer.is_some() {
+            self.score_status = self.tr().t("sofa_install_busy");
+            return;
+        }
+        self.sofa_install_dialog = true;
+        self.pending_sofa_align = pending_align;
+        self.sofa_install_gpu_avail = separate::has_nvidia();
+        self.sofa_install_gpu = self.sofa_install_gpu_avail;
+        if pending_align {
+            self.score_status = self.tr().t("sofa_need_setup");
+        }
+    }
+
+    fn start_sofa_align(&mut self) {
+        if self.align_job.is_some() || self.sofa_installer.is_some() {
+            return;
+        }
+        let Some(vocals) = self
+            .sep_stems
+            .as_ref()
+            .and_then(|stems| stems.vocals.clone())
+            .filter(|path| path.is_file())
+        else {
+            self.score_status = self.tr().t("sofa_need_vocals");
+            return;
+        };
+        let Some(audio) = self.lyrics_local_path.clone() else {
+            self.score_status = self.tr().t("sofa_need_lyrics");
+            return;
+        };
+        if !self.sofa_runtime_ready() {
+            self.open_sofa_install(true);
+            return;
+        }
+        let stem = self
+            .lyrics_query
+            .as_ref()
+            .and_then(|query| query.sidecar_stem.clone());
+        let lyrics_path = lyrics::find_local_lrc(&audio, stem.as_deref()).or_else(|| {
+            if self.lyrics.lines.is_empty() {
+                return None;
+            }
+            let temp = crate::persist::data_dir().join("sofa-lyrics.lrc");
+            lyrics::save_local(&self.lyrics, &audio, stem.as_deref())
+                .ok()
+                .or_else(|| {
+                    std::fs::write(&temp, lyrics::render_lrc(&self.lyrics)).ok()?;
+                    Some(temp)
+                })
+        });
+        let Some(lyrics_path) = lyrics_path else {
+            self.score_status = self.tr().t("sofa_need_lyrics");
+            return;
+        };
+        let Some(out_align) = self.align_path.clone().or_else(|| align::align_path(&audio, stem.as_deref()))
+        else {
+            self.score_status = self.tr().t("sofa_need_lyrics");
+            return;
+        };
+        let out_textgrid = out_align.with_extension("TextGrid");
+        let work_dir = crate::persist::data_dir().join("sofa-work");
+        let log_path = crate::persist::data_dir().join("align.log");
+        let cue_start = self
+            .lyrics_query
+            .as_ref()
+            .and_then(|query| query.start_secs)
+            .unwrap_or(0.0);
+        let mut time_shift = -self.lyrics_offset_secs;
+        if !self.lyrics_track_relative {
+            time_shift -= cue_start;
+        }
+        let request = align::AlignRequest {
+            vocals,
+            lyrics: lyrics_path,
+            out_align,
+            out_textgrid,
+            work_dir,
+            log_path,
+            time_shift,
+            settings: self.aligner.clone(),
+        };
+        match align::RunningAlign::start(request) {
+            Ok(job) => {
+                self.align_job = Some(job);
+                self.score_status = self.tr().t("sofa_working");
+            }
+            Err(err) => self.score_status = format!("{}: {err}", self.tr().t("align_failed")),
+        }
+    }
+
+    fn poll_sofa_install(&mut self) {
+        let install_result = self.sofa_installer.as_mut().and_then(|installer| installer.poll());
+        let progress = self.sofa_installer.as_ref().map(|installer| {
+            (installer.step, installer.last_line.clone())
+        });
+        if install_result.is_none() {
+            if let Some((step, last_line)) = progress {
+                let step = match step {
+                    0 => self.tr().t("sofa_step_env"),
+                    1 => self.tr().t("sofa_step_deps"),
+                    2 => self.tr().t("sofa_step_torch"),
+                    3 => self.tr().t("sofa_step_code"),
+                    _ => self.tr().t("sofa_step_model"),
+                };
+                self.score_status = if last_line.is_empty() {
+                    format!("{} {step}", self.tr().t("sofa_install_running"))
+                } else {
+                    format!(
+                        "{} {step} · {}",
+                        self.tr().t("sofa_install_running"),
+                        last_line
+                    )
+                };
+            }
+        }
+        let Some(result) = install_result else {
+            return;
+        };
+        self.sofa_installer = None;
+        match result {
+            Ok(()) => {
+                self.aligner.discover();
+                self.mark_persist();
+                self.score_status = self.tr().t("sofa_install_done");
+                let again = self.pending_sofa_align;
+                self.pending_sofa_align = false;
+                if again {
+                    self.start_sofa_align();
+                }
+            }
+            Err(err) => {
+                self.pending_sofa_align = false;
+                self.score_status = format!("{}: {err}", self.tr().t("sofa_install_failed"));
+            }
+        }
+    }
+
+    fn poll_align_job(&mut self) {
+        let Some(job) = self.align_job.as_mut() else {
+            return;
+        };
+        let result = job.poll();
+        let last_line = job.last_line.clone();
+        if result.is_none() {
+            if !last_line.is_empty() {
+                self.score_status = format!("{} {}", self.tr().t("sofa_working"), last_line);
+            }
+            return;
+        }
+        let Some(result) = result else {
+            return;
+        };
+        self.align_job = None;
+        match result {
+            Ok(path) => match align::load(&path) {
+                Ok(Some(file)) => {
+                    self.align = Some(file);
+                    self.align_checked = true;
+                    self.score_status = self.tr().t("sofa_done");
+                }
+                Ok(None) => self.score_status = self.tr().t("align_failed"),
+                Err(err) => self.score_status = format!("{}: {err}", self.tr().t("align_failed")),
+            },
+            Err(err) => self.score_status = format!("{}: {err}", self.tr().t("align_failed")),
+        }
+    }
+
+    fn export_study(&mut self) {
+        let Some(score) = self.score.as_ref().filter(|score| score.has_notes()) else {
+            self.score_status = self.tr().t("study_need");
+            return;
+        };
+        let Some(align) = self.align.as_ref().filter(|align| align.has_syllables()) else {
+            self.score_status = self.tr().t("study_need");
+            return;
+        };
+        let Some(audio) = self.lyrics_local_path.clone() else {
+            self.score_status = self.tr().t("study_need");
+            return;
+        };
+        let stem = self
+            .lyrics_query
+            .as_ref()
+            .and_then(|query| query.sidecar_stem.clone());
+        let Some(csv_path) = align::study_path(&audio, stem.as_deref(), "study.csv") else {
+            self.score_status = self.tr().t("study_need");
+            return;
+        };
+        let Some(json_path) = align::study_path(&audio, stem.as_deref(), "study.json") else {
+            self.score_status = self.tr().t("study_need");
+            return;
+        };
+        let Some(textgrid_path) = align::study_path(&audio, stem.as_deref(), "study.TextGrid") else {
+            self.score_status = self.tr().t("study_need");
+            return;
+        };
+        let title = csv_path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "study".into());
+        let built = study::build_study(&title, score, align);
+        match study::export_all(&csv_path, &json_path, &textgrid_path, &built, score) {
+            Ok(()) => {
+                self.score_status = self.tr().t("study_exported");
+                Self::open_path_in_os(&csv_path);
+            }
+            Err(err) => self.score_status = err,
+        }
     }
 
     fn poll_score_job(&mut self) {
@@ -6421,6 +6809,9 @@ impl HiFiApp {
                     .is_some_and(|key| m3u::same_path(key, &path));
                 if current && self.sep_stems.is_none() {
                     self.sep_stems = stems.filter(|set| set.any());
+                    if self.align.is_none() {
+                        self.align_checked = false;
+                    }
                     self.stem_view = StemKind::Original;
                 }
             }
@@ -6565,7 +6956,7 @@ impl HiFiApp {
     }
 
     fn start_separation(&mut self) {
-        if self.sep_job.is_some() || self.installer.is_some() {
+        if self.sep_job.is_some() || self.installer.is_some() || self.sofa_installer.is_some() {
             return;
         }
         // Guard against a stale/truncated model name even before the first save.
@@ -6743,6 +7134,9 @@ impl HiFiApp {
                     .is_some_and(|key| m3u::same_path(key, &base))
                 {
                     self.sep_stems = Some(set);
+                    if self.align.is_none() {
+                        self.align_checked = false;
+                    }
                     self.stem_view = StemKind::Original;
                 }
                 self.status_line = self.tr().t("sep_done");
@@ -6896,6 +7290,12 @@ impl HiFiApp {
                 });
             });
         if confirm {
+            if self.sofa_installer.is_some() {
+                self.install_dialog = false;
+                self.pending_separate = false;
+                self.sep_failed(&self.tr().t("sofa_install_busy"));
+                return;
+            }
             match separate::install(self.install_gpu) {
                 Ok(inst) => {
                     self.installer = Some(inst);
@@ -6914,15 +7314,79 @@ impl HiFiApp {
         }
     }
 
+    /// Prompt shown when SOFA is missing; installs on confirm.
+    fn sofa_install_window(&mut self, ctx: &egui::Context) {
+        if !self.sofa_install_dialog || self.sofa_installer.is_some() {
+            return;
+        }
+        let tr = self.tr();
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new(tr.t("sofa_install_title"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(egui::RichText::new(tr.t("sofa_install_body")).color(theme::TEXT()));
+                ui.add_space(6.0);
+                if self.sofa_install_gpu_avail {
+                    ui.checkbox(
+                        &mut self.sofa_install_gpu,
+                        egui::RichText::new(tr.t("sofa_install_gpu")).color(theme::TEXT_BRIGHT()),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(tr.t("sofa_install_no_gpu"))
+                            .color(theme::TEXT_DIM())
+                            .small(),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(tr.t("sofa_install_go")).clicked() {
+                        confirm = true;
+                    }
+                    if ui.button(tr.t("sep_cancel")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            if self.installer.is_some() {
+                self.sofa_install_dialog = false;
+                self.pending_sofa_align = false;
+                self.score_status = self.tr().t("sofa_install_busy");
+                return;
+            }
+            match align::install_sofa(self.sofa_install_gpu) {
+                Ok(installer) => {
+                    self.sofa_installer = Some(installer);
+                    self.sofa_install_dialog = false;
+                    self.score_status = self.tr().t("sofa_install_started");
+                }
+                Err(err) => {
+                    self.sofa_install_dialog = false;
+                    self.pending_sofa_align = false;
+                    self.score_status = format!("{}: {err}", self.tr().t("sofa_install_failed"));
+                }
+            }
+        } else if cancel || !open {
+            self.sofa_install_dialog = false;
+            self.pending_sofa_align = false;
+        }
+    }
+
     fn draw_sep_panel(&mut self, ui: &mut egui::Ui) {
         let tr = self.tr();
         let bright = |s: &str| egui::RichText::new(s).color(theme::TEXT_BRIGHT());
         compact_panel_style(ui);
         egui::ScrollArea::vertical().show(ui, |ui| {
             compact_panel_style(ui);
-            // Shiyun has many stacked slider groups; a little more breathing
-            // room than Settings keeps them from looking cramped.
-            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(
                 bright(&tr.t("sep_section"))
                     .strong()
@@ -6952,45 +7416,50 @@ impl HiFiApp {
 
         let mut want: Option<StemKind> = None;
         let mut save_shifted = false;
-        ui.horizontal(|ui| {
-            for kind in [StemKind::Original, StemKind::Vocals, StemKind::Instrumental] {
-                let enabled = match kind {
-                    StemKind::Original => true,
-                    _ => set.as_ref().and_then(|s| s.path(kind)).is_some(),
-                };
-                if ui
-                    .add_enabled(
-                        enabled,
-                        egui::SelectableLabel::new(
-                            self.stem_view == kind,
-                            bright(&tr.t(kind.key())),
-                        ),
-                    )
-                    .clicked()
-                {
-                    want = Some(kind);
-                }
-                if kind == StemKind::Instrumental {
-                    let shift = self.engine.snapshot().pitch_semitones;
-                    let can_save = shift != 0
-                        && self.shift_save_rx.is_none()
-                        && set
-                            .as_ref()
-                            .and_then(|s| s.instrumental.as_ref())
-                            .is_some();
-                    let save = ui.add_enabled(
-                        can_save,
-                        egui::Button::new(bright(&tr.t("transpose_save"))).small(),
-                    );
-                    let save = if can_save {
-                        save.on_hover_text(tr.t("transpose_save_tip"))
-                    } else {
-                        save.on_hover_text(tr.t("transpose_save_need"))
-                    };
-                    if save.clicked() {
-                        save_shifted = true;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bright(&tr.t("sep_listen")).small());
+            let selected = tr.t(self.stem_view.key());
+            egui::ComboBox::from_id_salt("stem_view_combo")
+                .selected_text(bright(&selected))
+                .width(88.0)
+                .show_ui(ui, |ui| {
+                    for kind in [StemKind::Original, StemKind::Vocals, StemKind::Instrumental] {
+                        let enabled = match kind {
+                            StemKind::Original => true,
+                            _ => set.as_ref().and_then(|s| s.path(kind)).is_some(),
+                        };
+                        if ui
+                            .add_enabled(
+                                enabled,
+                                egui::SelectableLabel::new(
+                                    self.stem_view == kind,
+                                    bright(&tr.t(kind.key())),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            want = Some(kind);
+                        }
                     }
-                }
+                });
+            let shift = self.engine.snapshot().pitch_semitones;
+            let can_save = shift != 0
+                && self.shift_save_rx.is_none()
+                && set
+                    .as_ref()
+                    .and_then(|s| s.instrumental.as_ref())
+                    .is_some();
+            let save = ui.add_enabled(
+                can_save,
+                egui::Button::new(bright(&tr.t("transpose_save"))).small(),
+            );
+            let save = if can_save {
+                save.on_hover_text(tr.t("transpose_save_tip"))
+            } else {
+                save.on_hover_text(tr.t("transpose_save_need"))
+            };
+            if save.clicked() {
+                save_shifted = true;
             }
         });
         if let Some(kind) = want {
@@ -7000,32 +7469,36 @@ impl HiFiApp {
             self.save_shifted_instrumental();
         }
 
-        ui.add_space(2.0);
         let shift = self.engine.snapshot().pitch_semitones;
-        ui.horizontal(|ui| {
-            ui.label(bright(&tr.t("transpose")).size(12.0))
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bright(&tr.t("transpose")).small())
                 .on_hover_text(tr.t("transpose_tip"));
-            if ui
-                .small_button(tr.t("transpose_down"))
-                .on_hover_text(tr.t("transpose_tip"))
-                .clicked()
-            {
-                self.engine
-                    .send(EngineCommand::SetPitchShift((shift - 1).clamp(-12, 12)));
-            }
+            let mut next = shift;
             let label = if shift > 0 {
                 format!("+{shift}")
             } else {
                 shift.to_string()
             };
-            ui.label(bright(&tr.tf("transpose_value", label)).size(12.0));
-            if ui
-                .small_button(tr.t("transpose_up"))
-                .on_hover_text(tr.t("transpose_tip"))
-                .clicked()
-            {
-                self.engine
-                    .send(EngineCommand::SetPitchShift((shift + 1).clamp(-12, 12)));
+            egui::ComboBox::from_id_salt("transpose_combo")
+                .selected_text(bright(&tr.tf("transpose_value", label)))
+                .width(96.0)
+                .show_ui(ui, |ui| {
+                    for value in -12..=12 {
+                        let text = if value > 0 {
+                            format!("+{value}")
+                        } else {
+                            value.to_string()
+                        };
+                        ui.selectable_value(
+                            &mut next,
+                            value,
+                            bright(&tr.tf("transpose_value", text)),
+                        )
+                        .on_hover_text(tr.t("transpose_tip"));
+                    }
+                });
+            if next != shift {
+                self.engine.send(EngineCommand::SetPitchShift(next.clamp(-12, 12)));
             }
             if shift != 0
                 && ui
@@ -7157,20 +7630,13 @@ impl HiFiApp {
             self.start_separation();
         }
 
-        ui.label(bright(&tr.t("sep_cmd")).small());
-        if ui
-            .add(egui::TextEdit::singleline(&mut self.separator.cmd).desired_width(f32::INFINITY))
-            .changed()
-        {
-            self.mark_persist();
-        }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(bright(&tr.t("sep_model")).small())
                 .on_hover_text(tr.t("sep_model_tip"));
             let before = self.separator.model.clone();
             egui::ComboBox::from_id_salt("sep_model_combo")
                 .selected_text(bright(&before))
-                .width(160.0)
+                .width(148.0)
                 .show_ui(ui, |ui| {
                     for (name, key) in SEP_MODELS {
                         ui.selectable_value(
@@ -7181,7 +7647,6 @@ impl HiFiApp {
                         .on_hover_text(tr.t(key));
                     }
                     if !SEP_MODELS.iter().any(|(n, _)| *n == before) {
-                        // Keep a name saved by an older build selectable.
                         ui.selectable_value(
                             &mut self.separator.model,
                             before.clone(),
@@ -7192,22 +7657,20 @@ impl HiFiApp {
             if self.separator.model != before {
                 self.mark_persist();
             }
+            if ui
+                .small_button(bright(&tr.t("install_repair")))
+                .on_hover_text(tr.t("install_repair_tip"))
+                .clicked()
+            {
+                self.install_dialog = true;
+                self.pending_separate = false;
+                self.install_gpu_avail = separate::has_nvidia();
+                self.install_gpu = self.install_gpu_avail;
+            }
         });
-        if ui
-            .checkbox(&mut self.separator.sidecar, bright(&tr.t("sep_sidecar")))
-            .changed()
-        {
-            self.sep_stems = None;
-            self.sep_base = None;
-            self.sep_key = None;
-            self.sep_cue_index = None;
-            self.sep_cue_start = 0.0;
-            self.sep_cue_end = None;
-            self.mark_persist();
-        }
 
         let vocals = set.as_ref().and_then(|s| s.vocals.as_ref()).cloned();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
                     vocals.is_some(),
@@ -7223,26 +7686,37 @@ impl HiFiApp {
                 Self::open_path_in_os(&dir);
             }
         });
-        let env = separate::venv_python()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "python (PATH)".into());
-        ui.label(bright(&tr.tf("sep_env", env)).small());
-        let gpu = match self.sep_gpu {
-            Some(true) => tr.t("sep_gpu_on"),
-            Some(false) => tr.t("sep_gpu_off"),
-            None => tr.t("sep_gpu_check"),
-        };
-        ui.label(bright(&gpu).small());
-        if ui
-            .small_button(bright(&tr.t("install_repair")))
-            .on_hover_text(tr.t("install_repair_tip"))
-            .clicked()
-        {
-            self.install_dialog = true;
-            self.pending_separate = false;
-            self.install_gpu_avail = separate::has_nvidia();
-            self.install_gpu = self.install_gpu_avail;
-        }
+        ui.collapsing(bright(&tr.t("sep_advanced")), |ui| {
+            ui.label(bright(&tr.t("sep_cmd")).small());
+            if ui
+                .add(egui::TextEdit::singleline(&mut self.separator.cmd).desired_width(f32::INFINITY))
+                .changed()
+            {
+                self.mark_persist();
+            }
+            if ui
+                .checkbox(&mut self.separator.sidecar, bright(&tr.t("sep_sidecar")))
+                .changed()
+            {
+                self.sep_stems = None;
+                self.sep_base = None;
+                self.sep_key = None;
+                self.sep_cue_index = None;
+                self.sep_cue_start = 0.0;
+                self.sep_cue_end = None;
+                self.mark_persist();
+            }
+            let env = separate::venv_python()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "python (PATH)".into());
+            ui.label(bright(&tr.tf("sep_env", env)).small());
+            let gpu = match self.sep_gpu {
+                Some(true) => tr.t("sep_gpu_on"),
+                Some(false) => tr.t("sep_gpu_off"),
+                None => tr.t("sep_gpu_check"),
+            };
+            ui.label(bright(&gpu).small());
+        });
 
         ui.separator();
         ui.label(
@@ -7254,43 +7728,49 @@ impl HiFiApp {
         if self.dsd_mode.wants_bitperfect() {
             ui.label(bright(&tr.t("viz_hidden_direct")).small());
         }
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(
-                    self.viz_mode == VizModePersist::Spectrogram,
-                    bright(&tr.t("viz_spectrogram")),
-                )
-                .clicked()
-            {
-                self.viz_mode = VizModePersist::Spectrogram;
-                self.mark_persist();
-            }
-            let pitch = ui
-                .selectable_label(
-                    self.viz_mode == VizModePersist::Pitch,
-                    bright(&tr.t("viz_pitch")),
-                )
-                .on_hover_text(tr.t("viz_pitch_hint"));
-            if pitch.clicked() {
-                self.viz_mode = VizModePersist::Pitch;
-                self.mark_persist();
-            }
-            let staff = ui
-                .selectable_label(
-                    self.viz_mode == VizModePersist::Staff,
-                    bright(&tr.t("viz_staff")),
-                )
-                .on_hover_text(tr.t("viz_staff_hint"));
-            if staff.clicked() {
-                self.viz_mode = VizModePersist::Staff;
-                self.mark_persist();
-            }
-        });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(bright(&tr.t("viz_view")).small())
+                .on_hover_text(tr.t("viz_section_tip"));
+            let view_tip = match self.viz_mode {
+                VizModePersist::Spectrogram => tr.t("viz_section_tip"),
+                VizModePersist::Pitch => tr.t("viz_pitch_hint"),
+                VizModePersist::Staff => tr.t("viz_staff_hint"),
+            };
+            let view_label = match self.viz_mode {
+                VizModePersist::Spectrogram => tr.t("viz_spectrogram"),
+                VizModePersist::Pitch => tr.t("viz_pitch"),
+                VizModePersist::Staff => tr.t("viz_staff"),
+            };
+            egui::ComboBox::from_id_salt("viz_mode_combo")
+                .selected_text(bright(&view_label))
+                .width(88.0)
+                .show_ui(ui, |ui| {
+                    for (mode, key, tip) in [
+                        (
+                            VizModePersist::Spectrogram,
+                            "viz_spectrogram",
+                            "viz_section_tip",
+                        ),
+                        (VizModePersist::Pitch, "viz_pitch", "viz_pitch_hint"),
+                        (VizModePersist::Staff, "viz_staff", "viz_staff_hint"),
+                    ] {
+                        if ui
+                            .selectable_label(self.viz_mode == mode, bright(&tr.t(key)))
+                            .on_hover_text(tr.t(tip))
+                            .clicked()
+                        {
+                            self.viz_mode = mode;
+                            self.mark_persist();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text(view_tip);
             ui.label(bright(&tr.t("viz_spec_range")).small())
                 .on_hover_text(tr.t("viz_spec_range_tip"));
             egui::ComboBox::from_id_salt("spec_range")
                 .selected_text(bright(&tr.t(self.spec_range.label_key())))
+                .width(80.0)
                 .show_ui(ui, |ui| {
                     for mode in [
                         SpecRangePersist::Auto,
@@ -7310,52 +7790,77 @@ impl HiFiApp {
                             self.mark_persist();
                         }
                     }
-                });
-        })
-        .response
-        .on_hover_text(tr.t("viz_spec_range_tip"));
+                })
+                .response
+                .on_hover_text(tr.t("viz_spec_range_tip"));
+        });
         if self.viz_mode == VizModePersist::Staff {
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .checkbox(
-                        &mut self.staff_notes,
-                        bright(&tr.t("viz_staff_notes")),
-                    )
-                    .on_hover_text(tr.t("viz_staff_notes_tip"))
-                    .changed()
-                {
-                    if self.staff_notes {
-                        self.staff_jianpu = false;
-                    }
-                    self.mark_persist();
-                }
-                if ui
-                    .checkbox(
-                        &mut self.staff_jianpu,
-                        bright(&tr.t("viz_staff_jianpu")),
-                    )
-                    .on_hover_text(tr.t("viz_staff_jianpu_tip"))
-                    .changed()
-                {
-                    if self.staff_jianpu {
-                        self.staff_notes = false;
-                    }
+                ui.label(bright(&tr.t("staff_label")).small());
+                let label_mode = if self.staff_jianpu {
+                    2u8
+                } else if self.staff_notes {
+                    1
+                } else {
+                    0
+                };
+                let label_text = match label_mode {
+                    1 => tr.t("viz_staff_notes"),
+                    2 => tr.t("viz_staff_jianpu"),
+                    _ => tr.t("staff_label_none"),
+                };
+                let label_tip = match label_mode {
+                    1 => tr.t("viz_staff_notes_tip"),
+                    2 => tr.t("viz_staff_jianpu_tip"),
+                    _ => tr.t("staff_label"),
+                };
+                let mut next_label = label_mode;
+                egui::ComboBox::from_id_salt("staff_label_combo")
+                    .selected_text(bright(&label_text))
+                    .width(72.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut next_label, 0, bright(&tr.t("staff_label_none")));
+                        ui.selectable_value(&mut next_label, 1, bright(&tr.t("viz_staff_notes")))
+                            .on_hover_text(tr.t("viz_staff_notes_tip"));
+                        ui.selectable_value(&mut next_label, 2, bright(&tr.t("viz_staff_jianpu")))
+                            .on_hover_text(tr.t("viz_staff_jianpu_tip"));
+                    })
+                    .response
+                    .on_hover_text(label_tip);
+                if next_label != label_mode {
+                    self.staff_notes = next_label == 1;
+                    self.staff_jianpu = next_label == 2;
                     self.mark_persist();
                 }
                 ui.label(bright(&tr.t("viz_staff_vibrato")).small())
                     .on_hover_text(tr.t("viz_staff_vibrato_tip"));
                 let vibrato_before = self.staff_vibrato_level;
-                let mut level = self.staff_vibrato_level;
-                ui.add(
-                    egui::Slider::new(&mut level, 0..=crate::score::VibratoStrength::MAX_LEVEL)
-                        .integer()
-                        .show_value(true),
-                )
-                .on_hover_text(tr.t("viz_staff_vibrato_tip"));
-                self.staff_vibrato_level = level;
-                if self.staff_vibrato_level == 0 {
-                    ui.label(bright(&tr.t("viz_staff_vibrato_off")).small());
-                }
+                let vibrato_text = if vibrato_before == 0 {
+                    tr.t("viz_staff_vibrato_off")
+                } else {
+                    vibrato_before.to_string()
+                };
+                egui::ComboBox::from_id_salt("staff_vibrato_combo")
+                    .selected_text(bright(&vibrato_text))
+                    .width(56.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.staff_vibrato_level,
+                            0,
+                            bright(&tr.t("viz_staff_vibrato_off")),
+                        )
+                        .on_hover_text(tr.t("viz_staff_vibrato_tip"));
+                        for level in 1..=crate::score::VibratoStrength::MAX_LEVEL {
+                            ui.selectable_value(
+                                &mut self.staff_vibrato_level,
+                                level,
+                                bright(&level.to_string()),
+                            )
+                            .on_hover_text(tr.t("viz_staff_vibrato_tip"));
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr.t("viz_staff_vibrato_tip"));
                 if self.staff_vibrato_level != vibrato_before {
                     self.mark_persist();
                 }
@@ -7402,6 +7907,25 @@ impl HiFiApp {
                     self.mark_persist();
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(&mut self.staff_lyrics, bright(&tr.t("staff_lyrics")))
+                    .on_hover_text(tr.t("staff_lyrics_tip"))
+                    .changed()
+                {
+                    self.mark_persist();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.staff_pinyin_tone,
+                        bright(&tr.t("staff_pinyin")),
+                    )
+                    .on_hover_text(tr.t("staff_pinyin_tip"))
+                    .changed()
+                {
+                    self.mark_persist();
+                }
+            });
             if self.staff_jianpu {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(bright(&tr.t("key_tonic")).small());
@@ -7441,19 +7965,25 @@ impl HiFiApp {
                                 }
                             }
                         });
-                    if self.staff_key_override_pc.is_some()
-                        && ui
-                            .checkbox(
-                                &mut self.staff_key_override_minor,
-                                bright(&tr.t("key_minor")),
-                            )
-                            .on_hover_text(tr.t("key_manual_hint"))
-                            .changed()
-                    {
-                        self.apply_track_key(
-                            self.staff_key_override_pc,
-                            self.staff_key_override_minor,
-                        );
+                    if self.staff_key_override_pc.is_some() {
+                        let mut minor = self.staff_key_override_minor;
+                        let mode_label = if minor {
+                            tr.t("key_minor")
+                        } else {
+                            tr.t("key_major")
+                        };
+                        egui::ComboBox::from_id_salt("staff_key_mode")
+                            .selected_text(bright(&mode_label))
+                            .width(72.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut minor, false, bright(&tr.t("key_major")));
+                                ui.selectable_value(&mut minor, true, bright(&tr.t("key_minor")));
+                            })
+                            .response
+                            .on_hover_text(tr.t("key_manual_hint"));
+                        if minor != self.staff_key_override_minor {
+                            self.apply_track_key(self.staff_key_override_pc, minor);
+                        }
                     }
                 });
                 if self.staff_key_override_pc.is_some() {
@@ -7464,7 +7994,7 @@ impl HiFiApp {
                 let busy = self.score_job.is_some();
                 if ui
                     .add_enabled(!busy && self.score_track.is_some(), egui::Button::new(bright(&tr.t("score_save"))))
-                    .on_hover_text(tr.t("score_save_tip"))
+                    .on_hover_text(tr.t("score_save_vocals_tip"))
                     .clicked()
                 {
                     self.start_score_save();
@@ -7481,6 +8011,80 @@ impl HiFiApp {
                 {
                     self.export_saved_staff();
                 }
+                if ui
+                    .add_enabled(self.score_track.is_some(), egui::Button::new(bright(&tr.t("align_import"))))
+                    .on_hover_text(tr.t("align_import_tip"))
+                    .clicked()
+                {
+                    self.import_align();
+                }
+                let installing_sofa = self.sofa_installer.is_some();
+                let aligning = self.align_job.is_some();
+                if ui
+                    .add_enabled(
+                        !aligning && !installing_sofa && self.score_track.is_some(),
+                        egui::Button::new(bright(&tr.t("sofa_align"))),
+                    )
+                    .on_hover_text(tr.t("sofa_align_tip"))
+                    .clicked()
+                {
+                    self.start_sofa_align();
+                }
+                if aligning
+                    && ui
+                        .button(bright(&tr.t("sofa_cancel")))
+                        .clicked()
+                {
+                    if let Some(job) = self.align_job.as_ref() {
+                        job.cancel();
+                    }
+                }
+                let can_study = can_export && self.align.as_ref().is_some_and(|align| align.has_syllables());
+                if ui
+                    .add_enabled(can_study, egui::Button::new(bright(&tr.t("study_export"))))
+                    .on_hover_text(tr.t("study_export_tip"))
+                    .clicked()
+                {
+                    self.export_study();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                let installing_sofa = self.sofa_installer.is_some();
+                if ui
+                    .add_enabled(
+                        !installing_sofa && self.installer.is_none(),
+                        egui::Button::new(bright(&tr.t("sofa_install"))),
+                    )
+                    .on_hover_text(tr.t("sofa_install_tip"))
+                    .clicked()
+                {
+                    self.open_sofa_install(false);
+                }
+                if ui
+                    .button(bright(&tr.t("sofa_dir")))
+                    .on_hover_text(self.aligner.sofa_dir.display().to_string())
+                    .clicked()
+                {
+                    self.choose_sofa_dir();
+                }
+                if ui
+                    .button(bright(&tr.t("sofa_model")))
+                    .on_hover_text(self.aligner.model_path.display().to_string())
+                    .clicked()
+                {
+                    self.choose_sofa_model();
+                }
+                if installing_sofa
+                    && ui
+                        .button(bright(&tr.t("sofa_install_cancel")))
+                        .clicked()
+                {
+                    if let Some(installer) = self.sofa_installer.as_ref() {
+                        installer.cancel();
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
                 ui.label(bright(&tr.t("score_export_secs")).small())
                     .on_hover_text(tr.t("score_export_secs_tip"));
                 let secs_before = self.score_export_secs;
@@ -7571,17 +8175,41 @@ impl HiFiApp {
                 if self.score_export_time_font != time_before {
                     self.mark_persist();
                 }
-                let status = if self.score_status.is_empty() {
-                    if self.score.as_ref().is_some_and(|score| score.has_notes()) {
-                        tr.t("score_loaded")
-                    } else {
-                        tr.t("score_missing")
-                    }
-                } else {
-                    self.score_status.clone()
-                };
-                ui.label(bright(&status).small());
+                ui.label(bright(&tr.t("score_export_lyric_font")).small())
+                    .on_hover_text(tr.t("score_export_lyric_font_tip"));
+                let lyric_shown = self
+                    .score_export_lyric_font
+                    .unwrap_or_else(score_export::default_lyric_font);
+                let lyric_before = self.score_export_lyric_font;
+                egui::ComboBox::from_id_salt("score_export_lyric_font")
+                    .selected_text(bright(&format!("{lyric_shown:.0}")))
+                    .width(56.0)
+                    .show_ui(ui, |ui| {
+                        for size in score_export::EXPORT_FONT_CHOICES {
+                            ui.selectable_value(
+                                &mut self.score_export_lyric_font,
+                                Some(size),
+                                bright(&format!("{size:.0}")),
+                            )
+                            .on_hover_text(tr.t("score_export_lyric_font_tip"));
+                        }
+                    })
+                    .response
+                    .on_hover_text(tr.t("score_export_lyric_font_tip"));
+                if self.score_export_lyric_font != lyric_before {
+                    self.mark_persist();
+                }
             });
+            let status = if self.score_status.is_empty() {
+                if self.score.as_ref().is_some_and(|score| score.has_notes()) {
+                    tr.t("score_loaded")
+                } else {
+                    tr.t("score_missing")
+                }
+            } else {
+                self.score_status.clone()
+            };
+            ui.label(bright(&status).small());
             let selected_label = self.score_selected.and_then(|index| {
                 self.score
                     .as_ref()
@@ -7609,33 +8237,40 @@ impl HiFiApp {
                 ui.label(bright(&tr.t("score_note_pick")).small());
             }
         }
-        ui.scope(|ui| {
-            ui.label(bright(&tr.t("viz_f0_min")).size(12.0));
-            let mut f0_min = self.f0_min_hz;
-            if ui
-                .add(
-                    egui::Slider::new(&mut f0_min, 30.0..=500.0)
-                        .integer()
-                        .suffix(" Hz"),
-                )
-                .changed()
-            {
-                self.f0_min_hz = f0_min;
-                self.apply_pitch();
-            }
-            ui.label(bright(&tr.t("viz_f0_max")).size(12.0));
-            let mut f0_max = self.f0_max_hz;
-            if ui
-                .add(
-                    egui::Slider::new(&mut f0_max, 500.0..=4000.0)
-                        .integer()
-                        .suffix(" Hz"),
-                )
-                .changed()
-            {
-                self.f0_max_hz = f0_max;
-                self.apply_pitch();
-            }
+        ui.horizontal(|ui| {
+            let half = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(90.0);
+            ui.vertical(|ui| {
+                ui.set_width(half);
+                ui.label(bright(&tr.t("viz_f0_min")).size(12.0));
+                let mut f0_min = self.f0_min_hz;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut f0_min, 30.0..=500.0)
+                            .integer()
+                            .suffix(" Hz"),
+                    )
+                    .changed()
+                {
+                    self.f0_min_hz = f0_min;
+                    self.apply_pitch();
+                }
+            });
+            ui.vertical(|ui| {
+                ui.set_width(half);
+                ui.label(bright(&tr.t("viz_f0_max")).size(12.0));
+                let mut f0_max = self.f0_max_hz;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut f0_max, 500.0..=4000.0)
+                            .integer()
+                            .suffix(" Hz"),
+                    )
+                    .changed()
+                {
+                    self.f0_max_hz = f0_max;
+                    self.apply_pitch();
+                }
+            });
         });
 
         ui.separator();
@@ -7645,68 +8280,95 @@ impl HiFiApp {
                 .size(theme::palette().heading_pt - 1.0),
         );
         ui.horizontal_wrapped(|ui| {
-            for preset in VOICE_PRESETS {
-                let selected = (self.f0_min_hz - preset.f_min).abs() < 0.5
+            ui.label(bright(&tr.t("pitch_voice")).small());
+            let matched = VOICE_PRESETS.iter().find(|preset| {
+                (self.f0_min_hz - preset.f_min).abs() < 0.5
                     && (self.f0_max_hz - preset.f_max).abs() < 0.5
                     && (self.pitch_params.window_ms - preset.window_ms).abs() < 0.5
                     && (self.pitch_params.min_conf - preset.min_conf).abs() < 0.005
-                    && (self.pitch_params.jump_semitones - preset.jump_semitones).abs() < 0.01;
-                let mut tip = if self.lang == Lang::En {
-                    format!(
-                        "F0 {:.0}–{:.0} Hz · staff {:.0}–{:.0} Hz",
-                        preset.f_min, preset.f_max, preset.staff_min_hz, preset.staff_max_hz
-                    )
-                } else {
-                    format!(
-                        "基频 {:.0}–{:.0} Hz · 五线谱 {:.0}–{:.0} Hz",
-                        preset.f_min, preset.f_max, preset.staff_min_hz, preset.staff_max_hz
-                    )
-                };
-                if preset.key == "pitch_preset_wide" {
-                    tip.push_str(" · ");
-                    tip.push_str(&tr.t("pitch_preset_wide_tip"));
-                }
-                if ui
-                    .selectable_label(selected, bright(&tr.t(preset.key)))
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    self.f0_min_hz = preset.f_min;
-                    self.f0_max_hz = preset.f_max;
-                    self.pitch_params.window_ms = preset.window_ms;
-                    self.pitch_params.min_conf = preset.min_conf;
-                    self.pitch_params.jump_semitones = preset.jump_semitones;
-                    self.staff_min_hz = preset.staff_min_hz;
-                    self.staff_max_hz = preset.staff_max_hz;
-                    self.apply_pitch();
-                }
+                    && (self.pitch_params.jump_semitones - preset.jump_semitones).abs() < 0.01
+            });
+            let selected_text = matched
+                .map(|preset| tr.t(preset.key))
+                .unwrap_or_else(|| tr.t("pitch_preset_custom"));
+            let mut chosen: Option<VoicePreset> = None;
+            egui::ComboBox::from_id_salt("pitch_voice_combo")
+                .selected_text(bright(&selected_text))
+                .width(88.0)
+                .show_ui(ui, |ui| {
+                    for preset in VOICE_PRESETS {
+                        let selected = matched.is_some_and(|current| current.key == preset.key);
+                        let mut tip = if self.lang == Lang::En {
+                            format!(
+                                "F0 {:.0}–{:.0} Hz · staff {:.0}–{:.0} Hz",
+                                preset.f_min, preset.f_max, preset.staff_min_hz, preset.staff_max_hz
+                            )
+                        } else {
+                            format!(
+                                "基频 {:.0}–{:.0} Hz · 五线谱 {:.0}–{:.0} Hz",
+                                preset.f_min, preset.f_max, preset.staff_min_hz, preset.staff_max_hz
+                            )
+                        };
+                        if preset.key == "pitch_preset_wide" {
+                            tip.push_str(" · ");
+                            tip.push_str(&tr.t("pitch_preset_wide_tip"));
+                        }
+                        if ui
+                            .selectable_label(selected, bright(&tr.t(preset.key)))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            chosen = Some(preset);
+                        }
+                    }
+                });
+            if let Some(preset) = chosen {
+                self.f0_min_hz = preset.f_min;
+                self.f0_max_hz = preset.f_max;
+                self.pitch_params.window_ms = preset.window_ms;
+                self.pitch_params.min_conf = preset.min_conf;
+                self.pitch_params.jump_semitones = preset.jump_semitones;
+                self.staff_min_hz = preset.staff_min_hz;
+                self.staff_max_hz = preset.staff_max_hz;
+                self.apply_pitch();
             }
         });
         ui.scope(|ui| {
-            ui.label(bright(&tr.t("pitch_window")).size(12.0))
-                .on_hover_text(tr.t("pitch_window_tip"));
-            let mut win_ms = self.pitch_params.window_ms;
-            if ui
-                .add(
-                    egui::Slider::new(&mut win_ms, 20.0..=80.0)
-                        .integer()
-                        .suffix(" ms"),
-                )
-                .changed()
-            {
-                self.pitch_params.window_ms = win_ms;
-                self.apply_pitch();
-            }
-            ui.label(bright(&tr.t("pitch_conf")).size(12.0))
-                .on_hover_text(tr.t("pitch_conf_tip"));
-            let mut min_conf = self.pitch_params.min_conf;
-            if ui
-                .add(egui::Slider::new(&mut min_conf, 0.15..=0.60).fixed_decimals(2))
-                .changed()
-            {
-                self.pitch_params.min_conf = min_conf;
-                self.apply_pitch();
-            }
+            ui.horizontal(|ui| {
+                let half = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(90.0);
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    ui.label(bright(&tr.t("pitch_window")).size(12.0))
+                        .on_hover_text(tr.t("pitch_window_tip"));
+                    let mut win_ms = self.pitch_params.window_ms;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut win_ms, 20.0..=80.0)
+                                .integer()
+                                .suffix(" ms"),
+                        )
+                        .on_hover_text(tr.t("pitch_window_tip"))
+                        .changed()
+                    {
+                        self.pitch_params.window_ms = win_ms;
+                        self.apply_pitch();
+                    }
+                });
+                ui.vertical(|ui| {
+                    ui.set_width(half);
+                    ui.label(bright(&tr.t("pitch_conf")).size(12.0))
+                        .on_hover_text(tr.t("pitch_conf_tip"));
+                    let mut min_conf = self.pitch_params.min_conf;
+                    if ui
+                        .add(egui::Slider::new(&mut min_conf, 0.15..=0.60).fixed_decimals(2))
+                        .on_hover_text(tr.t("pitch_conf_tip"))
+                        .changed()
+                    {
+                        self.pitch_params.min_conf = min_conf;
+                        self.apply_pitch();
+                    }
+                });
+            });
             ui.horizontal(|ui| {
                 if ui
                     .checkbox(
@@ -7736,16 +8398,27 @@ impl HiFiApp {
                     self.apply_pitch();
                 }
             });
-            ui.label(bright(&tr.t("pitch_frames")).size(12.0))
-                .on_hover_text(tr.t("pitch_frames_tip"));
-            let mut frames = self.pitch_params.jump_frames as i32;
-            if ui
-                .add(egui::Slider::new(&mut frames, 1..=9).integer())
-                .changed()
-            {
-                self.pitch_params.jump_frames = frames.clamp(1, 9) as u8;
-                self.apply_pitch();
-            }
+            ui.horizontal(|ui| {
+                ui.label(bright(&tr.t("pitch_frames")).small())
+                    .on_hover_text(tr.t("pitch_frames_tip"));
+                let before = self.pitch_params.jump_frames;
+                egui::ComboBox::from_id_salt("pitch_frames_combo")
+                    .selected_text(bright(&before.to_string()))
+                    .width(56.0)
+                    .show_ui(ui, |ui| {
+                        for frames in 1u8..=9 {
+                            ui.selectable_value(
+                                &mut self.pitch_params.jump_frames,
+                                frames,
+                                bright(&frames.to_string()),
+                            )
+                            .on_hover_text(tr.t("pitch_frames_tip"));
+                        }
+                    });
+                if self.pitch_params.jump_frames != before {
+                    self.apply_pitch();
+                }
+            });
             ui.label(bright(&tr.t("pitch_jump")).size(12.0))
                 .on_hover_text(tr.t("pitch_jump_tip"));
             let mut jump = self.pitch_params.jump_semitones;
@@ -8800,6 +9473,11 @@ impl HiFiApp {
             self.score_selected,
             self.staff_ledger_above,
             self.staff_ledger_below,
+            page_start,
+            page_secs,
+            self.align.as_ref(),
+            self.staff_lyrics,
+            self.staff_pinyin_tone,
         );
         self.paint_viz_selection(ui, gram_rect, plot_inset_l, inset_r, live, snap, dur);
         self.staff_context_menu(&gram_resp, ui.ctx());
@@ -8937,6 +9615,8 @@ impl eframe::App for HiFiApp {
         self.observe_key_page(&snap);
         self.sync_score();
         self.poll_score_job();
+        self.poll_sofa_install();
+        self.poll_align_job();
         if snap.endpoint_gen != self.seen_endpoint_gen {
             self.seen_endpoint_gen = snap.endpoint_gen;
             if !snap.endpoint_names.is_empty() {
@@ -10825,6 +11505,11 @@ impl eframe::App for HiFiApp {
                                         self.score_selected,
                                         self.staff_ledger_above,
                                         self.staff_ledger_below,
+                                        page_start,
+                                        page_secs,
+                                        self.align.as_ref(),
+                                        self.staff_lyrics,
+                                        self.staff_pinyin_tone,
                                     );
                                 }
                             }
@@ -10915,6 +11600,7 @@ impl eframe::App for HiFiApp {
         self.poll_convert();
         self.convert_window(ctx);
         self.install_window(ctx);
+        self.sofa_install_window(ctx);
         self.show_staff_popout(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(33));
     }
@@ -11659,6 +12345,11 @@ fn draw_staff_band(
     selected_note: Option<usize>,
     ledger_above: u8,
     ledger_below: u8,
+    page_start: f64,
+    page_secs: f64,
+    align: Option<&AlignFile>,
+    show_lyrics: bool,
+    show_pinyin_tone: bool,
 ) {
     use crate::engine::pitch::{
         accidental_mark, key_signature, key_signature_steps, midi_from_hz, note_accidental,
@@ -11687,7 +12378,17 @@ fn draw_staff_band(
         }
     });
     let jianpu_active = show_jianpu && jianpu_ref_pc.is_some();
-    let plot = viz_time_plot(rect, inset_l, inset_r);
+    let lyric_on = show_lyrics && align.is_some_and(|align| align.has_syllables());
+    let lyric_h = if lyric_on {
+        if show_pinyin_tone { 28.0 } else { 18.0 }
+    } else {
+        0.0
+    };
+    let staff_rect = egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.right(), (rect.bottom() - lyric_h).max(rect.top() + 24.0)),
+    );
+    let plot = viz_time_plot(staff_rect, inset_l, inset_r);
     let n = contour.cols.max(1);
     let cols = contour.cols.min(contour.hz.len());
     let voiced_hz = |i: usize| -> Option<f32> {
@@ -12050,6 +12751,50 @@ fn draw_staff_band(
         plot.y_range(),
         egui::Stroke::new(2.0_f32, theme::TEXT_BRIGHT()),
     );
+
+    if lyric_on {
+        if let Some(align) = align {
+            let lyric_y = rect.bottom() - if show_pinyin_tone { 18.0 } else { 10.0 };
+            let page_end = page_start + page_secs.max(0.05);
+            for syllable in &align.syllables {
+                let (start, end) = align.syllable_time(syllable);
+                if end < page_start || start >= page_end {
+                    continue;
+                }
+                let x = plot.left()
+                    + ((start - page_start) / page_secs.max(0.05)) as f32 * plot.width();
+                let x_end = plot.left()
+                    + ((end.min(page_end) - page_start) / page_secs.max(0.05)) as f32
+                        * plot.width();
+                if start >= page_start {
+                    painter.text(
+                        egui::pos2(x, lyric_y),
+                        egui::Align2::LEFT_CENTER,
+                        &syllable.text,
+                        egui::FontId::proportional(13.0),
+                        theme::TEXT_BRIGHT(),
+                    );
+                }
+                let hold_end = (x_end - 8.0).min(plot.right());
+                if start >= page_start && end - start >= 0.55 && hold_end > x + 16.0 {
+                    painter.hline(
+                        (x + 14.0)..=hold_end,
+                        lyric_y,
+                        egui::Stroke::new(1.0_f32, theme::TEXT_DIM()),
+                    );
+                }
+                if show_pinyin_tone {
+                    painter.text(
+                        egui::pos2(x, rect.bottom() - 6.0),
+                        egui::Align2::LEFT_CENTER,
+                        syllable.pinyin_tone(),
+                        egui::FontId::proportional(10.0),
+                        theme::TEXT_DIM(),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Dual-channel waveform envelope: top = L, bottom = R, with shared playhead.

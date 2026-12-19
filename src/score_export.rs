@@ -10,6 +10,7 @@ use crate::engine::pitch::{
     accidental_mark, jianpu_degree, key_signature, key_signature_steps, midi_from_hz,
     note_accidental, spelled_note_name, staff_step_in_key, tonic_name, KeyEstimate,
 };
+use crate::align::AlignFile;
 use crate::score::{self, ScoreFile};
 
 /// Shortest printed row. The live player still pages every 4 seconds.
@@ -137,6 +138,12 @@ pub struct StaffExport {
     pub font_custom: bool,
     /// Time-scale size. None follows two sizes under the note-name default.
     pub time_font_size: Option<f32>,
+    /// Lyric size under the staff. None keeps the current default of 11.
+    pub lyric_font_size: Option<f32>,
+    /// Draw aligned lyrics under the staff when an alignment is supplied.
+    pub show_lyrics: bool,
+    /// Also draw pinyin and tone under each lyric character.
+    pub show_pinyin_tone: bool,
 }
 
 impl Default for StaffExport {
@@ -156,6 +163,9 @@ impl Default for StaffExport {
             font_size: default_export_font(10),
             font_custom: false,
             time_font_size: None,
+            lyric_font_size: None,
+            show_lyrics: true,
+            show_pinyin_tone: false,
         }
     }
 }
@@ -214,6 +224,29 @@ pub fn default_time_font(row_secs: u8) -> f32 {
     (default_export_font(row_secs) - 2.0).max(EXPORT_FONT_CHOICES[0])
 }
 
+/// Lyric characters keep the earlier fixed size unless the user picks another.
+pub fn default_lyric_font() -> f32 {
+    11.0
+}
+
+pub fn resolved_lyric_font(opts: &StaffExport) -> f32 {
+    opts.lyric_font_size
+        .map(clamp_export_font)
+        .unwrap_or_else(default_lyric_font)
+}
+
+pub fn pinyin_font(lyric_font: f32) -> f32 {
+    (lyric_font * 8.0 / 11.0).max(EXPORT_FONT_CHOICES[0])
+}
+
+pub fn lyric_lane_height(lyric_font: f32, show_pinyin: bool) -> f32 {
+    if show_pinyin {
+        lyric_font + pinyin_font(lyric_font) + 3.0
+    } else {
+        lyric_font + 3.0
+    }
+}
+
 pub fn clamp_export_font(size: f32) -> f32 {
     EXPORT_FONT_CHOICES
         .iter()
@@ -243,11 +276,28 @@ pub fn html_path(score_json: &Path) -> PathBuf {
 }
 
 pub fn write_html(path: &Path, score: &ScoreFile, opts: &StaffExport) -> Result<(), String> {
-    let html = render_html(score, opts);
+    write_html_aligned(path, score, opts, None)
+}
+
+pub fn write_html_aligned(
+    path: &Path,
+    score: &ScoreFile,
+    opts: &StaffExport,
+    align: Option<&AlignFile>,
+) -> Result<(), String> {
+    let html = render_html_aligned(score, opts, align);
     std::fs::write(path, html).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
+    render_html_aligned(score, opts, None)
+}
+
+pub fn render_html_aligned(
+    score: &ScoreFile,
+    opts: &StaffExport,
+    align: Option<&AlignFile>,
+) -> String {
     let duration = score_duration(score);
     let (f_min, f_max, staff_min, staff_max) = resolved_ranges(score, opts);
     let chosen = clamp_row_secs(opts.row_secs);
@@ -263,6 +313,7 @@ pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
     } else {
         "true"
     };
+    let lyric_font = resolved_lyric_font(opts);
     let notes_checked = if opts.show_notes && !opts.show_jianpu {
         " checked"
     } else {
@@ -271,6 +322,7 @@ pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
     let jianpu_checked = if opts.show_jianpu { " checked" } else { "" };
     let mut font_options = String::new();
     let mut time_options = String::new();
+    let mut lyric_options = String::new();
     for size in EXPORT_FONT_CHOICES {
         let selected = if (size - font).abs() < 0.1 {
             " selected"
@@ -287,6 +339,14 @@ pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
         };
         time_options.push_str(&format!(
             "<option value=\"{size:.0}\"{time_selected}>{size:.0}</option>"
+        ));
+        let lyric_selected = if (size - lyric_font).abs() < 0.1 {
+            " selected"
+        } else {
+            ""
+        };
+        lyric_options.push_str(&format!(
+            "<option value=\"{size:.0}\"{lyric_selected}>{size:.0}</option>"
         ));
     }
     let title = if opts.title.trim().is_empty() {
@@ -323,7 +383,10 @@ pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
                 "<div class=\"span-set{active}\" data-secs=\"{secs}\" data-height=\"{height}\">\n"
             ));
             let mut start = 0.0;
-            let page_h = page_height(height);
+            let mut page_h = page_height(height);
+            if opts.show_lyrics && align.is_some_and(|align| align.has_syllables()) {
+                page_h += lyric_lane_height(lyric_font, opts.show_pinyin_tone);
+            }
             while start < duration - 0.001 {
                 body.push_str("<figure class=\"row\">\n");
                 body.push_str(&render_page(
@@ -336,6 +399,7 @@ pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
                     staff_min,
                     staff_max,
                     opts,
+                    align,
                 ));
                 body.push_str("</figure>\n");
                 start += secs as f64;
@@ -373,6 +437,8 @@ pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
          <select id=\"font-size\">{font_options}</select>\
          <span>时间</span>\
          <select id=\"time-font\">{time_options}</select>\
+         <span>歌词</span>\
+         <select id=\"lyric-font\">{lyric_options}</select>\
          <label><input type=\"checkbox\" id=\"show-notes\"{notes_checked}> 音名</label>\
          <label><input type=\"checkbox\" id=\"show-jianpu\"{jianpu_checked}> 唱名</label></div>\n\
          </header>\n<main id=\"staff\">\n{body}</main>\n\
@@ -380,6 +446,7 @@ pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
          (function(){{\n\
            var fontSelect=document.getElementById('font-size');\n\
            var timeSelect=document.getElementById('time-font');\n\
+           var lyricSelect=document.getElementById('lyric-font');\n\
            var rowSelect=document.getElementById('row-secs');\n\
            var heightSelect=document.getElementById('row-height');\n\
            var fontAuto={font_auto};\n\
@@ -427,6 +494,17 @@ pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
              }});\n\
              if(timeSelect) timeSelect.value=String(size);\n\
            }}\n\
+           function setLyricFont(size){{\n\
+             size=parseFloat(size);\n\
+             var py=Math.max(5, size*8/11);\n\
+             document.querySelectorAll('text.lyric').forEach(function(el){{\n\
+               el.setAttribute('font-size', String(size));\n\
+             }});\n\
+             document.querySelectorAll('text.lyric-py').forEach(function(el){{\n\
+               el.setAttribute('font-size', String(py));\n\
+             }});\n\
+             if(lyricSelect) lyricSelect.value=String(size);\n\
+           }}\n\
            function setView(){{\n\
              var secs=rowSelect ? String(parseInt(rowSelect.value,10)) : '{chosen}';\n\
              var height=heightSelect ? String(parseInt(heightSelect.value,10)) : '{chosen_height}';\n\
@@ -452,11 +530,13 @@ pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
            if(heightSelect) heightSelect.addEventListener('change', setView);\n\
            if(fontSelect) fontSelect.addEventListener('change', function(){{ fontAuto=false; setFont(fontSelect.value); }});\n\
            if(timeSelect) timeSelect.addEventListener('change', function(){{ timeAuto=false; setTimeFont(timeSelect.value); }});\n\
+           if(lyricSelect) lyricSelect.addEventListener('change', function(){{ setLyricFont(lyricSelect.value); }});\n\
            if(notesBox) notesBox.addEventListener('change', function(){{ if(notesBox.checked && jianpuBox) jianpuBox.checked=false; setLabels(); }});\n\
            if(jianpuBox) jianpuBox.addEventListener('change', function(){{ if(jianpuBox.checked && notesBox) notesBox.checked=false; setLabels(); }});\n\
            setView();\n\
            setFont({font});\n\
            setTimeFont({time_font});\n\
+           setLyricFont({lyric_font});\n\
            setLabels();\n\
          }})();\n\
          </script>\n</body>\n</html>\n",
@@ -465,11 +545,13 @@ pub fn render_html(score: &ScoreFile, opts: &StaffExport) -> String {
         chosen_height = chosen_height,
         font = font,
         time_font = time_font,
+        lyric_font = lyric_font,
         sec_options = sec_options,
         height_options = height_options,
         font_auto = font_auto,
         font_options = font_options,
         time_options = time_options,
+        lyric_options = lyric_options,
         notes_checked = notes_checked,
         jianpu_checked = jianpu_checked,
     )
@@ -595,6 +677,7 @@ fn render_page(
     staff_min_hz: f32,
     staff_max_hz: f32,
     opts: &StaffExport,
+    align: Option<&AlignFile>,
 ) -> String {
     let cols = ((row_secs * COLS_PER_SEC).round() as usize).max(1);
     let contour = score::contour_window(score, start_secs, row_secs, cols);
@@ -606,7 +689,15 @@ fn render_page(
         .unwrap_or_else(|| default_time_font(row_secs.round() as u8));
     let plot_right = PAGE_W - PLOT_EDGE;
     let plot_top = 4.0_f32.min(page_h * 0.12).max(2.0);
-    let bottom_pad = (font.max(time_font) + 12.0).clamp(14.0, page_h * 0.62);
+    let lyric_on = opts.show_lyrics && align.is_some_and(|align| align.has_syllables());
+    let lyric_font = resolved_lyric_font(opts);
+    let lyric_h = if lyric_on {
+        lyric_lane_height(lyric_font, opts.show_pinyin_tone)
+    } else {
+        0.0
+    };
+    let time_pad = (font.max(time_font) + 12.0).clamp(14.0, page_h * 0.62);
+    let bottom_pad = (time_pad + lyric_h).clamp(14.0, page_h * 0.78);
     let plot_bottom = (page_h - bottom_pad).max(plot_top + 6.0);
     let plot_h = (plot_bottom - plot_top).max(1.0);
 
@@ -639,7 +730,7 @@ fn render_page(
     // Staff lines run under the clef and key signature, as on a written staff.
     let staff_left = 2.0;
     let (staff_stroke, ledger_stroke) = staff_strokes(page_h);
-    let axis_y = plot_bottom + 1.0;
+    let axis_y = plot_bottom + lyric_h + 1.0;
     let mut svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {PAGE_W} {page_h}\" data-page-w=\"{PAGE_W}\" data-page-h=\"{page_h}\" data-axis-y=\"{axis_y:.1}\" data-gutter=\"{gutter:.0}\" role=\"img\">\n\
          <rect width=\"{PAGE_W}\" height=\"{page_h}\" fill=\"{PAPER}\"/>\n"
@@ -857,8 +948,98 @@ fn render_page(
         ));
     }
 
+    if lyric_on {
+        if let Some(align) = align {
+            push_lyrics(
+                &mut svg,
+                align,
+                score,
+                start_secs,
+                row_secs,
+                plot_left,
+                plot_w,
+                plot_bottom,
+                opts.show_pinyin_tone,
+                lyric_font,
+            );
+        }
+    }
+
     svg.push_str("</svg>\n");
     svg
+}
+
+fn push_lyrics(
+    svg: &mut String,
+    align: &AlignFile,
+    score: &ScoreFile,
+    start_secs: f64,
+    row_secs: f64,
+    plot_left: f32,
+    plot_w: f32,
+    plot_bottom: f32,
+    show_pinyin: bool,
+    lyric_font: f32,
+) {
+    svg.push_str("<g class=\"lyrics\">\n");
+    let end_secs = start_secs + row_secs;
+    let lyric_font = clamp_export_font(lyric_font);
+    let py_font = pinyin_font(lyric_font);
+    let lyric_y = plot_bottom + lyric_font;
+    let hold_y = lyric_y - lyric_font * 3.0 / 11.0;
+    let hold_dx = lyric_font * 12.0 / 11.0;
+    for syllable in &align.syllables {
+        let (syl_start, syl_end) = align.syllable_time(syllable);
+        if syl_end < start_secs || syl_start >= end_secs {
+            continue;
+        }
+        // A syllable that began on the previous row keeps its hold line here,
+        // but the character itself is drawn only where it starts.
+        if syl_start < start_secs {
+            let x_end = plot_left + ((syl_end.min(end_secs) - start_secs) / row_secs) as f32 * plot_w;
+            if x_end > plot_left + 4.0 {
+                svg.push_str(&format!(
+                    "<line class=\"lyric-hold\" x1=\"{plot_left:.1}\" x2=\"{x_end:.1}\" y1=\"{:.1}\" y2=\"{:.1}\" stroke=\"{INK}\" stroke-width=\"1\"/>\n",
+                    hold_y,
+                    hold_y
+                ));
+            }
+            continue;
+        }
+        let x = plot_left + ((syl_start - start_secs) / row_secs) as f32 * plot_w;
+        let x_end = plot_left + ((syl_end.min(end_secs) - start_secs) / row_secs) as f32 * plot_w;
+        let melisma = syllable_is_melisma(score, syl_start, syl_end);
+        svg.push_str(&format!(
+            "<text class=\"lyric\" x=\"{x:.1}\" y=\"{lyric_y:.1}\" fill=\"{INK}\" font-size=\"{lyric_font:.1}\" font-family=\"Microsoft YaHei,Segoe UI,sans-serif\">{}</text>\n",
+            xml_escape(&syllable.text)
+        ));
+        let hold_end = if x_end > x + 18.0 { x_end - 8.0 } else { x_end };
+        if melisma && hold_end > x + hold_dx + 2.0 {
+            svg.push_str(&format!(
+                "<line class=\"lyric-hold\" x1=\"{:.1}\" x2=\"{hold_end:.1}\" y1=\"{hold_y:.1}\" y2=\"{hold_y:.1}\" stroke=\"{INK}\" stroke-width=\"1\"/>\n",
+                x + hold_dx
+            ));
+        }
+        if show_pinyin {
+            svg.push_str(&format!(
+                "<text class=\"lyric-py\" x=\"{x:.1}\" y=\"{:.1}\" fill=\"{INK_DIM}\" font-size=\"{py_font:.1}\" font-family=\"Consolas,monospace\">{}</text>\n",
+                lyric_y + py_font + 1.0,
+                xml_escape(&syllable.pinyin_tone())
+            ));
+        }
+    }
+    svg.push_str("</g>\n");
+}
+
+fn syllable_is_melisma(score: &ScoreFile, start: f64, end: f64) -> bool {
+    let mut count = 0usize;
+    for note in &score.notes {
+        let overlap = (end.min(note.end_secs) - start.max(note.start_secs)).max(0.0);
+        if overlap >= 0.02 {
+            count += 1;
+        }
+    }
+    count > 1 || end - start >= 0.55
 }
 
 fn staff_clef_bass(min_hz: f32, max_hz: f32) -> bool {
@@ -910,6 +1091,7 @@ mod tests {
             vibrato_strong: false,
             vibrato_level: None,
             vibrato_scale: None,
+            source_stem: None,
         }
     }
 
@@ -1078,6 +1260,28 @@ mod tests {
         assert!(timed.contains("font-size=\"8.0\""));
         assert!(timed.contains("var timeAuto=false;"));
         assert!(timed.contains("font-size=\"14\""));
+        assert!(timed.contains("id=\"lyric-font\""));
+    }
+
+    #[test]
+    fn lyric_font_is_independent_of_note_and_time_fonts() {
+        let html = render_html_aligned(
+            &sample_score(),
+            &StaffExport {
+                show_notes: true,
+                row_secs: 10,
+                lyric_font_size: Some(16.0),
+                show_lyrics: true,
+                ..StaffExport::default()
+            },
+            None,
+        );
+        assert!(html.contains("id=\"lyric-font\""));
+        assert!(html.contains("setLyricFont(16)"));
+        assert!(html.contains("font-size=\"14\""));
+        assert_eq!(default_lyric_font(), 11.0);
+        assert!((lyric_lane_height(11.0, false) - 14.0).abs() < 0.01);
+        assert!((lyric_lane_height(11.0, true) - 22.0).abs() < 0.01);
     }
 
     #[test]

@@ -129,6 +129,9 @@ pub struct AppState {
     /// Time-scale font size. None means two sizes under the note-name default.
     #[serde(default)]
     pub score_export_time_font: Option<f32>,
+    /// Lyric font size on the exported staff. None keeps the default of 11.
+    #[serde(default)]
+    pub score_export_lyric_font: Option<f32>,
     /// Older combined ledger count. Used when the split fields are absent.
     #[serde(default = "default_staff_ledger")]
     pub staff_ledger: u8,
@@ -144,6 +147,15 @@ pub struct AppState {
     /// Pitch-extraction settings (觅韵 tab). Missing in old libraries.
     #[serde(default)]
     pub pitch: crate::engine::pitch::PitchParams,
+    /// Draw aligned lyrics under the staff. Missing means on.
+    #[serde(default = "default_true")]
+    pub staff_lyrics: bool,
+    /// Draw pinyin and tone under staff lyrics.
+    #[serde(default)]
+    pub staff_pinyin_tone: bool,
+    /// SOFA forced-alignment paths. Missing in old libraries.
+    #[serde(default)]
+    pub aligner: crate::align::AlignSettings,
 }
 
 /// One saved listening setup. Volume lives inside `dsp`.
@@ -760,11 +772,15 @@ mod tests {
             score_export_height: 100,
             score_export_font: None,
             score_export_time_font: None,
+            score_export_lyric_font: None,
             staff_ledger: 2,
             staff_ledger_above: None,
             staff_ledger_below: None,
             separator: crate::separate::SepSettings::default(),
             pitch: crate::engine::pitch::PitchParams::default(),
+            staff_lyrics: true,
+            staff_pinyin_tone: false,
+            aligner: crate::align::AlignSettings::default(),
         };
         apply_session(
             &mut state,
@@ -825,11 +841,15 @@ mod tests {
             score_export_height: 100,
             score_export_font: None,
             score_export_time_font: None,
+            score_export_lyric_font: None,
             staff_ledger: 2,
             staff_ledger_above: None,
             staff_ledger_below: None,
             separator: crate::separate::SepSettings::default(),
             pitch: crate::engine::pitch::PitchParams::default(),
+            staff_lyrics: true,
+            staff_pinyin_tone: false,
+            aligner: crate::align::AlignSettings::default(),
         };
         let mut value = serde_json::to_value(&state).unwrap();
         let obj = value.as_object_mut().unwrap();

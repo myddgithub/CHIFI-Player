@@ -126,7 +126,7 @@ pub fn venv_python() -> Option<PathBuf> {
     python.is_file().then_some(python)
 }
 
-fn venv_python_at(venv: &Path) -> PathBuf {
+pub(crate) fn venv_python_at(venv: &Path) -> PathBuf {
     #[cfg(windows)]
     let python = venv.join("Scripts").join("python.exe");
     #[cfg(not(windows))]
@@ -462,7 +462,7 @@ fn install_steps(
     Ok(())
 }
 
-fn hidden(#[allow(unused_mut)] mut cmd: Command) -> Command {
+pub(crate) fn hidden(#[allow(unused_mut)] mut cmd: Command) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -473,7 +473,7 @@ fn hidden(#[allow(unused_mut)] mut cmd: Command) -> Command {
 
 /// Find a Python 3 that can create a venv. A Finder-launched macOS app does not
 /// inherit the shell PATH, so check the usual Homebrew/system locations too.
-fn system_python() -> Result<PathBuf, String> {
+pub(crate) fn system_python() -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
     {
